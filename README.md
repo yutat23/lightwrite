@@ -1,5 +1,7 @@
 # LightWrite
 
+<img src="docs/icon-preview.png" width="128" alt="LightWrite icon">
+
 軽量・高速な macOS 用テキストエディタ。巨大ファイル（1GB 級）でも軽快に動き、サクラエディタ相当の正規表現検索・置換、矩形選択、複数ファイル Grep を備えます。
 
 - Swift + AppKit のネイティブアプリ（Electron / WebView なし）
