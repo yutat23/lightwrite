@@ -1,0 +1,50 @@
+// swift-tools-version:5.10
+import PackageDescription
+
+let package = Package(
+    name: "LightWrite",
+    platforms: [.macOS(.v14)],
+    targets: [
+        .target(
+            name: "CPCRE2",
+            path: "Sources/CPCRE2",
+            exclude: ["LICENCE.md", "deps"],
+            sources: ["src"],
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("HAVE_CONFIG_H"),
+                .define("PCRE2_CODE_UNIT_WIDTH", to: "8"),
+                .define("PCRE2_STATIC"),
+                .define("SUPPORT_UNICODE"),
+                .define("SUPPORT_JIT"),
+                .define("HAVE_STDINT_H"),
+                .define("HAVE_INTTYPES_H"),
+                .define("HAVE_LIMITS_H"),
+                .define("HAVE_STRING_H"),
+                .define("HAVE_STDLIB_H"),
+                .define("HAVE_UNISTD_H"),
+                .define("HAVE_BUILTIN_MUL_OVERFLOW"),
+                .unsafeFlags(["-w"]),
+            ]
+        ),
+        .target(
+            name: "LightWriteCore",
+            dependencies: ["CPCRE2"],
+            linkerSettings: [.linkedLibrary("iconv")]
+        ),
+        .executableTarget(
+            name: "LightWrite",
+            dependencies: ["LightWriteCore"]
+        ),
+        .executableTarget(
+            name: "LightWriteTests",
+            dependencies: ["LightWriteCore"],
+            path: "Tests/LightWriteTests"
+        ),
+        .executableTarget(
+            name: "LightWriteBench",
+            dependencies: ["LightWriteCore"],
+            path: "Tests/LightWriteBench"
+        ),
+    ]
+)
