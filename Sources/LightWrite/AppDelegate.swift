@@ -25,11 +25,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     private func applyAppearance() {
+        let wanted: NSAppearance?
         switch SettingsStore.shared.settings.appearance {
-        case .system: NSApp.appearance = nil
-        case .light: NSApp.appearance = NSAppearance(named: .aqua)
-        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        case .system: wanted = nil
+        case .light: wanted = NSAppearance(named: .aqua)
+        case .dark: wanted = NSAppearance(named: .darkAqua)
         }
+        // Assigning (even the same value) notifies effectiveAppearance observers.
+        if NSApp.appearance?.name != wanted?.name { NSApp.appearance = wanted }
     }
 
     // MARK: Services (Finder / file manager context menu)

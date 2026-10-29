@@ -38,6 +38,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var settingsObserver: Any?
     private var scrollObserver: Any?
     private var appearanceObservation: NSKeyValueObservation?
+    private var lastAppDark: Bool?
 
     var doc: Document? { document as? Document }
 
@@ -69,7 +70,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             self?.applySettings()
         }
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.applySettings() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // Only react to a real light/dark switch (KVO also fires on no-op changes).
+                let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                if dark != self.lastAppDark { self.applySettings() }
+            }
         }
         scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
             self?.editor.scrollDidChange()
@@ -161,13 +167,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         let s = SettingsStore.shared.settings
         EditorResources.shared.refresh()
         let res = EditorResources.shared
-        switch s.appearance {
-        case .system: NSApp.appearance = nil
-        case .light: NSApp.appearance = NSAppearance(named: .aqua)
-        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
-        }
-        // The light/dark choice follows the app; the window itself then takes the theme's look.
+        // NSApp.appearance is set by AppDelegate. The light/dark choice follows the app;
+        // the window itself then takes the theme's look.
         let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        lastAppDark = dark
         editor.apply(settings: s, metrics: res.metrics, widths: res.widths, dark: dark)
         statusHeight.constant = s.showStatusBar ? StatusBar.height : 0
         statusBar.isHidden = !s.showStatusBar

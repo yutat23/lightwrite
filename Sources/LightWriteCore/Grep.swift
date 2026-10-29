@@ -11,6 +11,8 @@ public struct GrepOptions: Sendable {
     /// nil = auto-detect per file.
     public var encoding: TextEncoding?
     public var maxHits: Int
+    /// Also search hidden files and folders (dot files).
+    public var includeHidden = false
 
     public static let defaultExcludes = [".git", ".svn", ".hg", "node_modules", ".build", "DerivedData", "Pods",
                                          "*.o", "*.a", "*.dylib", "*.so", "*.png", "*.jpg", "*.jpeg", "*.gif",
@@ -59,11 +61,36 @@ public final class GrepSearch: @unchecked Sendable {
         regex = try Regex(pattern, options: options.search)
     }
 
-    /// Runs synchronously (call from a background queue). `onHits` is called from worker threads.
-    public func run(cancel: CancelToken, onHits: @escaping ([GrepHit]) -> Void) -> GrepSummary {
-        let files = collectFiles(cancel: cancel)
+    /// Runs synchronously (call from a background queue). Files are searched in batches while the
+    /// folder is still being walked, so results stream in. Callbacks come from worker threads.
+    public func run(cancel: CancelToken, onProgress: ((Int) -> Void)? = nil, onHits: @escaping ([GrepHit]) -> Void) -> GrepSummary {
+        var batch: [URL] = []
+        batch.reserveCapacity(256)
+        let walked = walkFiles(cancel: cancel) { url in
+            batch.append(url)
+            if batch.count >= 256 {
+                search(batch, cancel: cancel, onHits: onHits)
+                batch.removeAll(keepingCapacity: true)
+                onProgress?(filesSearched)
+            }
+            return !cancel.isCancelled && !limitReached
+        }
+        if walked { search(batch, cancel: cancel, onHits: onHits) }
+        onProgress?(filesSearched)
+        lock.lock()
+        defer { lock.unlock() }
+        summary.cancelled = cancel.isCancelled
+        if summary.hits >= options.maxHits { summary.truncated = true }
+        return summary
+    }
+
+    private var filesSearched: Int { lock.lock(); defer { lock.unlock() }; return summary.filesSearched }
+    private var limitReached: Bool { lock.lock(); defer { lock.unlock() }; return summary.hits >= options.maxHits }
+
+    private func search(_ files: [URL], cancel: CancelToken, onHits: @escaping ([GrepHit]) -> Void) {
+        guard !files.isEmpty else { return }
         var next = 0
-        let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8, files.count))
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
             let matcher = regex.makeMatcher()
             while true {
@@ -76,36 +103,33 @@ public final class GrepSearch: @unchecked Sendable {
                 let hits = searchFile(files[i], matcher: matcher, cancel: cancel)
                 lock.lock()
                 summary.filesSearched += 1
-                var batch = hits
+                var found = hits
                 if !hits.isEmpty {
                     summary.filesMatched += 1
                     let room = max(0, options.maxHits - summary.hits)
-                    if batch.count > room { batch = Array(batch.prefix(room)); summary.truncated = true }
-                    summary.hits += batch.count
+                    if found.count > room { found = Array(found.prefix(room)); summary.truncated = true }
+                    summary.hits += found.count
                 }
                 lock.unlock()
-                if !batch.isEmpty { onHits(batch) }
+                if !found.isEmpty { onHits(found) }
             }
         }
-        lock.lock()
-        defer { lock.unlock() }
-        summary.cancelled = cancel.isCancelled
-        if summary.hits >= options.maxHits { summary.truncated = true }
-        return summary
     }
 
-    func collectFiles(cancel: CancelToken) -> [URL] {
+    /// Walks the folder calling `visit` for each candidate file; returns false if `visit` stopped it.
+    @discardableResult
+    func walkFiles(cancel: CancelToken, _ visit: (URL) -> Bool) -> Bool {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-        var opts: FileManager.DirectoryEnumerationOptions = []
+        var opts: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
         if !options.recursive { opts.insert(.skipsSubdirectoryDescendants) }
+        if !options.includeHidden { opts.insert(.skipsHiddenFiles) }
         guard let e = FileManager.default.enumerator(at: options.folder, includingPropertiesForKeys: keys, options: opts,
                                                      errorHandler: { [weak self] url, error in
                                                          self?.lock.lock(); self?.summary.errors.append("\(url.path): \(error.localizedDescription)"); self?.lock.unlock()
                                                          return true
-                                                     }) else { return [] }
-        var out: [URL] = []
+                                                     }) else { return true }
         for case let url as URL in e {
-            if cancel.isCancelled { break }
+            if cancel.isCancelled { return false }
             let name = url.lastPathComponent
             let v = try? url.resourceValues(forKeys: Set(keys))
             if options.excludePatterns.contains(where: { GrepSearch.glob($0, name) }) {
@@ -114,8 +138,23 @@ public final class GrepSearch: @unchecked Sendable {
             }
             guard v?.isRegularFile == true, v?.isSymbolicLink != true else { continue }
             if !options.filePatterns.isEmpty && !options.filePatterns.contains(where: { GrepSearch.glob($0, name) }) { continue }
-            out.append(url)
+            if GrepSearch.isDataless(url) { continue }  // iCloud placeholder: reading would download it
+            if !visit(url) { return false }
         }
+        return true
+    }
+
+    /// Files evicted to iCloud are "dataless"; reading them triggers a download.
+    static func isDataless(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return st.st_flags & 0x4000_0000 != 0  // SF_DATALESS
+    }
+
+    /// All candidate files (used by tests).
+    func collectFiles(cancel: CancelToken) -> [URL] {
+        var out: [URL] = []
+        walkFiles(cancel: cancel) { out.append($0); return true }
         return out
     }
 
@@ -128,7 +167,10 @@ public final class GrepSearch: @unchecked Sendable {
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
-        let chunkSize = 8 << 20
+        var st = stat()
+        let fileSize = fstat(fd, &st) == 0 ? Int(st.st_size) : 0
+        // Read buffer sized to the file (most files are small), at most 8MB per read.
+        let chunkSize = max(4096, min(8 << 20, fileSize + 1))
         var raw = [UInt8](repeating: 0, count: chunkSize)
         var hits: [GrepHit] = []
         var carry: [UInt8] = []  // incomplete last line (UTF-8)

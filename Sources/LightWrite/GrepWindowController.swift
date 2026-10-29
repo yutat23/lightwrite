@@ -19,6 +19,7 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
     private let caseCheck = NSButton(checkboxWithTitle: "大文字と小文字を区別", target: nil, action: nil)
     private let wordCheck = NSButton(checkboxWithTitle: "単語単位", target: nil, action: nil)
     private let recursiveCheck = NSButton(checkboxWithTitle: "サブフォルダも検索", target: nil, action: nil)
+    private let hiddenCheck = NSButton(checkboxWithTitle: "隠しファイルも検索", target: nil, action: nil)
     private let encodingPopup = NSPopUpButton()
     private let searchButton = NSButton(title: "検索", target: nil, action: nil)
     private let stopButton = NSButton(title: "中止", target: nil, action: nil)
@@ -34,6 +35,7 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
     private var token: CancelToken?
     private var started = Date()
     private var hitCount = 0
+    private var searchedFiles = 0
     private var rootFolder: URL?
 
     private init() {
@@ -52,6 +54,7 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         caseCheck.state = d.bool(forKey: "grep.case") ? .on : .off
         wordCheck.state = d.bool(forKey: "grep.word") ? .on : .off
         recursiveCheck.state = d.object(forKey: "grep.recursive") as? Bool ?? true ? .on : .off
+        hiddenCheck.state = d.bool(forKey: "grep.hidden") ? .on : .off
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -59,7 +62,7 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
     func show(folder: URL?, pattern: String?) {
         if let folder { folderField.stringValue = folder.path }
         if folderField.stringValue.isEmpty {
-            folderField.stringValue = FileManager.default.homeDirectoryForCurrentUser.path
+            folderField.stringValue = UserDefaults.standard.string(forKey: "grep.folder") ?? ""
         }
         if let pattern, !pattern.isEmpty { patternField.stringValue = pattern }
         showWindow(nil)
@@ -114,8 +117,8 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         grid.rowSpacing = 8
         grid.columnSpacing = 8
         grid.column(at: 0).xPlacement = .trailing
-        for c in [regexCheck, caseCheck, wordCheck, recursiveCheck] { c.controlSize = .small }
-        let options = NSStackView(views: [regexCheck, caseCheck, wordCheck, recursiveCheck, encodingPopup])
+        for c in [regexCheck, caseCheck, wordCheck, recursiveCheck, hiddenCheck] { c.controlSize = .small }
+        let options = NSStackView(views: [regexCheck, caseCheck, wordCheck, recursiveCheck, hiddenCheck, encodingPopup])
         options.spacing = 14
         let buttons = NSStackView(views: [spinner, statusLabel, NSView(), stopButton, searchButton])
         buttons.spacing = 8
@@ -192,6 +195,8 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         d.set(caseCheck.state == .on, forKey: "grep.case")
         d.set(wordCheck.state == .on, forKey: "grep.word")
         d.set(recursiveCheck.state == .on, forKey: "grep.recursive")
+        d.set(hiddenCheck.state == .on, forKey: "grep.hidden")
+        d.set(folder.path, forKey: "grep.folder")
 
         let enc = encodingPopup.indexOfSelectedItem > 0 ? TextEncoding.allCases[encodingPopup.indexOfSelectedItem - 1] : nil
         let opts = GrepOptions(folder: folder,
@@ -200,8 +205,10 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
                                recursive: recursiveCheck.state == .on,
                                search: SearchOptions(regex: regexCheck.state == .on, caseSensitive: caseCheck.state == .on, wholeWord: wordCheck.state == .on),
                                encoding: enc)
+        var opts2 = opts
+        opts2.includeHidden = hiddenCheck.state == .on
         let search: GrepSearch
-        do { search = try GrepSearch(options: opts, pattern: pattern) } catch {
+        do { search = try GrepSearch(options: opts2, pattern: pattern) } catch {
             statusLabel.stringValue = "⚠︎ \(error.localizedDescription)"
             return
         }
@@ -209,7 +216,7 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         files = []
         byURL = [:]
         hitCount = 0
-        rootFolder = folder
+        rootFolder = folder.resolvingSymlinksInPath()
         outline.reloadData()
         let t = CancelToken()
         token = t
@@ -219,7 +226,10 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         statusLabel.stringValue = "検索中…"
         flushTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.flush() }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let summary = search.run(cancel: t) { hits in
+            let summary = search.run(cancel: t, onProgress: { n in
+                guard let self else { return }
+                self.lock.lock(); self.searchedFiles = n; self.lock.unlock()
+            }) { hits in
                 guard let self else { return }
                 self.lock.lock(); self.pendingHits += hits; self.lock.unlock()
             }
@@ -234,8 +244,12 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
     private func flush() {
         lock.lock()
         let hits = pendingHits
+        let searched = searchedFiles
         pendingHits.removeAll()
         lock.unlock()
+        if token?.isCancelled == false || flushTimer != nil {
+            statusLabel.stringValue = "検索中… \(hitCount + hits.count) 件（\(searched) ファイル）"
+        }
         guard !hits.isEmpty else { return }
         for h in hits {
             if let f = byURL[h.url] { f.hits.append(HitBox(h)) } else {
@@ -246,7 +260,6 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
             }
         }
         hitCount += hits.count
-        statusLabel.stringValue = "検索中… \(hitCount) 件"
         outline.reloadData()
     }
 
@@ -322,7 +335,8 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         }()
         if let f = item as? FileNode {
             cell.imageView?.image = NSWorkspace.shared.icon(forFile: f.url.path)
-            let rel = rootFolder.map { f.url.path.replacingOccurrences(of: $0.path + "/", with: "") } ?? f.url.path
+            let full = f.url.resolvingSymlinksInPath().path
+            let rel = rootFolder.flatMap { root in full.hasPrefix(root.path + "/") ? String(full.dropFirst(root.path.count + 1)) : nil } ?? f.url.path
             let s = NSMutableAttributedString(string: rel, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)])
             s.append(NSAttributedString(string: "  \(f.hits.count)", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
             cell.textField?.attributedStringValue = s
