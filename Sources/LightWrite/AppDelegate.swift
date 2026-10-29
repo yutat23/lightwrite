@@ -8,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         _ = SettingsStore.shared
         NSApp.mainMenu = buildMainMenu()
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
         applyAppearance()
         NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in self?.applyAppearance() }
     }
@@ -28,6 +30,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
+    }
+
+    // MARK: Services (Finder / file manager context menu)
+
+    private func fileURLs(_ pboard: NSPasteboard) -> [URL] {
+        (pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    /// 「LightWriteで開く」: opens the selected files.
+    @objc func openFilesService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = fileURLs(pboard)
+        guard !urls.isEmpty else { error.pointee = "ファイルが選択されていません"; return }
+        NSApp.activate(ignoringOtherApps: true)
+        for url in urls {
+            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, err in
+                if let err { NSApp.presentError(err) }
+            }
+        }
+    }
+
+    /// 「LightWriteでGrep」: opens the Grep window for the selected folder.
+    @objc func grepFolderService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        guard let folder = fileURLs(pboard).first else { error.pointee = "フォルダが選択されていません"; return }
+        NSApp.activate(ignoringOtherApps: true)
+        GrepWindowController.shared.show(folder: folder, pattern: nil)
     }
 
     // MARK: Actions

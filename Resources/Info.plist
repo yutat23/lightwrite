@@ -30,6 +30,43 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Lightweight text editor for macOS</string>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>LightWriteで開く</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openFilesService</string>
+			<key>NSPortName</key>
+			<string>LightWrite</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>LightWriteでGrep</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>grepFolderService</string>
+			<key>NSPortName</key>
+			<string>LightWrite</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

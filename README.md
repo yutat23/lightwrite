@@ -16,7 +16,17 @@ scripts/bundle.sh            # build/LightWrite.app を生成（release）
 open build/LightWrite.app
 ```
 
-`/Applications` に置く場合は `cp -R build/LightWrite.app /Applications/` してください（ad-hoc 署名のため、初回は右クリック →「開く」が必要な場合があります）。
+### インストールと Finder の右クリックメニュー
+
+```sh
+scripts/install.sh           # /Applications にインストールし、Launch Services とサービスに登録
+```
+
+- **このアプリケーションで開く**: Finder やほかのファイラで右クリック →「このアプリケーションで開く」→ LightWrite。拡張子ごとに既定にしたい場合は、ファイルの「情報を見る」（⌘I）→「このアプリケーションで開く」で LightWrite を選び、「すべてを変更…」を押します。
+- **サービス**: 右クリックメニューの下部（項目が多い場合は「サービス」の中）に「LightWriteで開く」（ファイル）と「LightWriteでGrep」（フォルダ）が出ます。表示されないときは「システム設定 → キーボード → キーボードショートカット → サービス → ファイルとフォルダ」でオンにします。ここでショートカットキーも割り当てられます。
+- **Finder のツールバー**: ⌘ を押しながら LightWrite.app を Finder のツールバーへドラッグしておくと、ファイルをそのボタンにドロップして開けます。
+
+ad-hoc 署名のため、初回起動時に確認が出た場合は右クリック →「開く」を選んでください。
 
 ### テスト
 
