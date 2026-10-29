@@ -221,6 +221,14 @@ enum SelfTest {
         snapshot(wc, "editor")
         ed.setRect(RectSelection(anchorLine: 1, anchorCell: 5 * u, headLine: 3, headCell: 12 * u))
         snapshot(wc, "box")
+        if ProcessInfo.processInfo.environment["LIGHTWRITE_THEME_GALLERY"] != nil {
+            wc.findBar.controller?.hide()
+            ed.setSelections([Selection(anchor: 3, head: 9)])
+            for t in Theme.builtins {
+                ed.theme = t
+                snapshot(wc, "theme-" + t.name.replacingOccurrences(of: " ", with: "_"))
+            }
+        }
     }
 
     static func waitUntil(_ cond: @escaping () -> Bool, timeout: TimeInterval = 10, then: @escaping () -> Void) {

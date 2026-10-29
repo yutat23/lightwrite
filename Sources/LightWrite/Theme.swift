@@ -27,7 +27,10 @@ struct Theme: Codable, Equatable {
         tokens[t.rawValue].flatMap { NSColor(hex: $0) }
     }
 
-    static let builtins: [Theme] = [
+    /// Built-in themes. The first two are the light / dark fallbacks.
+    static let builtins: [Theme] = originals + popular
+
+    static let originals: [Theme] = [
         Theme(name: "Paper", isDark: false,
               background: "#FCFCFB", foreground: "#24292F", selection: "#B4D7FF", inactiveSelection: "#DCE3EA",
               currentLine: "#F2F4F7", caret: "#1F6FEB", gutterBackground: "#F7F7F5", gutterForeground: "#A0A6AD",

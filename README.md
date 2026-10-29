@@ -74,7 +74,7 @@ UTF-8（BOM 有無）、UTF-16 LE/BE、Shift_JIS（CP932）、EUC-JP（eucJP-ms�
 
 - **設定画面**（⌘,）: 外観モード、テーマ、フォント、サイズ、行間、タブ幅、ソフトタブ、折り返し、行番号、カーソル行強調、ページガイド、不可視文字、新規書類の文字コードなど
 - **settings.json**（`~/Library/Application Support/LightWrite/settings.json`）: すべての設定を JSON で編集でき、保存すると即座に反映されます。`languageOverrides` で言語ごとのタブ幅・ソフトタブ・折り返しを指定できます
-- **テーマ**: `Themes/*.json` に追加（設定 → 詳細 →「サンプルテーマを作成」で雛形を作れます）。組み込み: Paper / Sepia（ライト）、Midnight / Ocean / Contrast（ダーク）
+- **テーマ**: `Themes/*.json` に追加（設定 → 詳細 →「サンプルテーマを作成」で雛形を作れます）。組み込み: ライト = Paper, Sepia, Solarized Light, One Light, Gruvbox Light, GitHub Light, Catppuccin Latte ／ ダーク = Midnight, Ocean, Contrast, Solarized Dark, Monokai, Dracula, Nord, One Dark, Gruvbox Dark, Tokyo Night, GitHub Dark, Catppuccin Mocha。「表示 → テーマ」メニューか設定画面で切り替えます
 - **シンタックス定義**: `Syntaxes/*.json` に `LanguageDefinition` 形式で追加（同名の定義は組み込みを上書き）。組み込みは Swift, C, C++/Obj-C, C#, Java, Kotlin, Go, Rust, JavaScript, TypeScript, Python, Ruby, PHP, Shell, Batch, PowerShell, SQL, HTML, XML, CSS, JSON, YAML, TOML, INI, Markdown, Makefile, Dockerfile, Lua, Perl, Diff, Log
 
 ## 構成
