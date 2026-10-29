@@ -180,16 +180,26 @@ final class SaveOptionsView: NSView {
         encPopup.target = self; encPopup.action = #selector(changed)
         eolPopup.target = self; eolPopup.action = #selector(changed)
         bomCheck.target = self; bomCheck.action = #selector(changed)
-        let encLabel = NSTextField(labelWithString: "文字コード:")
-        let eolLabel = NSTextField(labelWithString: "改行:")
-        let stack = NSStackView(views: [encLabel, encPopup, eolLabel, eolPopup, bomCheck])
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        // Two compact rows so the view fits even the narrow save sheet.
+        let grid = NSGridView(views: [
+            [NSTextField(labelWithString: "文字コード:"), encPopup],
+            [NSTextField(labelWithString: "改行:"), NSStackView(views: [eolPopup, bomCheck])],
         ])
+        grid.rowSpacing = 8
+        grid.columnSpacing = 8
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowAlignment = .firstBaseline
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(grid)
+        let pad: CGFloat = 12
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            grid.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -pad),
+            grid.centerXAnchor.constraint(equalTo: centerXAnchor),
+            grid.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: pad),
+        ])
+        let size = grid.fittingSize
+        setFrameSize(NSSize(width: size.width + pad * 2, height: size.height + pad * 2))
         updateBOM()
     }
 

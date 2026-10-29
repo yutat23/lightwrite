@@ -222,6 +222,14 @@ enum SelfTest {
         snapshot(wc, "editor")
         ed.setRect(RectSelection(anchorLine: 1, anchorCell: 5 * u, headLine: 3, headCell: 12 * u))
         snapshot(wc, "box")
+        if let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SNAPSHOT_DIR"], let doc = wc.doc {
+            let v = SaveOptionsView(document: doc)
+            print("save options size", v.frame.size)
+            if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/saveoptions.png"))
+            }
+        }
         if ProcessInfo.processInfo.environment["LIGHTWRITE_THEME_GALLERY"] != nil {
             wc.findBar.controller?.hide()
             ed.setSelections([Selection(anchor: 3, head: 9)])
