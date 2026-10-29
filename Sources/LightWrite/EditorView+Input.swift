@@ -144,7 +144,7 @@ extension EditorView: NSTextInputClient {
             rel = displayByte(line: line, modelOffset: off)
         }
         let p = displayCaretPoint(line: line, display: rel)
-        let r = NSRect(x: p.x, y: p.y, width: cellWidth, height: lineHeight)
+        let r = NSRect(x: p.x, y: p.y, width: halfWidth, height: lineHeight)
         guard let window else { return r }
         return window.convertToScreen(convert(r, to: nil))
     }
@@ -455,12 +455,12 @@ extension EditorView: NSTextInputClient {
         if softTabs {
             let tab = layout.params.tabWidth
             if rect != nil {
-                rectReplace(String(repeating: " ", count: tab - (rect!.cells.0 % tab)))
+                rectReplace(String(repeating: " ", count: tab - (rect!.cells.0 / cellsPerHalf) % tab))
                 return
             }
             model.apply(model.selections.map { s in
                 let cell = visualPos(of: s.range.lowerBound).cell
-                return TextEdit(s.range, String(repeating: " ", count: tab - cell % tab))
+                return TextEdit(s.range, String(repeating: " ", count: tab - (cell / cellsPerHalf) % tab))
             }, kind: .typing)
             afterEdit()
         } else {

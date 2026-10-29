@@ -119,7 +119,7 @@ final class EditorView: NSView {
 
     init(model: TextModel, metrics: FontMetrics, widths: CellWidthTable) {
         self.model = model
-        layout = EditorLayout(model: model, metrics: metrics, widths: widths, params: LayoutParams(tabWidth: SettingsStore.shared.settings.tabWidth))
+        layout = EditorLayout(model: model, metrics: metrics, widths: widths, params: LayoutParams(tabWidth: SettingsStore.shared.settings.tabWidth, asciiWidth: FontMetrics.cellsPerHalf))
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
@@ -147,6 +147,8 @@ final class EditorView: NSView {
     var metrics: FontMetrics { layout.metrics }
     var lineHeight: CGFloat { layout.metrics.lineHeight }
     var cellWidth: CGFloat { layout.metrics.cellWidth }
+    var halfWidth: CGFloat { layout.metrics.halfWidth }
+    var cellsPerHalf: Int { layout.params.asciiWidth }
 
     func apply(settings s: AppSettings, metrics: FontMetrics, widths: CellWidthTable, dark: Bool) {
         settings = s
@@ -162,9 +164,10 @@ final class EditorView: NSView {
 
     func currentParams() -> LayoutParams {
         let tab = settings.tabWidth(for: languageName)
-        guard wrapEnabled else { return LayoutParams(tabWidth: tab) }
+        let unit = FontMetrics.cellsPerHalf
+        guard wrapEnabled else { return LayoutParams(tabWidth: tab, asciiWidth: unit) }
         let w = bounds.width - textOriginX - textInset - 14
-        return LayoutParams(tabWidth: tab, wrapColumns: max(20, Int(w / cellWidth)))
+        return LayoutParams(tabWidth: tab, wrapColumns: max(20 * unit, Int(w / cellWidth)), asciiWidth: unit)
     }
 
     func applyLayoutParams() {
@@ -199,7 +202,7 @@ final class EditorView: NSView {
 
     func updateGutterWidth() {
         let digits = max(3, String(model.table.lineCount).count)
-        let w = ceil(CGFloat(digits) * cellWidth + cellWidth * 2.2)
+        let w = ceil(CGFloat(digits) * halfWidth + halfWidth * 2.2)
         if w != gutterWidth {
             gutterWidth = w
             if wrapEnabled && currentParams() != layout.params { applyLayoutParams() }
@@ -211,7 +214,7 @@ final class EditorView: NSView {
         let visible = sv.contentView.bounds.size
         var h = CGFloat(layout.totalRows) * lineHeight + topInset * 2
         if settings.scrollPastEnd { h += max(0, visible.height - lineHeight * 3) }
-        let w = wrapEnabled ? visible.width : max(visible.width, textOriginX + CGFloat(layout.maxCells + 4) * cellWidth + textInset)
+        let w = wrapEnabled ? visible.width : max(visible.width, textOriginX + CGFloat(layout.maxCells) * cellWidth + halfWidth * 4 + textInset)
         let size = NSSize(width: w, height: max(h, visible.height))
         if sv.sizer.frame.size != size { sv.sizer.setFrameSize(size) }
     }
@@ -335,8 +338,8 @@ final class EditorView: NSView {
         if !wrapEnabled {
             let x = textOriginX + CGFloat(v.cell) * cellWidth
             let left = vis.minX + textOriginX
-            let right = vis.maxX - cellWidth * 2
-            if x < left { origin.x = max(0, x - textOriginX - cellWidth * 8) } else if x > right { origin.x = x - vis.width + cellWidth * 8 }
+            let right = vis.maxX - halfWidth * 2
+            if x < left { origin.x = max(0, x - textOriginX - halfWidth * 8) } else if x > right { origin.x = x - vis.width + halfWidth * 8 }
         }
         if origin != vis.origin { scroll(to: origin) }
     }

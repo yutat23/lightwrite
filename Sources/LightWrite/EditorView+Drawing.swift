@@ -25,8 +25,8 @@ final class RowRender {
 private let colorKey = NSAttributedString.Key("LWColor")
 
 extension EditorView {
-    static let longRowCells = 4000
-    static let clipBlock = 1024
+    static let longRowCells = 4000 * FontMetrics.cellsPerHalf
+    static let clipBlock = 1024 * FontMetrics.cellsPerHalf
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -95,7 +95,7 @@ extension EditorView {
                     if lo > hi || (lo == hi && !includesNewline) { continue }
                     let x0 = CGFloat(layout.cellAndRow(e, byte: lo).cell - rowCell) * cw
                     var x1 = CGFloat(cellIn(e, byte: hi, row: sub) - rowCell) * cw
-                    if includesNewline { x1 += cw * 0.7 }
+                    if includesNewline { x1 += halfWidth * 0.7 }
                     if x1 > x0 { ctx.fill(NSRect(x: tx + x0, y: y, width: x1 - x0, height: lh)) }
                 }
             }
@@ -134,7 +134,7 @@ extension EditorView {
 
 
         if settings.showPageGuide {
-            let x = tx + CGFloat(settings.pageGuideColumn) * cw
+            let x = tx + CGFloat(settings.pageGuideColumn) * halfWidth
             ctx.setFillColor(theme.color(theme.pageGuide).cgColor)
             ctx.fill(NSRect(x: floor(x), y: dirtyRect.minY, width: 1, height: dirtyRect.height))
         }
@@ -188,7 +188,7 @@ extension EditorView {
             if a > b || (a == b && !m.isEmpty) { continue }
             let x0 = CGFloat(layout.cellAndRow(e, byte: a).cell - rowCell) * cellWidth
             var x1 = CGFloat(cellIn(e, byte: b, row: sub) - rowCell) * cellWidth
-            if m.upperBound > info.end { x1 += cellWidth * 0.5 }
+            if m.upperBound > info.end { x1 += halfWidth * 0.5 }
             let isCurrent = m == currentFindMatch
             ctx.setFillColor(theme.color(isCurrent ? theme.findCurrent : theme.findMatch).cgColor)
             let r = NSRect(x: tx + x0, y: y + 1, width: max(2, x1 - x0), height: lineHeight - 2)
@@ -289,7 +289,7 @@ extension EditorView {
             let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: activeLines.contains(line) ? current : normal]
             let ct = CTLineCreateWithAttributedString(NSAttributedString(string: String(line + 1), attributes: attr))
             let w = CTLineGetTypographicBounds(ct, nil, nil, nil)
-            ctx.textPosition = CGPoint(x: gw - CGFloat(w) - cellWidth * 1.1, y: y + metrics.baseline)
+            ctx.textPosition = CGPoint(x: gw - CGFloat(w) - halfWidth * 1.1, y: y + metrics.baseline)
             CTLineDraw(ct, ctx)
         }
     }
@@ -298,7 +298,7 @@ extension EditorView {
 
     private func drawInvisibles(_ ctx: CGContext, _ r: RowRender, x: CGFloat, baseY: CGFloat, y: CGFloat) {
         let color = theme.color(theme.invisible).cgColor
-        let cw = cellWidth
+        let cw = halfWidth
         ctx.setStrokeColor(color)
         ctx.setFillColor(color)
         if settings.invisibles.tabs {
@@ -368,7 +368,7 @@ extension EditorView {
         units.reserveCapacity(rr.count)
 
         e.bytes.withUnsafeBufferPointer { p in
-            let walker = CellWalker(bytes: p, tabWidth: params.tabWidth, width: widthFn)
+            let walker = CellWalker(bytes: p, params: params, width: widthFn)
             var i = rr.lowerBound
             var cell = rowCell
             var end = rr.upperBound

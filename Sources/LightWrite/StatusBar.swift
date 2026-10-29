@@ -89,10 +89,10 @@ final class StatusBar: NSView {
         let sels = editor.model.selections
         if let s = sels.last {
             let v = editor.visualPos(of: s.head)
-            position.title = "行 \(v.line + 1), 桁 \(v.cell + 1)"
+            position.title = "行 \(v.line + 1), 桁 \(v.cell / editor.cellsPerHalf + 1)"
         }
         if let r = editor.rect {
-            selection.stringValue = "矩形 \(r.lines.count) 行 × \(r.cells.1 - r.cells.0) 桁"
+            selection.stringValue = "矩形 \(r.lines.count) 行 × \((r.cells.1 - r.cells.0 + editor.cellsPerHalf - 1) / editor.cellsPerHalf) 桁"
         } else if sels.count > 1 {
             selection.stringValue = "\(sels.count) 個のカーソル"
         } else if let s = sels.last, !s.isEmpty {

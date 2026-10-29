@@ -1,10 +1,16 @@
 import AppKit
 import LightWriteCore
 
-/// Font metrics for the cell grid.
+/// Font metrics for the layout grid. A cell is 1/`cellsPerHalf` of a half-width character, so
+/// characters from fallback fonts (e.g. Japanese) can keep their natural advance.
 struct FontMetrics {
+    static let cellsPerHalf = 6
+
     let font: NSFont
     let ctFont: CTFont
+    /// Advance of one half-width character.
+    let halfWidth: CGFloat
+    /// Width of one layout cell.
     let cellWidth: CGFloat
     let lineHeight: CGFloat
     let ascent: CGFloat
@@ -20,7 +26,8 @@ struct FontMetrics {
         CTFontGetGlyphsForCharacters(ctFont, &ch, &glyph, 1)
         var adv = CGSize.zero
         CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &glyph, &adv, 1)
-        cellWidth = max(1, adv.width)
+        halfWidth = max(1, adv.width)
+        cellWidth = halfWidth / CGFloat(FontMetrics.cellsPerHalf)
         ascent = CTFontGetAscent(ctFont)
         descent = CTFontGetDescent(ctFont)
         let natural = ascent + descent + CTFontGetLeading(ctFont)
@@ -29,16 +36,23 @@ struct FontMetrics {
     }
 }
 
-/// Cell widths measured against the actual font (with fallback fonts), cached per scalar.
+/// Character widths in cells, measured against the actual font (with fallback fonts), cached per scalar.
+/// With `fullWidthGrid` every character snaps to 1 or 2 half-width columns (Sakura-style alignment);
+/// otherwise characters keep their natural advance, rounded to cells.
 final class CellWidthTable: @unchecked Sendable {
     let font: CTFont
+    let halfWidth: CGFloat
     let cellWidth: CGFloat
+    let fullWidthGrid: Bool
+    private let half = FontMetrics.cellsPerHalf
     private let table: UnsafeMutablePointer<UInt8>
     static let size = 0x110000
 
-    init(metrics: FontMetrics) {
+    init(metrics: FontMetrics, fullWidthGrid: Bool) {
         font = metrics.ctFont
+        halfWidth = metrics.halfWidth
         cellWidth = metrics.cellWidth
+        self.fullWidthGrid = fullWidthGrid
         table = UnsafeMutablePointer<UInt8>.allocate(capacity: CellWidthTable.size)
         table.initialize(repeating: 0, count: CellWidthTable.size)
     }
@@ -47,8 +61,8 @@ final class CellWidthTable: @unchecked Sendable {
 
     @inline(__always)
     func cells(_ v: UInt32) -> Int {
-        if v < 0x7F { return 1 }
-        guard v < CellWidthTable.size else { return 1 }
+        if v < 0x7F { return half }
+        guard v < CellWidthTable.size else { return half }
         let cached = table[Int(v)]
         if cached != 0 { return Int(cached) - 1 }
         let w = measure(v)
@@ -57,10 +71,10 @@ final class CellWidthTable: @unchecked Sendable {
     }
 
     private func measure(_ v: UInt32) -> Int {
-        if v < 0xA0 { return 1 }
+        if v < 0xA0 { return half }
         if CharWidth.isZeroWidth(v) { return 0 }
-        if CharWidth.isWide(v) { return 2 }
-        guard let scalar = Unicode.Scalar(v) else { return 1 }
+        if fullWidthGrid && CharWidth.isWide(v) { return half * 2 }
+        guard let scalar = Unicode.Scalar(v) else { return half }
         let units = Array(String(Character(scalar)).utf16)
         var glyphs = [CGGlyph](repeating: 0, count: units.count)
         var f = font
@@ -71,7 +85,9 @@ final class CellWidthTable: @unchecked Sendable {
         }
         var adv = CGSize.zero
         CTFontGetAdvancesForGlyphs(f, .horizontal, &glyphs, &adv, 1)
-        return adv.width > cellWidth * 1.4 ? 2 : 1
+        if fullWidthGrid { return adv.width > halfWidth * 1.4 ? half * 2 : half }
+        // Natural advance, clamped to 1…2 half-width characters.
+        return min(half * 2, max(half / 2, Int((adv.width / cellWidth).rounded())))
     }
 
     var function: CellWidthFunction { { [unowned self] in self.cells($0) } }
@@ -342,7 +358,7 @@ final class EditorLayout {
     func cellAndRow(_ e: LineEntry, byte rel: Int) -> (cell: Int, row: Int) {
         let r = e.layout.row(forByte: rel)
         let cell = e.bytes.withUnsafeBufferPointer { p in
-            CellWalker(bytes: p, tabWidth: params.tabWidth, width: widths.function)
+            CellWalker(bytes: p, params: params, width: widths.function)
                 .cell(atByte: rel, from: e.layout.mark(beforeByte: rel))
         }
         return (cell, r)
@@ -354,7 +370,7 @@ final class EditorLayout {
         let isLastRow = row == e.layout.rowCount - 1
         let mark = e.layout.mark(beforeCell: max(0, Int(cell)), row: row)
         let b = e.bytes.withUnsafeBufferPointer { p in
-            CellWalker(bytes: p, tabWidth: params.tabWidth, width: widths.function)
+            CellWalker(bytes: p, params: params, width: widths.function)
                 .byte(nearestCell: cell, from: mark, limit: rr.upperBound)
         }
         // On a wrapped row, the row-end offset belongs to the next row; stay before it.
@@ -367,7 +383,7 @@ final class EditorLayout {
     /// Relative byte range covering cells [c0, c1) in a line, including partially covered characters.
     func byteRange(_ e: LineEntry, cells c0: Int, _ c1: Int) -> (Range<Int>, startCell: Int, endCell: Int) {
         e.bytes.withUnsafeBufferPointer { p in
-            let w = CellWalker(bytes: p, tabWidth: params.tabWidth, width: widths.function)
+            let w = CellWalker(bytes: p, params: params, width: widths.function)
             let s = w.byte(atOrAfterCell: c0, from: e.layout.mark(beforeCell: c0), limit: p.count)
             var eb = w.byte(atOrAfterCell: c1, from: e.layout.mark(beforeCell: c1), limit: p.count)
             if eb.cell < c1 && eb.byte < p.count {

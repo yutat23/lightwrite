@@ -97,6 +97,8 @@ private struct AppearancePane: View {
                     Text(String(format: "%.2f", model.s.lineSpacing)).monospacedDigit().frame(width: 40)
                 }
                 Toggle("リガチャを使う", isOn: $model.s.useLigatures)
+                Toggle("全角文字を半角2文字分の幅にそろえる", isOn: $model.s.fullWidthGrid)
+                    .help("オンにすると桁がそろいますが、等幅でない日本語フォントでは文字の間隔が広がります")
             }
         }
         .formStyle(.grouped)

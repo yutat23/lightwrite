@@ -52,6 +52,7 @@ enum SelfTest {
     static func scenarios() {
         let (doc, wc, ed) = newEditor()
         let none = NSRange(location: NSNotFound, length: 0)
+        let u = Double(FontMetrics.cellsPerHalf)
         var text: String { ed.model.table.string }
 
         section("Typing and IME")
@@ -100,7 +101,7 @@ enum SelfTest {
         check(text == "abc\ndef\nghi", "undo line operations")
 
         section("Box selection")
-        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1, headLine: 2, headCell: 2))
+        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1 * u, headLine: 2, headCell: 2 * u))
         check(ed.model.selections.count == 3, "box creates one range per line")
         ed.copy(nil)
         check(NSPasteboard.general.string(forType: .string) == "b\ne\nh", "box copy")
@@ -112,12 +113,12 @@ enum SelfTest {
         check(text == "aXYc\ndXYf\ngXYi", "box backspace")
         ed.selectAll(nil)
         ed.insertText("ab\na\nabcd", replacementRange: none)
-        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 3, headLine: 2, headCell: 3))
+        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 3 * u, headLine: 2, headCell: 3 * u))
         ed.insertText("|", replacementRange: none)
         check(text == "ab |\na  |\nabc|d", "virtual space padding")
         ed.selectAll(nil)
         ed.insertText("漢字abc\nabcdef", replacementRange: none)
-        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1, headLine: 1, headCell: 3))
+        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1 * u, headLine: 1, headCell: 3 * u))
         ed.copy(nil)
         check(NSPasteboard.general.string(forType: .string) == "漢字\nbc", "box includes partially covered wide chars")
         ed.cancelOperation(nil)
@@ -204,6 +205,7 @@ enum SelfTest {
     }
 
     static func sampleSnapshots(_ wc: EditorWindowController, _ ed: EditorView) {
+        let u = Double(FontMetrics.cellsPerHalf)
         ed.selectAll(nil)
         ed.insertText("""
         // サンプル: 日本語と English の混在
@@ -217,7 +219,7 @@ enum SelfTest {
         ed.setSelections([Selection(anchor: 3, head: 9)])
         wc.showFind(nil)
         snapshot(wc, "editor")
-        ed.setRect(RectSelection(anchorLine: 1, anchorCell: 5, headLine: 3, headCell: 12))
+        ed.setRect(RectSelection(anchorLine: 1, anchorCell: 5 * u, headLine: 3, headCell: 12 * u))
         snapshot(wc, "box")
     }
 

@@ -11,18 +11,19 @@ final class EditorResources {
     private init() {
         let s = SettingsStore.shared.settings
         metrics = FontMetrics(font: s.font(), lineSpacing: s.lineSpacing)
-        widths = CellWidthTable(metrics: metrics)
-        key = "\(s.fontName)|\(s.fontSize)|\(s.lineSpacing)"
+        widths = CellWidthTable(metrics: metrics, fullWidthGrid: s.fullWidthGrid)
+        key = "\(s.fontName)|\(s.fontSize)|\(s.lineSpacing)|\(s.fullWidthGrid)"
     }
 
     func refresh() {
         let s = SettingsStore.shared.settings
-        let k = "\(s.fontName)|\(s.fontSize)|\(s.lineSpacing)"
+        let k = "\(s.fontName)|\(s.fontSize)|\(s.lineSpacing)|\(s.fullWidthGrid)"
         guard k != key else { return }
         key = k
         let old = metrics
         metrics = FontMetrics(font: s.font(), lineSpacing: s.lineSpacing)
-        if old.font != metrics.font || old.cellWidth != metrics.cellWidth { widths = CellWidthTable(metrics: metrics) }
+        widths = CellWidthTable(metrics: metrics, fullWidthGrid: s.fullWidthGrid)
+        _ = old
     }
 }
 

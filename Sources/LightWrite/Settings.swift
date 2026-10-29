@@ -26,6 +26,8 @@ struct AppSettings: Codable, Equatable {
     var fontSize: Double = 13
     var lineSpacing: Double = 1.3
     var useLigatures = false
+    /// Snap full-width characters to exactly two half-width columns (aligned, but wider gaps).
+    var fullWidthGrid = false
     var tabWidth = 4
     var softTabs = false
     var wrapLines = false

@@ -408,16 +408,21 @@ extension EditorView: NSMenuItemValidation {
             return RectSelection(anchorLine: v.line, anchorCell: Double(v.cell), headLine: v.line, headCell: Double(v.cell))
         }()
         r.headLine = max(0, min(table.lineFeeds, r.headLine + dLine))
-        r.headCell = max(0, r.headCell.rounded() + Double(dCell))
+        r.headCell = max(0, r.headCell.rounded() + Double(dCell * cellsPerHalf))
         setRect(r)
         let e = layout.entry(r.headLine)
         let (br, _, _) = layout.byteRange(e, cells: Int(r.headCell), Int(r.headCell))
         scrollToVisible(modelOffset(line: r.headLine, displayByte: br.lowerBound))
     }
 
+    /// Number of half-width spaces covering `cells` (rounded up).
+    private func spaces(_ cells: Int) -> Int {
+        max(0, (cells + cellsPerHalf - 1) / cellsPerHalf)
+    }
+
     private func textCells(_ s: String) -> Int {
         var c = 0
-        for u in s.unicodeScalars { c += u.value == 9 ? layout.params.tabWidth - c % layout.params.tabWidth : layout.widths.cells(u.value) }
+        for u in s.unicodeScalars { let tab = layout.params.tabWidth * cellsPerHalf; c += u.value == 9 ? tab - c % tab : layout.widths.cells(u.value) }
         return c
     }
 
@@ -436,7 +441,7 @@ extension EditorView: NSMenuItemValidation {
             if e.layout.totalCells < c0 {
                 if piece.isEmpty { continue }
                 let end = table.lineEnd(line)
-                edits.append(TextEdit(end..<end, String(repeating: " ", count: c0 - e.layout.totalCells) + piece))
+                edits.append(TextEdit(end..<end, String(repeating: " ", count: spaces(c0 - e.layout.totalCells)) + piece))
             } else {
                 let (br, _, _) = layout.byteRange(e, cells: c0, c1)
                 edits.append(TextEdit((ls + br.lowerBound)..<(ls + br.upperBound), piece))
@@ -465,7 +470,7 @@ extension EditorView: NSMenuItemValidation {
             edits.append(TextEdit((ls + br.lowerBound)..<(ls + br.upperBound), ""))
             if backward && line == r.headLine { newCell = sc }
         }
-        if backward && newCell == c0 { newCell = c0 - 1 }
+        if backward && newCell == c0 { newCell = max(0, c0 - cellsPerHalf) }
         guard !edits.isEmpty else {
             if backward { setRect(RectSelection(anchorLine: r.anchorLine, anchorCell: Double(newCell), headLine: r.headLine, headCell: Double(newCell))) }
             return
@@ -487,13 +492,13 @@ extension EditorView: NSMenuItemValidation {
         for (k, piece) in parts.enumerated() {
             let line = v.line + k
             if line > table.lineFeeds {
-                appended += "\n" + String(repeating: " ", count: col) + piece
+                appended += "\n" + String(repeating: " ", count: spaces(col)) + piece
                 continue
             }
             let e = layout.entry(line)
             if e.layout.totalCells < col {
                 let end = table.lineEnd(line)
-                edits.append(TextEdit(end..<end, String(repeating: " ", count: col - e.layout.totalCells) + piece))
+                edits.append(TextEdit(end..<end, String(repeating: " ", count: spaces(col - e.layout.totalCells)) + piece))
             } else {
                 let (br, _, _) = layout.byteRange(e, cells: col, col)
                 let at = lineStart(line) + br.lowerBound

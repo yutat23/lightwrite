@@ -60,12 +60,16 @@ public enum CharWidth {
 public typealias CellWidthFunction = (UInt32) -> Int
 
 public struct LayoutParams: Equatable {
+    /// Tab width in characters.
     public var tabWidth: Int
-    /// Wrap column count, or nil for no wrapping.
+    /// Wrap width in cells, or nil for no wrapping.
     public var wrapColumns: Int?
+    /// Cells occupied by one half-width (ASCII) character. Cells are the layout's width unit.
+    public var asciiWidth: Int
 
-    public init(tabWidth: Int = 4, wrapColumns: Int? = nil) {
+    public init(tabWidth: Int = 4, wrapColumns: Int? = nil, asciiWidth: Int = 1) {
         self.tabWidth = max(1, tabWidth)
+        self.asciiWidth = max(1, asciiWidth)
         self.wrapColumns = wrapColumns.map { max(8, $0) }
     }
 }
@@ -97,7 +101,8 @@ public struct LineLayout {
         rows = [Mark(byte: 0, cell: 0)]
         checkpoints = [Mark(byte: 0, cell: 0)]
         guard let p = bytes.baseAddress, n > 0 else { totalCells = 0; return }
-        let tab = params.tabWidth
+        let unit = params.asciiWidth
+        let tab = params.tabWidth * unit
         let wrap = params.wrapColumns ?? Int.max
         var i = 0
         var cell = 0
@@ -113,7 +118,7 @@ public struct LineLayout {
             if noWrap && i + 8 <= n && i + 8 < nextCheckpoint {
                 let word = TextScan.load64(p + i)
                 if word & TextScan.highs == 0 && TextScan.zeroBytes(word ^ tabs) == 0 {
-                    cell += 8
+                    cell += 8 * unit
                     i += 8
                     continue
                 }
@@ -122,7 +127,7 @@ public struct LineLayout {
             var v: UInt32, len: Int, w: Int
             if b < 0x80 {
                 v = UInt32(b); len = 1
-                w = b == 9 ? tab - (cell % tab) : 1
+                w = b == 9 ? tab - (cell % tab) : unit
             } else {
                 (v, len) = decodeUTF8(p, i, n)
                 w = followsZWJ(p, i) ? 0 : width(v)
@@ -132,7 +137,7 @@ public struct LineLayout {
                 if i > rows[rows.count - 1].byte { breakByte = i; breakCell = cell }
             }
             if w > 0 && cell - rowCell + w > wrap && i > rows[rows.count - 1].byte {
-                if LineLayout.isHangingPunctuation(v) && cell - rowCell + w <= wrap + 2 {
+                if LineLayout.isHangingPunctuation(v) && cell - rowCell + w <= wrap + 2 * unit {
                     // Kinsoku: let closing punctuation hang past the edge.
                 } else if isWordChar && !prevWasSpaceOrWide && breakByte > rows[rows.count - 1].byte {
                     rows.append(Mark(byte: breakByte, cell: breakCell))
@@ -219,20 +224,26 @@ public struct CellWalker {
     let p: UnsafePointer<UInt8>
     let n: Int
     let tab: Int
+    let unit: Int
     let width: CellWidthFunction
 
-    public init(bytes: UnsafeBufferPointer<UInt8>, tabWidth: Int, width: @escaping CellWidthFunction) {
+    public init(bytes: UnsafeBufferPointer<UInt8>, tabWidth: Int, asciiWidth: Int = 1, width: @escaping CellWidthFunction) {
         p = bytes.baseAddress ?? UnsafePointer(bitPattern: 1)!
         n = bytes.count
-        tab = max(1, tabWidth)
+        unit = max(1, asciiWidth)
+        tab = max(1, tabWidth) * unit
         self.width = width
+    }
+
+    public init(bytes: UnsafeBufferPointer<UInt8>, params: LayoutParams, width: @escaping CellWidthFunction) {
+        self.init(bytes: bytes, tabWidth: params.tabWidth, asciiWidth: params.asciiWidth, width: width)
     }
 
     /// Width of the scalar at byte `i` when it starts at `cell`.
     @inline(__always)
     public func step(_ i: Int, cell: Int) -> (scalar: UInt32, len: Int, width: Int) {
         let b = p[i]
-        if b < 0x80 { return (UInt32(b), 1, b == 9 ? tab - (cell % tab) : 1) }
+        if b < 0x80 { return (UInt32(b), 1, b == 9 ? tab - (cell % tab) : unit) }
         let (v, len) = decodeUTF8(p, i, n)
         return (v, len, followsZWJ(p, i) ? 0 : width(v))
     }
