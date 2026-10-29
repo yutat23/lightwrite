@@ -1,0 +1,361 @@
+import AppKit
+import LightWriteCore
+
+/// Font metrics and width table shared by all editors (rebuilt when font settings change).
+final class EditorResources {
+    static let shared = EditorResources()
+    private(set) var metrics: FontMetrics
+    private(set) var widths: CellWidthTable
+    private var key = ""
+
+    private init() {
+        let s = SettingsStore.shared.settings
+        metrics = FontMetrics(font: s.font(), lineSpacing: s.lineSpacing)
+        widths = CellWidthTable(metrics: metrics)
+        key = "\(s.fontName)|\(s.fontSize)|\(s.lineSpacing)"
+    }
+
+    func refresh() {
+        let s = SettingsStore.shared.settings
+        let k = "\(s.fontName)|\(s.fontSize)|\(s.lineSpacing)"
+        guard k != key else { return }
+        key = k
+        let old = metrics
+        metrics = FontMetrics(font: s.font(), lineSpacing: s.lineSpacing)
+        if old.font != metrics.font || old.cellWidth != metrics.cellWidth { widths = CellWidthTable(metrics: metrics) }
+    }
+}
+
+final class EditorWindowController: NSWindowController, NSWindowDelegate, EditorViewDelegate, NSToolbarDelegate, NSMenuItemValidation {
+    let editor: EditorView
+    let scrollView: EditorScrollView
+    let findBar: FindBar
+    let statusBar: StatusBar
+    private var findBarHeight: NSLayoutConstraint!
+    private var statusHeight: NSLayoutConstraint!
+    private var settingsObserver: Any?
+    private var scrollObserver: Any?
+
+    var doc: Document? { document as? Document }
+
+    init(document: Document) {
+        let res = EditorResources.shared
+        editor = EditorView(model: document.model, metrics: res.metrics, widths: res.widths)
+        scrollView = EditorScrollView(frame: .zero)
+        findBar = FindBar()
+        statusBar = StatusBar()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.minSize = NSSize(width: 420, height: 240)
+        window.tabbingIdentifier = "LightWriteEditor"
+        window.tabbingMode = SettingsStore.shared.settings.openInTabs ? .preferred : .automatic
+        window.toolbarStyle = .unifiedCompact
+        window.titlebarSeparatorStyle = .line
+        super.init(window: window)
+        window.delegate = self
+        shouldCascadeWindows = true
+        setupContent()
+        setupToolbar()
+        editor.delegate = self
+        findBar.controller = FindController(editor: editor, bar: findBar, window: self)
+        statusBar.windowController = self
+
+        settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.applySettings()
+        }
+        scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+            self?.editor.scrollDidChange()
+        }
+        window.center()
+    }
+
+    override var document: AnyObject? {
+        didSet { if document != nil { documentDidLoad() } }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let o = settingsObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = scrollObserver { NotificationCenter.default.removeObserver(o) }
+    }
+
+    private func setupContent() {
+        guard let content = window?.contentView else { return }
+        scrollView.install(editor)
+        for v in [findBar, scrollView, statusBar] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
+        findBarHeight = findBar.heightAnchor.constraint(equalToConstant: 0)
+        statusHeight = statusBar.heightAnchor.constraint(equalToConstant: StatusBar.height)
+        NSLayoutConstraint.activate([
+            findBar.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor),
+            findBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            findBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            findBarHeight,
+            scrollView.topAnchor.constraint(equalTo: findBar.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            statusBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            statusBar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            statusHeight,
+        ])
+        findBar.isHidden = true
+    }
+
+    // MARK: Document
+
+    func documentDidLoad() {
+        guard let doc else { return }
+        editor.findMatches = []
+        languageDidChange()
+        let s = SettingsStore.shared.settings
+        editor.wrapEnabled = doc.isLarge ? false : s.wrapLines(for: doc.languageName)
+        applySettings()
+        editor.setSelections([Selection(0)])
+        editor.scroll(to: .zero)
+        updateStatus()
+        if doc.invalidSequences > 0 {
+            statusBar.flash("⚠︎ \(doc.encoding.displayName) として解釈できないバイトが \(doc.invalidSequences) 箇所あります")
+        } else if doc.mixedLineEndings {
+            statusBar.flash("改行コードが混在しています。保存時に \(doc.lineEnding.displayName) に統一されます")
+        } else if doc.isLarge {
+            statusBar.flash("大きなファイルのため、シンタックスハイライトと折り返しを無効にしました")
+        }
+    }
+
+    func languageDidChange() {
+        guard let doc else { return }
+        editor.languageName = doc.languageName
+        if doc.isLarge || doc.languageName == nil {
+            editor.highlighter = nil
+        } else if let lang = LanguageRegistry.language(named: doc.languageName!) {
+            editor.highlighter = SyntaxHighlighter(language: lang)
+        }
+        editor.softTabs = SettingsStore.shared.settings.softTabs(for: doc.languageName)
+        if editor.layout.params.tabWidth != SettingsStore.shared.settings.tabWidth(for: doc.languageName) {
+            editor.applyLayoutParams()
+        }
+        updateStatus()
+    }
+
+    func setLanguage(_ name: String?) {
+        doc?.languageName = name
+        languageDidChange()
+    }
+
+    func applySettings() {
+        let s = SettingsStore.shared.settings
+        EditorResources.shared.refresh()
+        let res = EditorResources.shared
+        switch s.appearance {
+        case .system: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+        let dark = window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        editor.apply(settings: s, metrics: res.metrics, widths: res.widths, dark: dark)
+        statusHeight.constant = s.showStatusBar ? StatusBar.height : 0
+        statusBar.isHidden = !s.showStatusBar
+        let bg = editor.theme.color(editor.theme.background)
+        scrollView.backgroundColor = bg
+        window?.backgroundColor = bg
+        findBar.refreshAppearance()
+        window?.invalidateCursorRects(for: editor)
+    }
+
+    func windowDidChangeEffectiveAppearance() { applySettings() }
+
+    // MARK: EditorViewDelegate
+
+    func editorDidChangeText(_ editor: EditorView, change: TextChange) {
+        doc?.updateDirtyState()
+        findBar.controller?.textDidChange()
+    }
+
+    func editorDidChangeSelection(_ editor: EditorView) {
+        updateStatus()
+    }
+
+    func updateStatus() {
+        guard let doc else { return }
+        statusBar.update(editor: editor, document: doc)
+    }
+
+    // MARK: Window
+
+    override func windowTitle(forDocumentDisplayName displayName: String) -> String { displayName }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        editor.needsDisplay = true
+        editor.restartBlink()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        editor.needsDisplay = true
+    }
+
+    override func windowDidLoad() {
+        super.windowDidLoad()
+        window?.makeFirstResponder(editor)
+    }
+
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        window?.makeFirstResponder(editor)
+    }
+
+    func setFindBarVisible(_ visible: Bool, height: CGFloat) {
+        findBar.isHidden = !visible
+        findBarHeight.constant = visible ? height : 0
+    }
+
+    // MARK: Actions (responder chain)
+
+    @objc func showFind(_ sender: Any?) { findBar.controller?.show(replace: false) }
+    @objc func showReplace(_ sender: Any?) { findBar.controller?.show(replace: true) }
+    @objc func findNextMatch(_ sender: Any?) { findBar.controller?.findNext(backwards: false) }
+    @objc func findPreviousMatch(_ sender: Any?) { findBar.controller?.findNext(backwards: true) }
+    @objc func useSelectionForFind(_ sender: Any?) { findBar.controller?.useSelection() }
+    @objc func replaceAllMatches(_ sender: Any?) { findBar.controller?.replaceAll() }
+
+    override func cancelOperation(_ sender: Any?) {
+        if !findBar.isHidden { findBar.controller?.hide() }
+    }
+
+    @objc func goToLine(_ sender: Any?) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "指定行へ移動"
+        alert.informativeText = "行番号（1〜\(editor.model.table.lineCount)）を入力してください。「行:桁」の形式も使えます。"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        let current = editor.model.table.line(at: editor.model.selections.last?.head ?? 0) + 1
+        field.placeholderString = "\(current)"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "移動")
+        alert.addButton(withTitle: "キャンセル")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] resp in
+            guard resp == .alertFirstButtonReturn, let self else { return }
+            let parts = field.stringValue.split(separator: ":").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard let line = parts.first else { return }
+            self.goTo(line: line, column: parts.count > 1 ? parts[1] : nil)
+        }
+    }
+
+    /// Moves the caret to a 1-based line and (character) column.
+    func goTo(line: Int, column: Int? = nil, length: Int = 0) {
+        let t = editor.model.table
+        let l = max(0, min(t.lineFeeds, line - 1))
+        var off = t.lineStart(l)
+        if let column, column > 1 {
+            let u = t.utf16Offset(at: off) + column - 1
+            off = min(t.lineEnd(l), t.offset(atUTF16: u))
+        }
+        var end = off
+        if length > 0 { end = min(t.lineEnd(l), t.offset(atUTF16: t.utf16Offset(at: off) + length)) }
+        editor.setSelections([Selection(anchor: off, head: end)], scroll: false)
+        editor.scrollToVisible(off, center: true)
+        window?.makeFirstResponder(editor)
+    }
+
+    @objc func toggleWrap(_ sender: Any?) {
+        editor.wrapEnabled.toggle()
+        editor.scrollToCaret()
+        updateStatus()
+    }
+
+    @objc func toggleInvisibles(_ sender: Any?) {
+        SettingsStore.shared.update { s in
+            let on = s.invisibles.tabs || s.invisibles.spaces || s.invisibles.newlines
+            s.invisibles = on ? InvisibleSettings(tabs: false, spaces: false, fullwidthSpaces: false, newlines: false, endOfFile: false)
+                : InvisibleSettings(tabs: true, spaces: true, fullwidthSpaces: true, newlines: true, endOfFile: true)
+        }
+    }
+
+    @objc func toggleLineNumbers(_ sender: Any?) { SettingsStore.shared.update { $0.showLineNumbers.toggle() } }
+    @objc func toggleStatusBar(_ sender: Any?) { SettingsStore.shared.update { $0.showStatusBar.toggle() } }
+
+    @objc func showGrepForDocument(_ sender: Any?) {
+        let folder = doc?.fileURL?.deletingLastPathComponent()
+        let sel = editor.model.selections.last.map { editor.model.table.string(in: $0.range) } ?? ""
+        GrepWindowController.shared.show(folder: folder, pattern: sel.contains("\n") ? nil : sel)
+    }
+
+    @objc func reopenWithEncoding(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let enc = TextEncoding(rawValue: raw) else { return }
+        doc?.reopen(with: enc)
+    }
+
+    @objc func selectLanguage(_ sender: NSMenuItem) {
+        setLanguage(sender.representedObject as? String)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleWrap(_:)): item.state = editor.wrapEnabled ? .on : .off
+        case #selector(toggleLineNumbers(_:)): item.state = SettingsStore.shared.settings.showLineNumbers ? .on : .off
+        case #selector(toggleStatusBar(_:)): item.state = SettingsStore.shared.settings.showStatusBar ? .on : .off
+        case #selector(toggleInvisibles(_:)):
+            let i = SettingsStore.shared.settings.invisibles
+            item.state = i.tabs || i.spaces || i.newlines ? .on : .off
+        case #selector(selectLanguage(_:)): item.state = (item.representedObject as? String) == doc?.languageName ? .on : .off
+        case #selector(reopenWithEncoding(_:)): return doc?.fileURL != nil
+        case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)): return !(findBar.controller?.query.isEmpty ?? true)
+        default: break
+        }
+        return true
+    }
+
+    // MARK: Toolbar
+
+    private func setupToolbar() {
+        let tb = NSToolbar(identifier: "LightWriteToolbar")
+        tb.delegate = self
+        tb.displayMode = .iconOnly
+        tb.allowsUserCustomization = true
+        tb.autosavesConfiguration = true
+        window?.toolbar = tb
+    }
+
+    private static let items: [(String, String, String, Selector)] = [
+        ("find", "検索", "magnifyingglass", #selector(showFind(_:))),
+        ("replace", "置換", "arrow.left.arrow.right", #selector(showReplace(_:))),
+        ("grep", "Grep", "doc.text.magnifyingglass", #selector(showGrepForDocument(_:))),
+        ("wrap", "折り返し", "text.append", #selector(toggleWrap(_:))),
+        ("invisibles", "不可視文字", "paragraphsign", #selector(toggleInvisibles(_:))),
+        ("goto", "行へ移動", "arrow.down.to.line", #selector(goToLine(_:))),
+    ]
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, .init("wrap"), .init("invisibles"), .init("grep"), .init("find")]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        EditorWindowController.items.map { .init($0.0) } + [.flexibleSpace, .space]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let def = EditorWindowController.items.first(where: { $0.0 == id.rawValue }) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = def.1
+        item.paletteLabel = def.1
+        item.toolTip = def.1
+        item.image = NSImage(systemSymbolName: def.2, accessibilityDescription: def.1)
+        item.action = def.3
+        item.target = self
+        item.isBordered = true
+        return item
+    }
+}
+
+extension EditorView {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        (window?.windowController as? EditorWindowController)?.windowDidChangeEffectiveAppearance()
+    }
+}

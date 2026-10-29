@@ -69,6 +69,11 @@ public struct LineLayout {
     public struct Mark: Equatable {
         public var byte: Int  // relative to line start
         public var cell: Int  // absolute cell from line start
+
+        public init(byte: Int, cell: Int) {
+            self.byte = byte
+            self.cell = cell
+        }
     }
 
     /// Start of each visual row (at least one).
@@ -157,7 +162,7 @@ public struct LineLayout {
     }
 
     /// Nearest known mark at or before byte `b`.
-    func mark(beforeByte b: Int) -> Mark {
+    public func mark(beforeByte b: Int) -> Mark {
         let r = rows[row(forByte: b)]
         var lo = 0, hi = checkpoints.count - 1
         while lo < hi {
@@ -168,8 +173,18 @@ public struct LineLayout {
         return c.byte > r.byte ? c : r
     }
 
+    /// Nearest known mark at or before cell `c` anywhere in the line.
+    public func mark(beforeCell c: Int) -> Mark {
+        var lo = 0, hi = rows.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if rows[mid].cell <= c { lo = mid } else { hi = mid - 1 }
+        }
+        return mark(beforeCell: c, row: lo)
+    }
+
     /// Nearest known mark at or before cell `c` within row `row`.
-    func mark(beforeCell c: Int, row: Int) -> Mark {
+    public func mark(beforeCell c: Int, row: Int) -> Mark {
         let r = rows[row]
         var lo = 0, hi = checkpoints.count - 1
         while lo < hi {
