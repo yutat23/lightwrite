@@ -49,6 +49,8 @@ struct AppSettings: Codable, Equatable {
     /// Above this size (MB) syntax highlighting and wrapping start disabled.
     var largeFileThresholdMB = 64
     var scrollPastEnd = true
+    var alwaysShowScrollBars = true
+    var showMinimap = false
     var languageOverrides: [String: LanguageOverride] = [
         "Makefile": LanguageOverride(tabWidth: 8, softTabs: false),
         "YAML": LanguageOverride(tabWidth: 2, softTabs: true),

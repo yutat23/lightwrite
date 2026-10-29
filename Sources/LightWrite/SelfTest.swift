@@ -198,6 +198,12 @@ enum SelfTest {
                     }
                     if ProcessInfo.processInfo.environment["LIGHTWRITE_DARK"] != nil { SettingsStore.shared.update { $0.appearance = .dark } }
                     if let t = ProcessInfo.processInfo.environment["LIGHTWRITE_THEME"] { SettingsStore.shared.update { $0.lightTheme = t; $0.darkTheme = t } }
+                    if ProcessInfo.processInfo.environment["LIGHTWRITE_MINIMAP"] != nil { SettingsStore.shared.update { $0.showMinimap = true } }
+                    if let path = ProcessInfo.processInfo.environment["LIGHTWRITE_OPEN_FILE"] {
+                        NSDocumentController.shared.openDocument(withContentsOf: URL(fileURLWithPath: path), display: true) { d, _, _ in
+                            if let w = (d as? Document)?.editorController { w.goTo(line: 120); print("WINDOW file \(w.window?.windowNumber ?? 0)"); let sv = w.scrollView; print("SCROLLER", sv.scrollerStyle.rawValue, sv.verticalScroller.map { "\($0.frame) hidden=\($0.isHidden) alpha=\($0.alphaValue) knob=\($0.knobProportion) val=\($0.doubleValue)" } ?? "nil", sv.subviews.map { "\(type(of: $0))" }) }
+                        }
+                    }
                     wc.window?.makeKeyAndOrderFront(nil)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + hold) { exit(failures == 0 ? 0 : 1) }

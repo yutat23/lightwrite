@@ -243,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.addItem(item("行番号", #selector(EditorWindowController.toggleLineNumbers(_:))))
         view.addItem(item("不可視文字", #selector(EditorWindowController.toggleInvisibles(_:)), "i", [.command, .option]))
         view.addItem(item("ステータスバー", #selector(EditorWindowController.toggleStatusBar(_:))))
+        view.addItem(item("ミニマップ", #selector(EditorWindowController.toggleMinimap(_:)), "m", [.command, .control]))
         view.addItem(.separator())
         view.addItem(item("文字を大きく", #selector(increaseFontSize(_:)), "+", target: self))
         view.addItem(item("文字を小さく", #selector(decreaseFontSize(_:)), "-", target: self))

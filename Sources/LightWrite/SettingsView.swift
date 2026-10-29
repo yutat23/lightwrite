@@ -151,6 +151,8 @@ private struct EditorPane: View {
                         .disabled(!model.s.showPageGuide)
                 }
                 Toggle("最終行より下までスクロール", isOn: $model.s.scrollPastEnd)
+                Toggle("スクロールバーを常に表示", isOn: $model.s.alwaysShowScrollBars)
+                Toggle("ミニマップを表示", isOn: $model.s.showMinimap)
                 Toggle("カーソルを点滅", isOn: $model.s.caretBlink)
                 Picker("カーソルの太さ", selection: $model.s.caretWidth) {
                     Text("細い").tag(1.0); Text("標準").tag(2.0); Text("太い").tag(3.0)

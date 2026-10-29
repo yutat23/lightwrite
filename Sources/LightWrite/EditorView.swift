@@ -58,6 +58,13 @@ final class EditorScrollView: NSScrollView {
     override func tile() {
         super.tile()
         if let editor {
+            // Keep the editor above the clip view but below the scrollers (AppKit may re-add them on top).
+            if let scroller = verticalScroller ?? horizontalScroller,
+               let ei = subviews.firstIndex(of: editor), let si = subviews.firstIndex(of: scroller), ei > si {
+                let focused = window?.firstResponder === editor
+                addSubview(editor, positioned: .below, relativeTo: scroller)
+                if focused { window?.makeFirstResponder(editor) }
+            }
             editor.frame = contentView.frame
             editor.viewportDidResize()
         }
