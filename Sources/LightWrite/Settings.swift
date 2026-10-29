@@ -95,6 +95,7 @@ final class SettingsStore {
     private var lastWritten: Data?
 
     let supportURL: URL = {
+        if let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SUPPORT_DIR"] { return URL(fileURLWithPath: dir, isDirectory: true) }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("LightWrite", isDirectory: true)
     }()

@@ -176,7 +176,7 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
         }
     }
 
-    @objc private func startSearch() {
+    @objc func startSearch() {
         let pattern = patternField.stringValue
         guard !pattern.isEmpty else { NSSound.beep(); return }
         let folder = URL(fileURLWithPath: (folderField.stringValue as NSString).expandingTildeInPath, isDirectory: true)
@@ -292,6 +292,10 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
             c.identifier = id
             let tf = NSTextField(labelWithString: "")
             tf.lineBreakMode = .byTruncatingTail
+            tf.maximumNumberOfLines = 1
+            tf.cell?.wraps = false
+            tf.cell?.truncatesLastVisibleLine = true
+            tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             tf.translatesAutoresizingMaskIntoConstraints = false
             c.addSubview(tf)
             c.textField = tf
@@ -344,6 +348,9 @@ final class GrepWindowController: NSWindowController, NSOutlineViewDataSource, N
             }
         }
         s.append(body)
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        s.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: s.length))
         return s
     }
 

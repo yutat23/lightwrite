@@ -190,6 +190,12 @@ enum SelfTest {
                     SettingsWindowController.shared.showWindow(nil)
                     print("WINDOW editor \(wc.window?.windowNumber ?? 0)")
                     print("WINDOW settings \(SettingsWindowController.shared.window?.windowNumber ?? 0)")
+                    if let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_GREP_DIR"] {
+                        GrepWindowController.shared.show(folder: URL(fileURLWithPath: dir), pattern: "func ")
+                        GrepWindowController.shared.startSearch()
+                        print("WINDOW grep \(GrepWindowController.shared.window?.windowNumber ?? 0)")
+                    }
+                    if ProcessInfo.processInfo.environment["LIGHTWRITE_DARK"] != nil { SettingsStore.shared.update { $0.appearance = .dark } }
                     wc.window?.makeKeyAndOrderFront(nil)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + hold) { exit(failures == 0 ? 0 : 1) }
