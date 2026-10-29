@@ -197,6 +197,7 @@ enum SelfTest {
                         print("WINDOW grep \(GrepWindowController.shared.window?.windowNumber ?? 0)")
                     }
                     if ProcessInfo.processInfo.environment["LIGHTWRITE_DARK"] != nil { SettingsStore.shared.update { $0.appearance = .dark } }
+                    if let t = ProcessInfo.processInfo.environment["LIGHTWRITE_THEME"] { SettingsStore.shared.update { $0.lightTheme = t; $0.darkTheme = t } }
                     wc.window?.makeKeyAndOrderFront(nil)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + hold) { exit(failures == 0 ? 0 : 1) }

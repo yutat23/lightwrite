@@ -70,7 +70,10 @@ final class FindBar: NSView, NSSearchFieldDelegate, NSTextFieldDelegate {
         background.blendingMode = .withinWindow
         background.translatesAutoresizingMaskIntoConstraints = false
         addSubview(background)
-        separator.boxType = .separator
+        separator.boxType = .custom
+        separator.borderWidth = 0
+        separator.titlePosition = .noTitle
+        separator.fillColor = .separatorColor
         separator.translatesAutoresizingMaskIntoConstraints = false
         addSubview(separator)
 
@@ -122,6 +125,7 @@ final class FindBar: NSView, NSSearchFieldDelegate, NSTextFieldDelegate {
             separator.leadingAnchor.constraint(equalTo: leadingAnchor),
             separator.trailingAnchor.constraint(equalTo: trailingAnchor),
             separator.bottomAnchor.constraint(equalTo: bottomAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 1),
             column.leadingAnchor.constraint(equalTo: leadingAnchor),
             column.trailingAnchor.constraint(equalTo: trailingAnchor),
             column.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -139,7 +143,13 @@ final class FindBar: NSView, NSSearchFieldDelegate, NSTextFieldDelegate {
         modeButton.image = NSImage(systemSymbolName: on ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
     }
 
-    func refreshAppearance() { needsDisplay = true }
+    /// Uses the editor theme for the bar background instead of the system material.
+    func apply(theme: Theme) {
+        background.isHidden = true
+        wantsLayer = true
+        layer?.backgroundColor = theme.color(theme.gutterBackground).cgColor
+        separator.fillColor = theme.color(theme.gutterBorder)
+    }
 
     // Esc in fields closes the bar; Return / Shift-Return search.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {

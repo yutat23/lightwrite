@@ -14,6 +14,7 @@ final class StatusBar: NSView {
     private let encoding = StatusBar.button()
     private let lineEnding = StatusBar.button()
     private let background = NSVisualEffectView()
+    private let topLine = NSBox()
     private var messageTimer: Timer?
 
     static func button() -> NSButton {
@@ -31,8 +32,11 @@ final class StatusBar: NSView {
         background.blendingMode = .withinWindow
         background.translatesAutoresizingMaskIntoConstraints = false
         addSubview(background)
-        let sep = NSBox()
-        sep.boxType = .separator
+        let sep = topLine
+        sep.boxType = .custom
+        sep.borderWidth = 0
+        sep.titlePosition = .noTitle
+        sep.fillColor = .separatorColor
         sep.translatesAutoresizingMaskIntoConstraints = false
         addSubview(sep)
         for l in [selection, message] {
@@ -64,6 +68,7 @@ final class StatusBar: NSView {
             background.leadingAnchor.constraint(equalTo: leadingAnchor),
             background.trailingAnchor.constraint(equalTo: trailingAnchor),
             sep.topAnchor.constraint(equalTo: topAnchor),
+            sep.heightAnchor.constraint(equalToConstant: 1),
             sep.leadingAnchor.constraint(equalTo: leadingAnchor),
             sep.trailingAnchor.constraint(equalTo: trailingAnchor),
             left.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
@@ -108,6 +113,15 @@ final class StatusBar: NSView {
         encoding.title = document.encoding.displayName + (document.hasBOM ? " (BOM)" : "")
         lineEnding.title = document.mixedLineEndings ? "混在→\(document.lineEnding.displayName)" : document.lineEnding.displayName
     }
+
+    /// Uses the editor theme for the bar background instead of the system material.
+    func apply(theme: Theme) {
+        background.isHidden = true
+        wantsLayer = true
+        layer?.backgroundColor = theme.color(theme.gutterBackground).cgColor
+        topLine.fillColor = theme.color(theme.gutterBorder)
+    }
+
 
     func flash(_ text: String) {
         message.stringValue = text

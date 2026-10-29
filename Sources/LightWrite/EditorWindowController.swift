@@ -37,6 +37,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var findController: FindController?
     private var settingsObserver: Any?
     private var scrollObserver: Any?
+    private var appearanceObservation: NSKeyValueObservation?
 
     var doc: Document? { document as? Document }
 
@@ -66,6 +67,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
         settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in
             self?.applySettings()
+        }
+        appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.applySettings() }
         }
         scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
             self?.editor.scrollDidChange()
@@ -162,18 +166,28 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
-        let dark = window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        // The light/dark choice follows the app; the window itself then takes the theme's look.
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         editor.apply(settings: s, metrics: res.metrics, widths: res.widths, dark: dark)
         statusHeight.constant = s.showStatusBar ? StatusBar.height : 0
         statusBar.isHidden = !s.showStatusBar
-        let bg = editor.theme.color(editor.theme.background)
-        scrollView.backgroundColor = bg
-        window?.backgroundColor = bg
-        findBar.refreshAppearance()
+        applyThemeToWindow(editor.theme)
         window?.invalidateCursorRects(for: editor)
     }
 
-    func windowDidChangeEffectiveAppearance() { applySettings() }
+    /// Colors the title bar, toolbar, find bar and status bar with the editor theme.
+    private func applyThemeToWindow(_ theme: Theme) {
+        guard let window else { return }
+        let appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        if window.appearance?.name != appearance?.name { window.appearance = appearance }
+        let bg = theme.color(theme.background)
+        let chrome = theme.color(theme.gutterBackground)
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = chrome
+        scrollView.backgroundColor = bg
+        findBar.apply(theme: theme)
+        statusBar.apply(theme: theme)
+    }
 
     // MARK: EditorViewDelegate
 
@@ -358,9 +372,3 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     }
 }
 
-extension EditorView {
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        (window?.windowController as? EditorWindowController)?.windowDidChangeEffectiveAppearance()
-    }
-}
