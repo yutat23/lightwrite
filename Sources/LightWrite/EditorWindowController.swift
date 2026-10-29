@@ -33,6 +33,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     let statusBar: StatusBar
     private var findBarHeight: NSLayoutConstraint!
     private var statusHeight: NSLayoutConstraint!
+    private var findController: FindController?
     private var settingsObserver: Any?
     private var scrollObserver: Any?
 
@@ -58,7 +59,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         setupContent()
         setupToolbar()
         editor.delegate = self
-        findBar.controller = FindController(editor: editor, bar: findBar, window: self)
+        findController = FindController(editor: editor, bar: findBar, window: self)
+        findBar.controller = findController
         statusBar.windowController = self
 
         settingsObserver = NotificationCenter.default.addObserver(forName: .settingsChanged, object: nil, queue: .main) { [weak self] _ in

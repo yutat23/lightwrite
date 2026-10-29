@@ -1,0 +1,274 @@
+import AppKit
+import LightWriteCore
+
+/// In-app scenario tests and benchmarks, run with `LIGHTWRITE_SELFTEST=1` (optionally
+/// `LIGHTWRITE_BENCH_FILE=/path` and `LIGHTWRITE_SNAPSHOT_DIR=/dir`). Prints results and exits.
+enum SelfTest {
+    static var failures = 0
+
+    static func check(_ c: Bool, _ msg: String) {
+        if !c { failures += 1; print("  ✗ \(msg)") } else { print("  ✓ \(msg)") }
+    }
+
+    static func section(_ name: String) {
+        print("\(name)  [footprint \(String(format: "%.1f", footprintMB())) MB]")
+    }
+
+    static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : -1
+    }
+
+    static func snapshot(_ wc: EditorWindowController, _ name: String) {
+        guard let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SNAPSHOT_DIR"], let view = wc.window?.contentView else { return }
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
+    }
+
+    static func runIfRequested() {
+        let env = ProcessInfo.processInfo.environment
+        guard env["LIGHTWRITE_SELFTEST"] != nil else { return }
+        setvbuf(stdout, nil, _IONBF, 0)
+        print("startup footprint: \(String(format: "%.1f", footprintMB())) MB")
+        DispatchQueue.main.async {
+            if let path = env["LIGHTWRITE_BENCH_FILE"] { bench(path) } else { scenarios() }
+        }
+    }
+
+    static func newEditor() -> (Document, EditorWindowController, EditorView) {
+        let doc = try! NSDocumentController.shared.openUntitledDocumentAndDisplay(true) as! Document
+        let wc = doc.editorController!
+        wc.window?.makeKeyAndOrderFront(nil)
+        wc.window?.makeFirstResponder(wc.editor)
+        return (doc, wc, wc.editor)
+    }
+
+    static func scenarios() {
+        let (doc, wc, ed) = newEditor()
+        let none = NSRange(location: NSNotFound, length: 0)
+        var text: String { ed.model.table.string }
+
+        section("Typing and IME")
+        ed.insertText("hello", replacementRange: none)
+        check(text == "hello", "typed text")
+        ed.setMarkedText("にほんご", selectedRange: NSRange(location: 4, length: 0), replacementRange: none)
+        check(text == "hello" && ed.hasMarkedText(), "marked text kept out of the buffer")
+        check(ed.markedRange() == NSRange(location: 5, length: 4), "markedRange in document UTF-16")
+        check(ed.selectedRange() == NSRange(location: 9, length: 0), "selectedRange at end of composition")
+        check(ed.attributedSubstring(forProposedRange: NSRange(location: 3, length: 6), actualRange: nil)?.string == "loにほんご", "virtual document substring")
+        let rect = ed.firstRect(forCharacterRange: NSRange(location: 9, length: 0), actualRange: nil)
+        check(rect.width > 0 && rect.origin.x > 0, "firstRect for candidate window")
+        ed.setMarkedText("日本語", selectedRange: NSRange(location: 0, length: 3), replacementRange: none)
+        ed.insertText("日本語", replacementRange: none)
+        check(text == "hello日本語" && !ed.hasMarkedText(), "composition committed")
+        ed.undo(nil)
+        check(text == "hello", "undo removes committed text")
+        ed.redo(nil)
+        check(text == "hello日本語", "redo")
+        // Reconversion: IME replaces the selected word.
+        ed.setSelections([Selection(anchor: 5, head: 14)])
+        ed.setMarkedText("にほんご", selectedRange: NSRange(location: 4, length: 0), replacementRange: NSRange(location: 5, length: 3))
+        ed.insertText("ニホンゴ", replacementRange: none)
+        check(text == "helloニホンゴ", "reconversion replaces the range")
+
+        section("Editing commands")
+        ed.selectAll(nil)
+        ed.insertText("    abc", replacementRange: none)
+        ed.insertNewline(nil)
+        check(text == "    abc\n    ", "auto indent")
+        ed.selectAll(nil)
+        ed.insertText("abc\ndef\nghi", replacementRange: none)
+        ed.setSelections([Selection(1), Selection(5), Selection(9)])
+        ed.insertText("_", replacementRange: none)
+        check(text == "a_bc\nd_ef\ng_hi", "multi-cursor typing")
+        ed.deleteBackward(nil)
+        check(text == "abc\ndef\nghi", "multi-cursor delete")
+        ed.setSelections([Selection(5)])
+        ed.moveLineUp(nil)
+        check(text == "def\nabc\nghi", "move line up")
+        ed.duplicateLine(nil)
+        check(text == "def\ndef\nabc\nghi", "duplicate line")
+        ed.deleteLine(nil)
+        check(text == "def\nabc\nghi", "delete line")
+        ed.undo(nil); ed.undo(nil); ed.undo(nil)
+        check(text == "abc\ndef\nghi", "undo line operations")
+
+        section("Box selection")
+        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1, headLine: 2, headCell: 2))
+        check(ed.model.selections.count == 3, "box creates one range per line")
+        ed.copy(nil)
+        check(NSPasteboard.general.string(forType: .string) == "b\ne\nh", "box copy")
+        ed.insertText("XY", replacementRange: none)
+        check(text == "aXYc\ndXYf\ngXYi", "box typing replaces each line")
+        ed.insertText("!", replacementRange: none)
+        check(text == "aXY!c\ndXY!f\ngXY!i", "box keeps a column caret")
+        ed.deleteBackward(nil)
+        check(text == "aXYc\ndXYf\ngXYi", "box backspace")
+        ed.selectAll(nil)
+        ed.insertText("ab\na\nabcd", replacementRange: none)
+        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 3, headLine: 2, headCell: 3))
+        ed.insertText("|", replacementRange: none)
+        check(text == "ab |\na  |\nabc|d", "virtual space padding")
+        ed.selectAll(nil)
+        ed.insertText("漢字abc\nabcdef", replacementRange: none)
+        ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1, headLine: 1, headCell: 3))
+        ed.copy(nil)
+        check(NSPasteboard.general.string(forType: .string) == "漢字\nbc", "box includes partially covered wide chars")
+        ed.cancelOperation(nil)
+
+        section("Clipboard")
+        ed.selectAll(nil)
+        ed.insertText("one\ntwo", replacementRange: none)
+        ed.setSelections([Selection(5)])
+        ed.copy(nil)
+        ed.paste(nil)
+        check(text == "one\ntwo\ntwo", "whole-line copy/paste without selection")
+
+        section("Find and replace")
+        ed.selectAll(nil)
+        ed.insertText("2024-01-15 foo 2025-12-31 foo", replacementRange: none)
+        SharedFindState.shared.query = "(\\d+)-(\\d+)-(\\d+)"
+        SharedFindState.shared.replacement = "$3/$2/$1"
+        SharedFindState.shared.options = SearchOptions(regex: true)
+        SharedFindState.shared.inSelection = false
+        let fc = wc.findBar.controller!
+        fc.replaceAll()
+        waitUntil({ text.hasPrefix("15/") }) {
+            check(text == "15/01/2024 foo 31/12/2025 foo", "regex replace all")
+            ed.undo(nil)
+            check(text == "2024-01-15 foo 2025-12-31 foo", "undo replace all")
+            SharedFindState.shared.query = "foo"
+            SharedFindState.shared.options = SearchOptions()
+            ed.setSelections([Selection(0)])
+            fc.findNext(backwards: false)
+            check(ed.model.selections.last?.range == 11..<14, "find next")
+            fc.findNext(backwards: false)
+            check(ed.model.selections.last?.range == 26..<29, "find next again")
+            fc.findNext(backwards: false)
+            check(ed.model.selections.last?.range == 11..<14, "find wraps around")
+
+            section("Wrapping")
+            ed.selectAll(nil)
+            ed.insertText(String(repeating: "word ", count: 400) + "\n" + String(repeating: "あ", count: 300), replacementRange: none)
+            wc.window?.setContentSize(NSSize(width: 800, height: 600))
+            ed.wrapEnabled = true
+            check(ed.layout.totalRows > 10, "wrapped rows (\(ed.layout.totalRows))")
+            ed.setSelections([Selection(0)])
+            ed.moveDown(nil)
+            let v = ed.visualPos(of: ed.model.selections.last!.head)
+            check(v.line == 0 && v.sub == 1, "move down within wrapped line")
+            snapshot(wc, "wrap")
+            ed.wrapEnabled = false
+            check(ed.layout.totalRows == 2, "unwrapped rows")
+
+            section("Save round trip")
+            let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lw-selftest-\(UUID().uuidString).txt")
+            ed.selectAll(nil)
+            ed.insertText("保存テスト\n二行目", replacementRange: none)
+            doc.encoding = .shiftJIS
+            doc.lineEnding = .crlf
+            doc.save(to: url, ofType: "public.plain-text", for: .saveAsOperation) { err in
+                check(err == nil, "save as Shift_JIS / CRLF")
+                let data = (try? Data(contentsOf: url)) ?? Data()
+                let expected = try! TextWriter.data(PieceTable(string: "保存テスト\n二行目"), encoding: .shiftJIS, bom: false, lineEnding: .crlf)
+                check(Array(data) == expected, "saved bytes")
+                check(!doc.isDocumentEdited, "document clean after save")
+                try? FileManager.default.removeItem(at: url)
+                sampleSnapshots(wc, ed)
+                print("\nfootprint: \(String(format: "%.1f", footprintMB())) MB")
+                print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
+                doc.updateChangeCount(.changeCleared)
+                exit(failures == 0 ? 0 : 1)
+            }
+        }
+    }
+
+    static func sampleSnapshots(_ wc: EditorWindowController, _ ed: EditorView) {
+        ed.selectAll(nil)
+        ed.insertText("""
+        // サンプル: 日本語と English の混在
+        func greet(_ name: String) -> String {
+        \treturn "こんにちは、\\(name)！"　// 全角スペース
+        }
+        let 絵文字 = "😀👨‍👩‍👧 ①②③ ｶﾀｶﾅ"
+        """, replacementRange: NSRange(location: NSNotFound, length: 0))
+        wc.setLanguage("Swift")
+        SettingsStore.shared.update { $0.invisibles = InvisibleSettings(tabs: true, spaces: false, fullwidthSpaces: true, newlines: true, endOfFile: true) }
+        ed.setSelections([Selection(anchor: 3, head: 9)])
+        wc.showFind(nil)
+        snapshot(wc, "editor")
+        ed.setRect(RectSelection(anchorLine: 1, anchorCell: 5, headLine: 3, headCell: 12))
+        snapshot(wc, "box")
+    }
+
+    static func waitUntil(_ cond: @escaping () -> Bool, timeout: TimeInterval = 10, then: @escaping () -> Void) {
+        let start = Date()
+        func poll() {
+            if cond() || Date().timeIntervalSince(start) > timeout { then(); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: poll)
+        }
+        poll()
+    }
+
+    // MARK: Benchmark
+
+    static func bench(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        print("file: \(path) (\(size / 1_048_576) MB)")
+        let t0 = Date()
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { doc, _, error in
+            guard let doc = doc as? Document, let wc = doc.editorController else { print("open failed: \(String(describing: error))"); exit(1) }
+            let ed = wc.editor
+            wc.window?.displayIfNeeded()
+            let tOpen = Date().timeIntervalSince(t0)
+            print(String(format: "open + first display: %.3f s, lines: %d, footprint: %.1f MB", tOpen, ed.model.table.lineCount, footprintMB()))
+
+            func time(_ label: String, _ body: () -> Void) {
+                let s = Date()
+                body()
+                print(String(format: "%@: %.1f ms", label, Date().timeIntervalSince(s) * 1000))
+            }
+            time("jump to end + draw") { ed.moveToEndOfDocument(nil); wc.window?.displayIfNeeded() }
+            time("jump to middle line + draw") { wc.goTo(line: ed.model.table.lineCount / 2); wc.window?.displayIfNeeded() }
+            var frames: [Double] = []
+            for _ in 0..<120 {
+                let s = Date()
+                ed.scrollRows(7)
+                ed.display()
+                frames.append(Date().timeIntervalSince(s) * 1000)
+            }
+            frames.sort()
+            print(String(format: "scroll frame: median %.2f ms, p95 %.2f ms, max %.2f ms", frames[60], frames[114], frames[119]))
+            var keys: [Double] = []
+            for _ in 0..<50 {
+                let s = Date()
+                ed.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+                ed.display()
+                keys.append(Date().timeIntervalSince(s) * 1000)
+            }
+            keys.sort()
+            print(String(format: "type + draw: median %.2f ms, max %.2f ms", keys[25], keys[49]))
+            time("insert newline mid-file") { ed.insertNewline(nil); ed.display() }
+            time("undo") { ed.undo(nil); ed.display() }
+            let snapStart = Date()
+            let snap = TextSnapshot(ed.model.table)
+            print(String(format: "snapshot (materialize edited text): %.1f ms", Date().timeIntervalSince(snapStart) * 1000))
+            if let r = try? Regex("needle\\d+", options: SearchOptions(regex: true)) {
+                time("regex find all") { _ = TextSearch.findAll(r, in: snap) }
+            }
+            if let r = try? Regex("e", options: SearchOptions()) {
+                time("find all 'e' (dense)") { print("  matches:", TextSearch.findAll(r, in: snap).total) }
+            }
+            print(String(format: "footprint after work: %.1f MB", footprintMB()))
+            doc.updateChangeCount(.changeCleared)
+            exit(0)
+        }
+    }
+}

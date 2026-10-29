@@ -51,6 +51,9 @@ extension EditorView {
         ctx.clip(to: NSRect(x: textLeft, y: dirtyRect.minY, width: bounds.width - textLeft, height: dirtyRect.height))
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
 
+        // Box selection sits under the text.
+        if let r = rect { drawRect(ctx, r, rows: rows, tx: tx, focused: focused) }
+
         var lastLine = -1
         var lineInfo: (start: Int, end: Int, entry: EditorLayout.LineEntry)?
         for row in rows {
@@ -129,7 +132,6 @@ extension EditorView {
             }
         }
 
-        if let r = rect { drawRect(ctx, r, rows: rows, tx: tx, focused: focused) }
 
         if settings.showPageGuide {
             let x = tx + CGFloat(settings.pageGuideColumn) * cw

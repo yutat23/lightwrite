@@ -177,6 +177,7 @@ final class FindController {
     private var pending: DispatchWorkItem?
     private var snapshot: (TextSnapshot, Int)?
     private var regex: Regex?
+    private var compiledFor: (String, SearchOptions)?
     private var regexError: String?
     private var truncated = false
     private var total = 0
@@ -302,9 +303,16 @@ final class FindController {
     private func compile() -> Regex? {
         regex = nil
         regexError = nil
+        compiledFor = (query, state.options)
         guard !query.isEmpty else { return nil }
         do { regex = try Regex(query, options: state.options) } catch { regexError = error.localizedDescription }
         return regex
+    }
+
+    /// The compiled pattern for the current shared query (recompiled if another window changed it).
+    private func currentRegex() -> Regex? {
+        if let c = compiledFor, c.0 == query, c.1 == state.options { return regex }
+        return compile()
     }
 
     /// Collects all matches in the background and updates highlights / counter.
@@ -371,7 +379,7 @@ final class FindController {
     func findNext(backwards: Bool) {
         guard let editor else { return }
         if bar?.isHidden ?? true, query.isEmpty { state.readFindPasteboard() }
-        guard let regex = regex ?? compile() else { NSSound.beep(); return }
+        guard let regex = currentRegex() else { NSSound.beep(); return }
         let sel = editor.model.selections.last ?? Selection(0)
         let matches = editor.findMatches
         var found: Range<Int>?
@@ -398,7 +406,7 @@ final class FindController {
     }
 
     func replaceOne() {
-        guard let editor, let regex = regex ?? compile(), let snap = currentSnapshot() else { return }
+        guard let editor, let regex = currentRegex(), let snap = currentSnapshot() else { return }
         let sel = editor.model.selections.last ?? Selection(0)
         let m = regex.makeMatcher()
         if let match = m.match(snap.base, length: snap.length, from: sel.range.lowerBound, startLimit: sel.range.lowerBound),
@@ -413,7 +421,7 @@ final class FindController {
     }
 
     func replaceAll() {
-        guard let editor, let bar, let regex = regex ?? compile() else { NSSound.beep(); return }
+        guard let editor, let bar, let regex = currentRegex() else { NSSound.beep(); return }
         replaceToken?.cancel()
         let t = CancelToken()
         replaceToken = t

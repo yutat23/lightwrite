@@ -15,6 +15,12 @@ public func decodeUTF8(_ p: UnsafePointer<UInt8>, _ i: Int, _ n: Int) -> (UInt32
     return (0xFFFD, 1)
 }
 
+/// True if the scalar at `i` directly follows a ZERO WIDTH JOINER (part of an emoji sequence).
+@inline(__always)
+func followsZWJ(_ p: UnsafePointer<UInt8>, _ i: Int) -> Bool {
+    i >= 3 && p[i - 1] == 0x8D && p[i - 2] == 0x80 && p[i - 3] == 0xE2
+}
+
 /// Display width rules in grid cells (half-width = 1, full-width = 2).
 public enum CharWidth {
     /// Unicode-based default (East Asian Width approximation).
@@ -28,7 +34,7 @@ public enum CharWidth {
     public static func isZeroWidth(_ v: UInt32) -> Bool {
         if v < 0x300 { return false }
         switch v {
-        case 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x2064, 0xFE00...0xFE0F, 0xE0100...0xE01EF, 0x1160...0x11FF:
+        case 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x2064, 0xFE00...0xFE0F, 0xE0100...0xE01EF, 0x1160...0x11FF, 0x1F3FB...0x1F3FF:
             return true
         default:
             guard let s = Unicode.Scalar(v) else { return false }
@@ -108,7 +114,7 @@ public struct LineLayout {
                 w = b == 9 ? tab - (cell % tab) : 1
             } else {
                 (v, len) = decodeUTF8(p, i, n)
-                w = width(v)
+                w = followsZWJ(p, i) ? 0 : width(v)
             }
             let isWordChar = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x5F || (v >= 0xC0 && v < 0x300)
             if prevWasSpaceOrWide || !isWordChar {
@@ -217,7 +223,7 @@ public struct CellWalker {
         let b = p[i]
         if b < 0x80 { return (UInt32(b), 1, b == 9 ? tab - (cell % tab) : 1) }
         let (v, len) = decodeUTF8(p, i, n)
-        return (v, len, width(v))
+        return (v, len, followsZWJ(p, i) ? 0 : width(v))
     }
 
     /// Cell at byte `target`, scanning from `mark`.

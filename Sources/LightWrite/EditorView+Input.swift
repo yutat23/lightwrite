@@ -22,8 +22,11 @@ extension EditorView: NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
         if marked != nil {
+            // A committed composition is its own undo step.
             clearMarked()
+            model.breakUndoCoalescing()
             replaceSelections(with: text, kind: .typing)
+            model.breakUndoCoalescing()
         } else if replacementRange.location != NSNotFound {
             let r = modelRange(utf16: replacementRange)
             model.apply([TextEdit(r, text)], kind: .typing)
