@@ -42,7 +42,7 @@ struct SettingsView: View {
             FilesPane(model: model).tabItem { Label("ファイル", systemImage: "doc") }
             AdvancedPane(model: model).tabItem { Label("詳細", systemImage: "gearshape.2") }
         }
-        .frame(width: 560)
+        .frame(width: 600, height: 620)
         .padding(.vertical, 8)
     }
 }
@@ -117,7 +117,7 @@ private struct ThemePreview: View {
             (Text("func ").foregroundColor(c(.keyword)) + Text("greet").foregroundColor(c(.function)) + Text("(name: ").foregroundColor(fg)
                 + Text("String").foregroundColor(c(.type)) + Text(") {").foregroundColor(fg))
             (Text("    let ").foregroundColor(c(.keyword)) + Text("n = ").foregroundColor(fg) + Text("42").foregroundColor(c(.number)))
-            (Text("    print(").foregroundColor(fg) + Text("\"こんにちは、\\(name)\"").foregroundColor(c(.string)) + Text(")").foregroundColor(fg))
+            (Text("    print(").foregroundColor(fg) + Text(verbatim: "\"こんにちは、\\(name)\"").foregroundColor(c(.string)) + Text(")").foregroundColor(fg))
             Text("}").foregroundColor(fg)
         }
         .font(f)

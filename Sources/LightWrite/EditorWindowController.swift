@@ -86,7 +86,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private func setupContent() {
         guard let content = window?.contentView else { return }
         scrollView.install(editor)
-        for v in [findBar, scrollView, statusBar] as [NSView] {
+        scrollView.wantsLayer = true
+        scrollView.layer?.masksToBounds = true
+        for v in [scrollView, statusBar, findBar] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }

@@ -184,7 +184,15 @@ enum SelfTest {
                 print("\nfootprint: \(String(format: "%.1f", footprintMB())) MB")
                 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
                 doc.updateChangeCount(.changeCleared)
-                exit(failures == 0 ? 0 : 1)
+                // Optionally keep windows open so an outside tool can capture them.
+                let hold = Double(ProcessInfo.processInfo.environment["LIGHTWRITE_HOLD"] ?? "") ?? 0
+                if hold > 0 {
+                    SettingsWindowController.shared.showWindow(nil)
+                    print("WINDOW editor \(wc.window?.windowNumber ?? 0)")
+                    print("WINDOW settings \(SettingsWindowController.shared.window?.windowNumber ?? 0)")
+                    wc.window?.makeKeyAndOrderFront(nil)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + hold) { exit(failures == 0 ? 0 : 1) }
             }
         }
     }
@@ -234,6 +242,14 @@ enum SelfTest {
                 let s = Date()
                 body()
                 print(String(format: "%@: %.1f ms", label, Date().timeIntervalSince(s) * 1000))
+            }
+            if ProcessInfo.processInfo.environment["LIGHTWRITE_BENCH_WRAP"] != nil {
+                time("enable wrap (estimate + visible rows)") { ed.wrapEnabled = true; ed.display() }
+                let ws = Date()
+                while Date().timeIntervalSince(ws) < 60 && ed.layout.isMeasuringWrap {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                }
+                print(String(format: "wrap measured: %d rows in %.2f s", ed.layout.totalRows, Date().timeIntervalSince(ws)))
             }
             time("jump to end + draw") { ed.moveToEndOfDocument(nil); wc.window?.displayIfNeeded() }
             time("jump to middle line + draw") { wc.goTo(line: ed.model.table.lineCount / 2); wc.window?.displayIfNeeded() }

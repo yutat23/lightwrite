@@ -115,6 +115,7 @@ final class EditorLayout {
     }
 
     var isWrapping: Bool { params.wrapColumns != nil }
+    var isMeasuringWrap: Bool { isWrapping && measuredUpTo < rowCounts.count }
 
     func configure(metrics: FontMetrics, widths: CellWidthTable, params: LayoutParams) {
         let changed = params != self.params || widths !== self.widths

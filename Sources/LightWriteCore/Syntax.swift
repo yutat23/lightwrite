@@ -243,6 +243,8 @@ public final class SyntaxHighlighter {
     }
 
     private func lineState(_ t: PieceTable, _ r: Range<Int>, _ state: UInt8) -> UInt8 {
+        // Huge lines (minified data) are not highlighted; assume they close any open span.
+        if r.count > 256 * 1024 { return 0 }
         var result = state
         var single = true
         t.forEachSpan(in: r) { span in

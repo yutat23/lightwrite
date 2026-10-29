@@ -42,6 +42,8 @@ final class EditorScrollView: NSScrollView {
         scrollerStyle = .overlay
         drawsBackground = false
         contentView.postsBoundsChangedNotifications = true
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsetsZero
         horizontalScrollElasticity = .automatic
     }
 

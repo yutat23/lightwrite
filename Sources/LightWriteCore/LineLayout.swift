@@ -106,7 +106,18 @@ public struct LineLayout {
         // Last place where a row may break before (word wrap), within the current row.
         var breakByte = -1, breakCell = 0
         var prevWasSpaceOrWide = false
+        let noWrap = params.wrapColumns == nil
+        let tabs = TextScan.ones &* 9
         while i < n {
+            // Fast path without wrapping: 8 printable ASCII bytes (no tabs) are 8 cells.
+            if noWrap && i + 8 <= n && i + 8 < nextCheckpoint {
+                let word = TextScan.load64(p + i)
+                if word & TextScan.highs == 0 && TextScan.zeroBytes(word ^ tabs) == 0 {
+                    cell += 8
+                    i += 8
+                    continue
+                }
+            }
             let b = p[i]
             var v: UInt32, len: Int, w: Int
             if b < 0x80 {
