@@ -1,0 +1,174 @@
+import Foundation
+@testable import LightWriteCore
+
+private func layout(_ s: String, wrap: Int? = nil, tab: Int = 4) -> LineLayout {
+    let bytes = Array(s.utf8)
+    return bytes.withUnsafeBufferPointer { LineLayout(bytes: $0, params: LayoutParams(tabWidth: tab, wrapColumns: wrap), width: CharWidth.cells) }
+}
+
+func featureTests() {
+    run("Regex search basics") {
+        let s = TextSnapshot(PieceTable(string: "foo bar\nFoo baz\nfoobar\n"))
+        let r = try Regex("foo", options: SearchOptions())
+        let all = TextSearch.findAll(r, in: s)
+        checkEqual(all.ranges, [0..<3, 8..<11, 16..<19])
+        let word = try Regex("foo", options: SearchOptions(wholeWord: true))
+        checkEqual(TextSearch.findAll(word, in: s).total, 2)
+        let cs = try Regex("foo", options: SearchOptions(caseSensitive: true))
+        checkEqual(TextSearch.findAll(cs, in: s).total, 2)
+        let anchored = try Regex("^\\w+$", options: SearchOptions(regex: true))
+        checkEqual(TextSearch.findAll(anchored, in: s).ranges, [16..<22])
+        let lit = try Regex("a.r", options: SearchOptions())
+        checkEqual(TextSearch.findAll(lit, in: s).total, 0, "literal mode escapes metacharacters")
+        let m = r.makeMatcher()
+        checkEqual(TextSearch.findNext(m, in: s, from: 1, wrap: false), 8..<11)
+        checkEqual(TextSearch.findNext(m, in: s, from: 17, wrap: true), 0..<3)
+        checkEqual(TextSearch.findPrevious(m, in: s, before: 8, wrap: false), 0..<3)
+        checkEqual(TextSearch.findPrevious(m, in: s, before: 0, wrap: true), 16..<19)
+    }
+
+    run("Regex Japanese and multiline") {
+        let text = "日本語テキスト\nBEGIN\n内容\nEND\n全角　スペース"
+        let s = TextSnapshot(PieceTable(string: text))
+        let r = try Regex("(?s)BEGIN.*?END", options: SearchOptions(regex: true))
+        let found = TextSearch.findAll(r, in: s).ranges
+        checkEqual(found.count, 1)
+        checkEqual(String(decoding: Array(text.utf8)[found[0]], as: UTF8.self), "BEGIN\n内容\nEND")
+        let w = try Regex("\\w+", options: SearchOptions(regex: true))
+        checkEqual(TextSearch.findAll(w, in: s).ranges.first, 0..<21, "\\w matches Japanese with UCP")
+        let empty = try Regex("^", options: SearchOptions(regex: true))
+        checkEqual(TextSearch.findAll(empty, in: s).total, 5, "empty matches advance")
+    }
+
+    run("Replace all with templates") {
+        let s = TextSnapshot(PieceTable(string: "2024-01-15 and 2025-12-31"))
+        let r = try Regex("(\\d+)-(\\d+)-(?<day>\\d+)", options: SearchOptions(regex: true))
+        let res = try TextSearch.replaceAll(r, template: ReplacementTemplate("${day}/$2/\\1", regex: true), in: s)
+        checkEqual(res?.count, 2)
+        checkEqual(res.map { PieceTable(buffer: $0.buffer).string }, "15/01/2024 and 31/12/2025")
+        let lit = try TextSearch.replaceAll(try Regex("and", options: SearchOptions()), template: ReplacementTemplate("$1\\n", regex: false), in: s)
+        checkEqual(lit.map { PieceTable(buffer: $0.buffer).string }, "2024-01-15 $1\\n 2025-12-31")
+        let nl = try TextSearch.replaceAll(try Regex(" and ", options: SearchOptions(regex: true)), template: ReplacementTemplate("\\n", regex: true), in: s)
+        checkEqual(nl.map { PieceTable(buffer: $0.buffer).string }, "2024-01-15\n2025-12-31")
+        let bad = try? Regex("(", options: SearchOptions(regex: true))
+        check(bad == nil, "invalid regex throws")
+    }
+
+    run("TextModel edits, coalescing and undo") {
+        let model = TextModel(table: PieceTable(string: "abc\ndef"))
+        var changes: [TextChange] = []
+        model.onChange = { changes.append($0) }
+        model.selections = [Selection(3)]
+        model.apply([TextEdit(3..<3, "1")], kind: .typing)
+        model.apply([TextEdit(4..<4, "2")], kind: .typing)
+        checkEqual(model.table.string, "abc12\ndef")
+        checkEqual(model.selections, [Selection(5)])
+        model.undo()
+        checkEqual(model.table.string, "abc\ndef", "typing coalesced into one undo step")
+        model.redo()
+        checkEqual(model.table.string, "abc12\ndef")
+        // Multi-cursor edit
+        model.selections = [Selection(0), Selection(6)]
+        model.apply(model.selections.map { TextEdit($0.range, "#") }, kind: .other)
+        checkEqual(model.table.string, "#abc12\n#def")
+        checkEqual(model.selections, [Selection(1), Selection(8)])
+        model.undo()
+        checkEqual(model.table.string, "abc12\ndef")
+        checkEqual(changes.last?.firstLine, 0)
+        checkEqual(changes.last?.oldLastLine, 1)
+        let id = model.stateID
+        model.apply([TextEdit(0..<0, "x")])
+        model.undo()
+        checkEqual(model.stateID, id, "undo restores state identity")
+    }
+
+    run("Navigation") {
+        let t = PieceTable(string: "hello world\nかな漢字カナ abc\n👨‍👩‍👧 e\u{301}")
+        checkEqual(TextNavigation.nextWord(t, 0), 6)
+        checkEqual(TextNavigation.previousWord(t, 11), 6)
+        let l1 = t.lineStart(1)
+        checkEqual(TextNavigation.nextWord(t, l1), l1 + 6, "hiragana run")
+        checkEqual(TextNavigation.wordRange(t, at: l1 + 7), (l1 + 6)..<(l1 + 12), "kanji run")
+        let l2 = t.lineStart(2)
+        let family = "👨‍👩‍👧".utf8.count
+        checkEqual(TextNavigation.nextCharacter(t, l2), l2 + family, "grapheme cluster")
+        checkEqual(TextNavigation.previousCharacter(t, t.length), t.length - "e\u{301}".utf8.count)
+    }
+
+    run("Line layout and wrapping") {
+        let l = layout("a\tbあc", tab: 4)
+        checkEqual(l.totalCells, 1 + 3 + 1 + 2 + 1)
+        let w = layout("hello world foo bar", wrap: 12)
+        checkEqual(w.rows.map(\.byte), [0, 12], "word wrap keeps words whole")
+        let jp = layout(String(repeating: "あ", count: 10), wrap: 8)
+        checkEqual(jp.rows.count, 3)
+        checkEqual(jp.rows.map(\.cell), [0, 8, 16])
+        let bytes = Array("ab漢字cd".utf8)
+        bytes.withUnsafeBufferPointer { p in
+            let walker = CellWalker(bytes: p, tabWidth: 4, width: CharWidth.cells)
+            let start = LineLayout.Mark(byte: 0, cell: 0)
+            checkEqual(walker.cell(atByte: 5, from: start), 4)
+            checkEqual(walker.byte(nearestCell: 2.9, from: start, limit: p.count), 2, "left half of wide char")
+            checkEqual(walker.byte(nearestCell: 3.1, from: start, limit: p.count), 5, "right half of wide char")
+            checkEqual(walker.byte(nearestCell: 4, from: start, limit: p.count), 5)
+            checkEqual(walker.byte(nearestCell: 99, from: start, limit: p.count), p.count)
+        }
+        var long = ""
+        for i in 0..<2000 { long += "word\(i) " }
+        let ll = layout(long)
+        check(ll.checkpoints.count > 10, "long lines get checkpoints")
+        let cp = ll.checkpoints[5]
+        let b2 = Array(long.utf8)
+        b2.withUnsafeBufferPointer { p in
+            let walker = CellWalker(bytes: p, tabWidth: 4, width: CharWidth.cells)
+            checkEqual(walker.cell(atByte: cp.byte + 7, from: ll.mark(beforeByte: cp.byte + 7)), cp.cell + 7)
+        }
+    }
+
+    run("Syntax tokenizer") {
+        let swift = LanguageRegistry.language(named: "Swift")!
+        let h = SyntaxHighlighter(language: swift)
+        let t = PieceTable(string: "let x = \"str\" // c\n/* open\nstill */ func f() {}\n")
+        check(h.advance(t, to: 3, budget: 1))
+        checkEqual(h.state(atLine: 1), 0)
+        checkEqual(h.state(atLine: 2), 1, "inside block comment")
+        let line0 = t.bytes(in: t.lineRange(0))
+        let toks = line0.withUnsafeBufferPointer { h.tokens($0, line: 0) }
+        checkEqual(toks.map(\.type), [.keyword, .string, .comment])
+        let line2 = t.bytes(in: t.lineRange(2))
+        let toks2 = line2.withUnsafeBufferPointer { h.tokens($0, line: 2) }
+        checkEqual(toks2.first?.type, .comment)
+        checkEqual(toks2.first?.range, 0..<8)
+        check(toks2.contains { $0.type == .function }, "function call pattern")
+        checkEqual(LanguageRegistry.detect(filename: "Makefile", firstLine: "")?.name, "Makefile")
+        checkEqual(LanguageRegistry.detect(filename: "run", firstLine: "#!/usr/bin/env python3")?.name, "Python")
+    }
+
+    run("Grep across files") {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lw-grep-\(UUID().uuidString)")
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir.appendingPathComponent("node_modules"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try "alpha\nbeta needle\ngamma\n".write(to: dir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try "needle at start\nnone\nneedle needle\n".write(to: dir.appendingPathComponent("sub/b.swift"), atomically: true, encoding: .utf8)
+        try "needle\n".write(to: dir.appendingPathComponent("node_modules/c.txt"), atomically: true, encoding: .utf8)
+        let sjis = try TextWriter.data(PieceTable(string: "日本語の針needle\n"), encoding: .shiftJIS, bom: false, lineEnding: .crlf)
+        try Data(sjis).write(to: dir.appendingPathComponent("sub/sjis.txt"))
+        try Data([0, 1, 2, 0x6E, 0x65, 0x65, 0x64, 0x6C, 0x65]).write(to: dir.appendingPathComponent("bin.dat"))
+        let g = try GrepSearch(options: GrepOptions(folder: dir), pattern: "needle")
+        var hits: [GrepHit] = []
+        let lock = NSLock()
+        let summary = g.run(cancel: CancelToken()) { h in lock.lock(); hits += h; lock.unlock() }
+        hits.sort { ($0.url.lastPathComponent, $0.line) < ($1.url.lastPathComponent, $1.line) }
+        checkEqual(hits.map { "\($0.url.lastPathComponent):\($0.line)" }, ["a.txt:2", "b.swift:1", "b.swift:3", "sjis.txt:1"])
+        checkEqual(hits.first(where: { $0.url.lastPathComponent == "b.swift" && $0.line == 3 })?.matches.count, 2)
+        checkEqual(hits.last.map { Array($0.text.utf8) }, Array("日本語の針needle".utf8))
+        checkEqual(hits.last?.column, 6)
+        checkEqual(summary.skippedBinary, 1)
+        let g2 = try GrepSearch(options: GrepOptions(folder: dir, filePatterns: ["*.swift"]), pattern: "needle")
+        var n2 = 0
+        _ = g2.run(cancel: CancelToken()) { h in lock.lock(); n2 += h.count; lock.unlock() }
+        checkEqual(n2, 2)
+    }
+}
