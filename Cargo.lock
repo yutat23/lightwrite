@@ -91,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightwrite-ffi"
+version = "0.0.0"
+dependencies = [
+ "lightwrite-core",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

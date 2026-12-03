@@ -1,5 +1,9 @@
 // swift-tools-version:5.10
+import Foundation
 import PackageDescription
+
+/// Rust static library from scripts/build-core.sh (linked by CLightWriteFFI).
+let rustLibDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("target/release").path
 
 let package = Package(
     name: "LightWrite",
@@ -40,6 +44,20 @@ let package = Package(
             name: "LightWriteTests",
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteTests"
+        ),
+        .target(
+            name: "CLightWriteFFI",
+            path: "Sources/CLightWriteFFI",
+            linkerSettings: [
+                .unsafeFlags(["-L", rustLibDir]),
+                .linkedLibrary("lightwrite_ffi"),
+                .linkedLibrary("iconv"),
+            ]
+        ),
+        .executableTarget(
+            name: "LightWriteFFICheck",
+            dependencies: ["LightWriteCore", "CLightWriteFFI"],
+            path: "Tests/LightWriteFFICheck"
         ),
         .executableTarget(
             name: "LightWriteBench",

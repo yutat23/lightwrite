@@ -1,0 +1,14 @@
+[package]
+name = "lightwrite-ffi"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# C ABI over lightwrite-core for the macOS (Swift) app. The header is
+# Sources/CLightWriteFFI/include/lightwrite_ffi.h; keep the two in sync.
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+lightwrite-core = { path = "../core" }
