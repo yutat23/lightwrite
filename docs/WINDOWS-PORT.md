@@ -1,0 +1,151 @@
+# Windows 対応とコアの Rust 化 — 実装方針
+
+状態: 確定(2026-12-03)。Gemini 4 Neon と GPT-6.2-Sol のレビューを反映済み。以後の変更はこの文書を更新して記録する。
+
+## 目的と前提
+
+- LightWrite を Windows でも使えるようにする。Mac 版の性能(1GB を 1.1 秒で開く、入力→描画 2.6 ms、メモリ 27 MB)と機能は落とさない。
+- **UI 非依存のコア(現 `LightWriteCore`、Swift 約 3,000 行)を Rust に書き換え**、Mac / Windows の両方がそれを使う。
+  UI は OS ごとにネイティブ(Mac = Swift + AppKit のまま、Windows = Rust + Win32 / DirectWrite)。
+- Electron / WebView / クロスプラットフォーム GUI ツールキット(egui, iced 等)は使わない(IME 品質・軽さの要件)。
+- 対象: Windows 10/11(x64 と ARM64)。開発確認は Parallels 上の Windows 11 ARM64。描画品質(ClearType・高リフレッシュレート)は最終的に x64 実機の GPU でも確認する。
+
+## 段階
+
+| 段階 | 内容 | 完了条件 |
+|---|---|---|
+| 1a. 描画・IME 試作(捨てる前提) | Rust + Win32 の最小エディタ。格子揃えの文字描画と IMM32 のインライン変換 | 下記「1a の確認項目」をすべて Windows で確認 |
+| 1b. コアの縦切り | Rust で 読み込み(私有コピー + 改行正規化)→ 並列索引 → 行取得 まで。ベンチ付き | 1GB(LF / CRLF / CP932)の読み込み時間・メモリを Mac と Windows で計測し、Swift 版と比較 |
+| 2. Rust コア | 残りのコアを移植。既存テストとベンチも移植。早い段階で最小の FFI 結合を Mac で通す | Rust 側テスト全通過、ベンチが Swift 版と同等以上 |
+| 3. Mac を Rust コアへ | Swift から C ABI 経由で Rust コアを使う。差分テストが通るまで Swift 版は残す | 既存 SelfTest 全通過、性能同等、その後 Swift コアを削除 |
+| 4. Windows 本体 | 1a の知見で Windows UI を作る | 段階的に機能を揃える |
+
+1a と 1b は並行して進める(1a: Claude、1b: Neon に分担。レビューは GPT-6.2-Sol)。
+1a で IME または描画に解決困難な問題が出た場合は、段階 2 以降を見直す。
+
+## 段階 1a: 描画・IME 試作
+
+場所: `proto/windows/`(単独の Cargo プロジェクト。workspace には入れない)。
+
+### 描画
+
+- Direct2D `ID2D1HwndRenderTarget` + DirectWrite(試作はこれで十分。本番の D3D11 + DXGI フリップモデル +
+  `ID2D1DeviceContext` への移行は段階 4 で描画計測を見て決める)。
+- **自前の `IDWriteTextRenderer` を `IDWriteTextLayout::Draw` に渡す方式**(レビューで `SetCharacterSpacing` 方式は不採用):
+  - 整形とフォントフォールバックは DirectWrite に任せ、`DrawGlyphRun` で受け取ったグリフの位置を、
+    `clusterMap` を使ってクラスタ単位でセル位置へ置き直し、`ID2D1RenderTarget::DrawGlyphRun` で描く。
+    Mac 版(CTLine で整形 → グリフ位置をセル位置へ置き直す)と対称。
+  - セルは Mac 版と同じ「半角の 1/6」単位。各文字のセル数はフォント実測の送り幅から決める
+    (Mac の `CellWidthTable` と同じ規則。設定「全角を半角 2 文字分にそろえる」相当の切り替えも試す)。
+  - 自然幅がセル幅を超えるグリフ(絵文字・記号)はセル内に中央寄せし、重なりの有無を確認する。
+  - カラー絵文字は `IDWriteFactory2::TranslateColorGlyphRun` でレイヤーに分けて描く。
+  - タブは描画用文字列では空白に置き換え、原文 UTF-16 位置との対応表を保持する。
+  - 行の高さは固定(フォールバックフォントによる行高のばらつきを防ぐ)。
+  - キャレット位置・ヒットテストは自前のセル累積値から計算する。
+- `D2DERR_RECREATE_TARGET` 後に描画資源を作り直す。DPI 変更(`WM_DPICHANGED`)に追従する。
+
+### IME(IMM32 で開始)
+
+- `WM_IME_SETCONTEXT` で `ISC_SHOWUICOMPOSITIONWINDOW` を外し、既定の変換窓を出さない。
+- `WM_IME_COMPOSITION`: **`GCS_RESULTSTR` を先に処理**してから `GCS_COMPSTR` を処理する(同じ通知に両方来る)。
+  `GCS_COMPSTR` / `GCS_RESULTSTR` は取得長がバイト単位、`GCS_CURSORPOS` は UTF-16 単位、`GCS_COMPATTR` は UTF-16 単位ごとに 1 バイト。
+  どの GCS フラグも無い通知(取り消し)では未確定文字列を消す。`DefWindowProc` へ渡さない(`WM_IME_CHAR` の二重入力防止)。
+- 未確定文字列は文書に入れず、行内に重ねて描く(注目文節は太下線)。
+- 候補窓の位置: `ImmSetCompositionWindow(CFS_POINT)` と `ImmSetCandidateWindow(CFS_EXCLUDE)` はクライアント座標(物理ピクセル)、
+  `WM_IME_REQUEST / IMR_QUERYCHARPOSITION` はスクリーン座標(物理ピクセル、文字の左上 + 行高 + 文書矩形)で返す。
+  スクロール後・DPI 変更後も追従させる。
+- クリック・フォーカス喪失時は `ImmNotifyIME(NI_COMPOSITIONSTR, CPS_COMPLETE)` で確定する。これは同期的に
+  `WM_IME_COMPOSITION` を送るため、状態の借用中には呼ばない。
+- **再入対策**: アプリ状態は `thread_local` の `RefCell` に置き、Imm API / `SetWindowPos` など同期的にメッセージを送る API は
+  借用を解放してから呼ぶ。`try_borrow_mut` が失敗したら `DefWindowProc` に任せる。
+- IMM32 で不合格の項目(選択範囲の置換、部分確定、フォーカス喪失、二重入力など)が出たら、TSF(`ITextStoreACP`)を試作する。
+  再変換は TSF で対応する前提で、試作の対象外。
+
+### 1a の確認項目
+
+- 日本語変換(文節移動・注目文節の表示・確定・取り消し)、候補窓の位置(スクロール後・DPI 変更後を含む)。
+- 半角・全角・半角カナ・タブ・全角空白・結合文字・サロゲートペア(𠮷)・カラー絵文字・双方向文字の描画と桁揃え。
+- 描画時間(行のキャッシュを捨てながら全行スクロール)。
+- 自動確認: 環境変数で (a) 起動時に IME をオン(ひらがな)、(b) IME イベントと確定文字列をログ出力、(c) 描画ベンチ。
+  キー入力は Win32 `SendInput`(仮想キーコード)で送る(.NET の `SendKeys` は IME のローマ字変換を通らないことがある)。
+  画面は `prlctl capture` で確認。最終的には人の手での変換操作も確認する。
+
+## 段階 1b: コアの縦切り
+
+場所: Cargo workspace(リポジトリ直下 `Cargo.toml`)の `core/`(`lightwrite-core`)。
+
+- **読み込み**: 原本は mmap しない(Windows ではマップ中のファイルを他プロセスや自分の保存で置換・切り詰めできないため)。
+  - 文字コード判定 → 私有一時ファイルへのストリーミング書き出し(UTF-8 化・不正バイト修復・改行の LF 正規化を同時に行う)→ その一時ファイルを mmap。
+    Windows ではどのみち私有コピーが必要なので、CRLF の正規化はコピーと同じ 1 パスで済ませる(Neon 指摘: Windows のファイルはほぼ CRLF)。
+  - Mac で LF のみの UTF-8 は現行どおり clonefile(COW)+ mmap。Windows の ReFS / Dev Drive では
+    `FSCTL_DUPLICATE_EXTENTS_TO_FILE` による COW 複製を将来検討する。
+  - 小さいファイル(閾値未満)はメモリに読み込んで即閉じる。
+  - 一時ファイルは異常終了時に残らないよう、Windows では `FILE_FLAG_DELETE_ON_CLOSE`、Unix では作成直後に unlink する。
+  - コピー中の原本更新・空き容量不足を検出する。
+- **索引**: 64KB ブロックごとの改行数・UTF-16 長を **並列に**構築(`rayon` + `memchr`)。Swift 版の `concurrentPerform` 相当。
+- **計測**: ベンチ用バイナリで 1GB(LF / CRLF / CP932)の読み込み時間・ピークメモリ・ランダム行取得時間を Mac と Windows で計測する。
+  Windows では Defender のスキャンの影響も記録する。目標に届かない場合は「先頭を即表示して残りを裏で処理」を検討する。
+
+## 段階 2〜3: Rust コアの設計
+
+### クレート構成(Cargo workspace)
+
+```
+core/        lightwrite-core   UI 非依存のエンジン(純 Rust の API)
+ffi/         lightwrite-ffi    C ABI(staticlib)。cbindgen でヘッダ生成。Swift から使う
+win/         lightwrite-win    Windows アプリ(段階 4)
+proto/windows                  試作(段階 1a、workspace 外。のちに削除)
+```
+
+### 移植対象と方針
+
+| Swift | Rust | 方針 |
+|---|---|---|
+| ByteBuffer(mmap / 追加バッファ / 改行ブロック索引) | `buffer` | `memmap2`。索引は並列構築 |
+| AddStore(追加バッファ) | `buffer` | 固定サイズのチャンクを連結し、一度書いた領域は不変。公開済みの長さは `AtomicUsize`、内部は `UnsafeCell<MaybeUninit<u8>>`。チャンクは再配置しない |
+| PieceTable(2 段のチャンク配列、値型で軽くコピー) | `piece` | まず現行の 2 段構造を `Arc` 共有で移植。永続木への変更は編集・Undo の実測で判断。ropey は全文をメモリに持つため不採用 |
+| TextModel(編集・Undo・選択) | `model` | 同じ意味論。`TextChange` を返す |
+| LineLayout / CellWalker | `layout` | 幅は「スカラー → セル数」のテーブルで受け取る。未登録スカラーはまとめて UI 側へ実測を依頼するバッチ API(1 文字ごとのコールバックはしない) |
+| アプリ側 EditorLayout の行⇔表示行索引 | `layout` | UI 非依存部分をコアへ移す(Windows でも使うため) |
+| Regex / Search / ReplacementTemplate | `search` | PCRE2(JIT)を継続。既存の `Sources/CPCRE2` の C ソースを `cc` でビルドして共用(移行中に二重リンクしない) |
+| Grep | `grep` | `std::thread` / `rayon` + チャネル。キャンセル可。現行の除外規則を移植 |
+| Syntax / BuiltinLanguages | `syntax` | 現行の JSON 定義形式をそのまま読む(serde) |
+| TextEncoding / 検出 / iconv 変換 | `encoding` | **変換表を自前で持つ**(下記) |
+| TextIO(読み込み・保存) | `io` | 保存は同一ボリュームの一時ファイル → Mac は rename、Windows は `ReplaceFileW`(リトライ付き)。共有違反で失敗しても編集内容を失わない |
+| TextNavigation | `nav` | そのまま移植 |
+
+### 文字コード
+
+- `encoding_rs` は使わない(EUC-JP は JIS X 0212 を再符号化できず eucJP-ms の拡張も無い。UTF-16 の符号化も無い)。
+- CP932 / eucJP-ms / ISO-2022-JP / Windows-1252 の変換表を、Mac の現行 iconv から生成してコアに静的配列として内蔵する。
+  UTF-8 / UTF-16 は自前実装。
+- 生成した表は、現行 iconv との双方向比較テスト(全コードポイント・拡張文字・重複写像・不正列)で検証する。
+
+### Swift との境界(段階 3)
+
+- **手書きの C ABI**(`extern "C"`、不透明ハンドル、cbindgen でヘッダ生成)。UniFFI は呼び出しごとの直列化コストが描画のホットパスに合わないため不採用。
+- 行バイト列の受け渡しは、同期コールバック(`with_line_bytes(doc, line, ctx, cb)`)か呼び出し側が渡すバッファで行う。
+  文書ごとの共有スクラッチは使わない(複数行の同時参照や再入で上書きされるため)。
+- 並行処理(検索・Grep)には不変の `Arc` スナップショットを渡す。
+- panic は境界を越えさせない(`catch_unwind` してエラーコードで返す)。
+- Swift 側に薄いラッパーを置き、現在の公開 API 名をなるべく保ってアプリ側の変更を減らす。
+- ビルド: `swift build` / テストが Cargo の成果物に依存するため、共通のビルド手順(スクリプト)を用意し、
+  SwiftPM は C モジュール(ヘッダ)+ リンカ設定で静的ライブラリをリンクする。`bundle.sh` の依存ライブラリ検査は維持する。
+
+### 検証
+
+- Swift の既存テスト(`Tests/LightWriteTests`)を Rust の `#[test]` へ移植。
+- 差分テスト: ランダムな編集列を Swift 版と Rust 版に流して結果(本文・行数・UTF-16 長)を比較する。Swift 版はこれが通るまで残す。
+- ベンチ(`LightWriteBench`)を Rust に移植。温/冷キャッシュ、CRLF、CP932、10MB の 1 行ファイル、編集後の検索を含めて Swift 版と比較する。
+
+## レビューの要点(2026-12-03)
+
+| 論点 | Neon | GPT-6.2-Sol | 決定 |
+|---|---|---|---|
+| 描画方式 | `SetCharacterSpacing` 反対。自前 `IDWriteTextRenderer` で送り幅を書き換え | 本採用は保留。ずれるなら `IDWriteTextRenderer` | 自前 `IDWriteTextRenderer` |
+| 描画先 | 本番は D3D11 + DXGI フリップ | 計測で必要になってから | 試作は HwndRenderTarget、段階 4 で計測して決める |
+| IME | IMM32 で開始に賛成。`SendKeys` ではなく `SendInput` | IMM32 で開始に賛成。不合格なら TSF を試作 | IMM32 で開始、TSF は条件付きで試作 |
+| FFI | C ABI 賛成。共有スクラッチ・追記バッファの UB・幅コールバックに注意 | C ABI 賛成。panic 境界、ビルド統合、PCRE2 二重リンクに注意 | C ABI + 上記の対策 |
+| 文字コード | 自前の静的表 | iconv と比較のうえ差分表か libiconv | 自前の静的表(iconv から生成して比較検証) |
+| mmap | 原本マップ反対。CRLF 正規化で 1GB が遅くなる点を指摘 | 私有コピー賛成。`CopyFile2` / `ReplaceFileW` | 私有コピー + 改行正規化を 1 パスで。1b で計測 |
+| 順序 | 1GB CRLF 検証と FFI 最小結合を前倒し | Windows 試作と並行してコアの縦切りを通す | 1a と 1b を並行、FFI 最小結合は段階 2 の初めに |
