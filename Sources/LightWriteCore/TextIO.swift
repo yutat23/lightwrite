@@ -189,7 +189,19 @@ public enum TextLoader {
         let chunk = 1 << 20
         var off = bomLen
         repeat {
-            let len = min(chunk, n - off)
+            var len = min(chunk, n - off)
+            if encoding == .iso2022JP && off + len < n {
+                // When a call ends inside a character, iconv resets the ISO-2022 shift state and reads
+                // the rest of the line as ASCII. End chunks after a line feed instead: it never occurs
+                // inside a character or an escape sequence.
+                if let lf = UnsafeBufferPointer(start: base + off, count: len).lastIndex(of: 0x0A) {
+                    len = lf + 1
+                } else if let lf = UnsafeBufferPointer(start: base + off + len, count: n - off - len).firstIndex(of: 0x0A) {
+                    len += lf + 1
+                } else {
+                    len = n - off
+                }
+            }
             conv.convert(UnsafeBufferPointer(start: base + off, count: len), final: off + len >= n) {
                 norm.process($0, into: sink)
             }

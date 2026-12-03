@@ -20,6 +20,19 @@ func ioTests() {
         }
     }
 
+    run("ISO-2022-JP across the 1 MiB conversion chunk") {
+        // One long kanji line whose 1 MiB point falls between the two bytes of a character, then a
+        // short line; and a file with no line feed at all.
+        let kanji = String(repeating: "亜", count: 526_335)
+        for text in [kanji + "\nascii line\n", kanji] {
+            let data = try TextWriter.data(PieceTable(string: text), encoding: .iso2022JP, bom: false, lineEnding: .lf)
+            check(data.count > 1 << 20 && data[(1 << 20) - 1] == 0x30, "the chunk edge splits a character")
+            let loaded = try TextLoader.load(data: data, encoding: .iso2022JP)
+            check(loaded.table.string == text, "decoded intact")
+            checkEqual(loaded.invalidSequences, 0)
+        }
+    }
+
     run("BOM and line endings round trip") {
         for enc in [TextEncoding.utf8, .utf16LE, .shiftJIS] {
             for le in LineEnding.allCases {
