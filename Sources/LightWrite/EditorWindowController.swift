@@ -33,9 +33,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     let findBar: FindBar
     let statusBar: StatusBar
     let minimap: MinimapView
+    let ruler: RulerView
     private var findBarHeight: NSLayoutConstraint!
     private var statusHeight: NSLayoutConstraint!
     private var minimapWidth: NSLayoutConstraint!
+    private var rulerHeight: NSLayoutConstraint!
     private var scrollerObserver: Any?
     private var findController: FindController?
     private var settingsObserver: Any?
@@ -52,6 +54,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         findBar = FindBar()
         statusBar = StatusBar()
         minimap = MinimapView()
+        ruler = RulerView()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -70,6 +73,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         findBar.controller = findController
         statusBar.windowController = self
         minimap.editor = editor
+        ruler.editor = editor
         scrollerObserver = NotificationCenter.default.addObserver(forName: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.applyScrollerStyle()
         }
@@ -88,6 +92,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
             self?.editor.scrollDidChange()
             self?.minimap.needsDisplay = true
+            self?.ruler.needsDisplay = true
         }
         window.center()
     }
@@ -110,7 +115,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         scrollView.wantsLayer = true
         scrollView.layer?.masksToBounds = true
         minimapWidth = minimap.widthAnchor.constraint(equalToConstant: 0)
-        for v in [scrollView, minimap, statusBar, findBar] as [NSView] {
+        rulerHeight = ruler.heightAnchor.constraint(equalToConstant: 0)
+        for v in [ruler, scrollView, minimap, statusBar, findBar] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
@@ -121,7 +127,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             findBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             findBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             findBarHeight,
-            scrollView.topAnchor.constraint(equalTo: findBar.bottomAnchor),
+            ruler.topAnchor.constraint(equalTo: findBar.bottomAnchor),
+            ruler.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            ruler.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+            rulerHeight,
+            scrollView.topAnchor.constraint(equalTo: ruler.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: minimap.leadingAnchor),
             minimap.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -192,6 +202,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         minimapWidth.constant = s.showMinimap ? MinimapView.width : 0
         minimap.isHidden = !s.showMinimap
         minimap.invalidateAll()
+        rulerHeight.constant = s.showRuler ? RulerView.height : 0
+        ruler.isHidden = !s.showRuler
+        ruler.needsDisplay = true
         applyScrollerStyle()
         applyThemeToWindow(editor.theme)
         window?.invalidateCursorRects(for: editor)
@@ -226,6 +239,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     func updateStatus() {
         guard let doc else { return }
         statusBar.update(editor: editor, document: doc)
+        ruler.needsDisplay = true
     }
 
     // MARK: Window
@@ -322,6 +336,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     @objc func toggleLineNumbers(_ sender: Any?) { SettingsStore.shared.update { $0.showLineNumbers.toggle() } }
     @objc func toggleStatusBar(_ sender: Any?) { SettingsStore.shared.update { $0.showStatusBar.toggle() } }
     @objc func toggleMinimap(_ sender: Any?) { SettingsStore.shared.update { $0.showMinimap.toggle() } }
+    @objc func toggleRuler(_ sender: Any?) { SettingsStore.shared.update { $0.showRuler.toggle() } }
 
     /// Always-visible (legacy) scroll bars or the system overlay style. Re-applied when the system preference changes.
     func applyScrollerStyle() {
@@ -352,6 +367,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         case #selector(toggleLineNumbers(_:)): item.state = SettingsStore.shared.settings.showLineNumbers ? .on : .off
         case #selector(toggleStatusBar(_:)): item.state = SettingsStore.shared.settings.showStatusBar ? .on : .off
         case #selector(toggleMinimap(_:)): item.state = SettingsStore.shared.settings.showMinimap ? .on : .off
+        case #selector(toggleRuler(_:)): item.state = SettingsStore.shared.settings.showRuler ? .on : .off
         case #selector(toggleInvisibles(_:)):
             let i = SettingsStore.shared.settings.invisibles
             item.state = i.tabs || i.spaces || i.newlines ? .on : .off

@@ -51,6 +51,7 @@ struct AppSettings: Codable, Equatable {
     var scrollPastEnd = true
     var alwaysShowScrollBars = true
     var showMinimap = false
+    var showRuler = true
     var languageOverrides: [String: LanguageOverride] = [
         "Makefile": LanguageOverride(tabWidth: 8, softTabs: false),
         "YAML": LanguageOverride(tabWidth: 2, softTabs: true),

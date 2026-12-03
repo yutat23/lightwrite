@@ -241,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let view = NSMenu(title: "表示")
         view.addItem(item("右端で折り返す", #selector(EditorWindowController.toggleWrap(_:)), "w", [.command, .option]))
         view.addItem(item("行番号", #selector(EditorWindowController.toggleLineNumbers(_:))))
+        view.addItem(item("ルーラ", #selector(EditorWindowController.toggleRuler(_:)), "r", [.command, .control]))
         view.addItem(item("不可視文字", #selector(EditorWindowController.toggleInvisibles(_:)), "i", [.command, .option]))
         view.addItem(item("ステータスバー", #selector(EditorWindowController.toggleStatusBar(_:))))
         view.addItem(item("ミニマップ", #selector(EditorWindowController.toggleMinimap(_:)), "m", [.command, .control]))

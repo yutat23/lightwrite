@@ -143,6 +143,7 @@ private struct EditorPane: View {
             Section("表示") {
                 Toggle("右端で折り返す", isOn: $model.s.wrapLines)
                 Toggle("行番号を表示", isOn: $model.s.showLineNumbers)
+                Toggle("ルーラを表示", isOn: $model.s.showRuler)
                 Toggle("カーソル行を強調", isOn: $model.s.highlightCurrentLine)
                 HStack {
                     Toggle("ページガイドを表示", isOn: $model.s.showPageGuide)
