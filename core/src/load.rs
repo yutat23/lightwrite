@@ -753,7 +753,7 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Maps a private backing file and builds the 64 KiB block index in parallel.
-fn map_private_file(file: File, offset: usize, len: usize) -> io::Result<ByteBuffer> {
+pub(crate) fn map_private_file(file: File, offset: usize, len: usize) -> io::Result<ByteBuffer> {
     if len == 0 {
         return Ok(ByteBuffer::empty());
     }

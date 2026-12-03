@@ -6,6 +6,7 @@ pub mod load;
 pub mod model;
 pub mod nav;
 pub mod piece;
+pub mod search;
 pub mod snapshot;
 
 pub use buffer::{ByteBuffer, IndexInfo};

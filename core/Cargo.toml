@@ -4,6 +4,12 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[features]
+default = ["bundled-pcre2"]
+# Compile PCRE2 (Sources/CPCRE2) into the crate. Off in the FFI build for the macOS app, which
+# already links SwiftPM's CPCRE2.
+bundled-pcre2 = []
+
 [dependencies]
 memchr = "2"
 memmap2 = "0.9"
@@ -20,3 +26,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[build-dependencies]
+cc = "1"

@@ -3,7 +3,7 @@ import Foundation
 import PackageDescription
 
 /// Rust static library from scripts/build-core.sh (linked by CLightWriteFFI).
-let rustLibDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("target/release").path
+let rustLibDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("target/swift/release").path
 
 let package = Package(
     name: "LightWrite",
