@@ -151,7 +151,7 @@ fn lossy_iso2022jp_reads_back() {
 #[cfg(unix)]
 #[test]
 fn unix_metadata_links_and_chains() {
-    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let utf8 = opts(TextEncoding::Utf8, false, LineEnding::Lf);
@@ -190,11 +190,25 @@ fn unix_metadata_links_and_chains() {
     assert!(save_file(&PieceTable::from_string("x"), bad, &utf8).is_err());
     assert_eq!(fs::read(&a).unwrap(), b"new");
 
+    // FIFOs and other special files are refused without blocking.
+    let fifo = d.join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    assert!(save_file(&PieceTable::from_string("x"), &fifo, &utf8).is_err());
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+
+    // A name as long as the file system allows still saves (the staging name is short).
+    let long = d.join(format!("{}.txt", "n".repeat(250)));
+    save_file(&PieceTable::from_string("long"), &long, &utf8).unwrap();
+    save_file(&PieceTable::from_string("longer"), &long, &utf8).unwrap();
+    assert_eq!(fs::read(&long).unwrap(), b"longer");
+
     // Nothing left behind.
     let leftovers: Vec<_> = fs::read_dir(d)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains("lightwrite"))
+        .filter(|n| n.starts_with(".lw-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
@@ -215,4 +229,65 @@ fn macos_extended_attributes_survive() {
     let n = unsafe { libc::getxattr(p.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
     assert_eq!(n, 1);
     assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_replace_keeps_attributes_and_waits_for_sharing() {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::time::Duration;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.txt");
+    let utf8 = opts(TextEncoding::Utf8, false, LineEnding::Crlf);
+    let no_leftovers = || {
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["doc.txt"], "only the document remains");
+    };
+
+    // Attributes of the original carry over.
+    fs::OpenOptions::new().write(true).create_new(true).attributes(FILE_ATTRIBUTE_HIDDEN).open(&path).unwrap();
+    save_file(&PieceTable::from_string("one\ntwo"), &path, &utf8).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"one\r\ntwo");
+    assert_ne!(fs::metadata(&path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN, 0);
+    no_leftovers();
+
+    // Another process holding the file without sharing: the save waits and then succeeds.
+    let holder = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(holder);
+    });
+    save_file(&PieceTable::from_string("three"), &path, &utf8).unwrap();
+    release.join().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"three");
+    no_leftovers();
+
+    // Held for good: the save fails and the original is untouched.
+    let holder = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    assert!(matches!(save_file(&PieceTable::from_string("four"), &path, &utf8), Err(SaveError::Io(_))));
+    drop(holder);
+    assert_eq!(fs::read(&path).unwrap(), b"three");
+    no_leftovers();
+
+    // Paths longer than MAX_PATH work (the Win32 calls get `\\?\` paths).
+    let deep = dir.path().join("d".repeat(120)).join("e".repeat(120));
+    fs::create_dir_all(&deep).unwrap();
+    let long = deep.join(format!("{}.txt", "f".repeat(100)));
+    assert!(long.as_os_str().len() > 300);
+    save_file(&PieceTable::from_string("long"), &long, &utf8).unwrap();
+    save_file(&PieceTable::from_string("longer"), &long, &utf8).unwrap();
+    assert_eq!(fs::read(&long).unwrap(), b"longer");
+    fs::remove_dir_all(dir.path().join("d".repeat(120))).unwrap();
+
+    // Read-only: fails, original untouched.
+    let mut perm = fs::metadata(&path).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&path, perm.clone()).unwrap();
+    assert!(save_file(&PieceTable::from_string("five"), &path, &utf8).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"three");
+    no_leftovers();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    fs::set_permissions(&path, perm).unwrap();
 }

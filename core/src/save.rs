@@ -192,6 +192,8 @@ pub fn save_file(table: &PieceTable, path: impl AsRef<Path>, options: &SaveOptio
     let target = resolve_target(path)?;
     let existing = match fs::metadata(&target) {
         Ok(m) if m.is_dir() => return Err(io::Error::new(io::ErrorKind::IsADirectory, "is a folder").into()),
+        // A FIFO or device would block or be replaced by a regular file.
+        Ok(m) if !m.is_file() => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file").into()),
         Ok(m) => Some(m),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
@@ -200,9 +202,8 @@ pub fn save_file(table: &PieceTable, path: impl AsRef<Path>, options: &SaveOptio
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let name = target.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
     // Private until it has the original's permissions; a new file gets the usual 0666 & ~umask.
-    let mut staging = Staging::create(&dir, &name, existing.is_none())?;
+    let mut staging = Staging::create(&dir, existing.is_none())?;
     let errors = {
         let mut w = BufWriter::with_capacity(1 << 20, staging.file());
         let errors = encode_table(table, options, |b| w.write_all(b))?;
@@ -214,7 +215,7 @@ pub fn save_file(table: &PieceTable, path: impl AsRef<Path>, options: &SaveOptio
     }
     if let Some(meta) = &existing {
         if !platform::take_metadata(staging.file(), &target, meta) {
-            return overwrite_in_place(&mut staging, &target);
+            return overwrite_in_place(&mut staging, &target, &dir);
         }
     }
     staging.file().sync_all()?;
@@ -225,8 +226,16 @@ pub fn save_file(table: &PieceTable, path: impl AsRef<Path>, options: &SaveOptio
 }
 
 /// Copies the staging file over the original, keeping the original's identity (inode, owner,
-/// links). The staging file is kept if this fails part way.
-fn overwrite_in_place(staging: &mut Staging, target: &Path) -> Result<(), SaveError> {
+/// links). A copy of the original is made first; if the overwrite fails part way, both copies
+/// are kept and reported.
+fn overwrite_in_place(staging: &mut Staging, target: &Path, dir: &Path) -> Result<(), SaveError> {
+    staging.file().sync_all()?;
+    let mut backup = Staging::create(dir, false)?;
+    {
+        let mut original = File::open(target)?;
+        io::copy(&mut original, backup.file())?;
+        backup.file().sync_all()?;
+    }
     let mut out = OpenOptions::new().write(true).open(target)?;
     let result = (|| {
         let src = staging.file();
@@ -237,7 +246,8 @@ fn overwrite_in_place(staging: &mut Staging, target: &Path) -> Result<(), SaveEr
     })();
     result.map_err(|error| {
         staging.keep();
-        SaveError::Interrupted { error, saved_copy: Some(staging.path.clone()), original: None }
+        backup.keep();
+        SaveError::Interrupted { error, saved_copy: Some(staging.path.clone()), original: Some(backup.path.clone()) }
     })
 }
 
@@ -270,11 +280,12 @@ struct Staging {
 }
 
 impl Staging {
-    fn create(dir: &Path, name: &str, new_file: bool) -> io::Result<Self> {
+    /// A short name, so it fits wherever the target's name does.
+    fn create(dir: &Path, new_file: bool) -> io::Result<Self> {
         #[cfg(not(unix))]
         let _ = new_file;
         for _ in 0..100 {
-            let path = dir.join(format!(".{name}.{}.lightwrite-save", unique_suffix()));
+            let path = dir.join(format!(".lw-{}.tmp", unique_suffix()));
             let mut o = OpenOptions::new();
             o.read(true).write(true).create_new(true);
             #[cfg(unix)]
@@ -361,9 +372,35 @@ mod platform {
         unsafe { libc::fcopyfile(src.as_raw_fd(), fd, std::ptr::null_mut(), libc::COPYFILE_ACL | libc::COPYFILE_XATTR) == 0 }
     }
 
-    pub(super) fn replace(staging: &mut Staging, target: &Path, _exists: bool) -> io::Result<()> {
-        fs::rename(&staging.path, target)?;
+    /// Renames the staging file over the target; a new file never replaces one that another
+    /// process created in the meantime.
+    pub(super) fn replace(staging: &mut Staging, target: &Path, exists: bool) -> io::Result<()> {
+        if exists {
+            fs::rename(&staging.path, target)?;
+        } else {
+            rename_exclusive(&staging.path, target)?;
+        }
         staging.keep();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let (f, t) = (CString::new(from.as_os_str().as_bytes())?, CString::new(to.as_os_str().as_bytes())?);
+        // SAFETY: both are valid NUL-terminated paths.
+        if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)?;
+        let _ = fs::remove_file(from);
         Ok(())
     }
 
@@ -392,8 +429,20 @@ mod platform {
         true
     }
 
+    /// A NUL-terminated `\\?\` path, so the Win32 calls take long paths like Rust's own file APIs.
     fn wide(p: &Path) -> Vec<u16> {
-        p.as_os_str().encode_wide().chain(Some(0)).collect()
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let s: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        let bs = u16::from(b'\\');
+        let prefix: Vec<u16> = if s.starts_with(&[bs, bs, u16::from(b'?'), bs]) {
+            Vec::new()
+        } else if s.starts_with(&[bs, bs]) {
+            // \\server\share -> \\?\UNC\server\share
+            return r"\\?\UNC".encode_utf16().chain(s[1..].iter().copied()).chain(Some(0)).collect();
+        } else {
+            r"\\?\".encode_utf16().collect()
+        };
+        prefix.into_iter().chain(s).chain(Some(0)).collect()
     }
 
     fn last_error() -> (io::Error, u32) {
@@ -405,12 +454,9 @@ mod platform {
     /// Moves the staging file into place. Sharing violations and similar are retried for about
     /// two seconds (editors, virus scanners and indexers often hold a file for a moment).
     pub(super) fn replace(staging: &mut Staging, target: &Path, mut exists: bool) -> Result<(), SaveError> {
+        // The staging file has a short name (see `Staging::create`).
         let (from, to) = (wide(&staging.path), wide(target));
-        let backup_path = target.with_file_name(format!(
-            ".{}.{}.lightwrite-backup",
-            target.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned()),
-            unique_suffix()
-        ));
+        let backup_path = target.with_file_name(format!(".lw-{}.bak", unique_suffix()));
         let backup = wide(&backup_path);
         let mut delay = Duration::from_millis(20);
         let mut attempt = 0;
@@ -439,10 +485,9 @@ mod platform {
                     exists = false;
                     continue;
                 }
-                // Someone created the file meanwhile: replace it properly.
+                // Someone created the file meanwhile: don't overwrite it.
                 ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS if !exists => {
-                    exists = true;
-                    continue;
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the file was created by someone else").into());
                 }
                 // The original was moved to the backup name and the new file could not take its
                 // place: put the original back.
