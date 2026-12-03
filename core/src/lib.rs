@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod encoding;
+pub mod grep;
 pub mod load;
 pub mod model;
 pub mod nav;
