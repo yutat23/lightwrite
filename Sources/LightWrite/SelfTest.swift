@@ -165,8 +165,15 @@ enum SelfTest {
             let v = ed.visualPos(of: ed.model.selections.last!.head)
             check(v.line == 0 && v.sub == 1, "move down within wrapped line")
             snapshot(wc, "wrap")
+            // A new line before measured wrapped lines must not change their row counts.
+            let rowsBefore = ed.layout.totalRows
+            let secondRows = ed.layout.rowCount(ofLine: 1)
+            ed.setSelections([Selection(0)])
+            ed.insertText("x\n", replacementRange: none)
+            check(ed.layout.rowCount(ofLine: 2) == secondRows, "row count kept after a line insert (\(ed.layout.rowCount(ofLine: 2)) vs \(secondRows))")
+            check(ed.layout.totalRows == rowsBefore + 1, "total rows after a line insert (\(ed.layout.totalRows) vs \(rowsBefore + 1))")
             ed.wrapEnabled = false
-            check(ed.layout.totalRows == 2, "unwrapped rows")
+            check(ed.layout.totalRows == 3, "unwrapped rows")
 
             section("Save round trip")
             let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lw-selftest-\(UUID().uuidString).txt")
