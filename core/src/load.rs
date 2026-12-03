@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use memmap2::Mmap;
 
 use crate::buffer::{scan, ByteBuffer};
+use crate::encoding::Decoder;
 
 /// Default file size threshold (16 MiB) above which files are streamed to a private
 /// temporary file and memory-mapped instead of held in a heap `Vec<u8>`.
@@ -328,11 +329,58 @@ fn resolve_encoding(sample: &[u8], forced: Option<TextEncoding>) -> Result<(Text
     } else {
         EncodingDetector::detect(sample)
     };
-    // Stage 1b supports UTF-8 only; other encodings are added in Stage 2.
-    if encoding != TextEncoding::Utf8 {
-        return Err(LoadError::UnsupportedEncoding(encoding));
-    }
     Ok((encoding, has_bom))
+}
+
+/// Turns the file's bytes into UTF-8: UTF-8 is repaired in place, other encodings are converted.
+enum TextDecoder {
+    Utf8(Utf8Repairer),
+    Other(Decoder),
+}
+
+impl TextDecoder {
+    fn new(encoding: TextEncoding) -> Self {
+        match Decoder::new(encoding) {
+            Some(d) => TextDecoder::Other(d),
+            None => TextDecoder::Utf8(Utf8Repairer::new()),
+        }
+    }
+
+    fn process<F>(&mut self, input: &[u8], emit: &mut F) -> io::Result<()>
+    where
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        match self {
+            TextDecoder::Utf8(r) => r.process(input, emit),
+            TextDecoder::Other(d) => d.decode(input, false, emit),
+        }
+    }
+
+    fn finish<F>(&mut self, emit: &mut F) -> io::Result<()>
+    where
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        match self {
+            TextDecoder::Utf8(r) => r.finish(emit),
+            TextDecoder::Other(d) => d.decode(&[], true, emit),
+        }
+    }
+
+    /// Number of sequences replaced with U+FFFD.
+    fn invalid(&self) -> usize {
+        match self {
+            TextDecoder::Utf8(r) => r.invalid,
+            TextDecoder::Other(d) => d.errors(),
+        }
+    }
+
+    /// Expected size of the UTF-8 output for `input_len` bytes (Swift's capacity hints).
+    fn capacity_hint(&self, input_len: usize) -> usize {
+        match self {
+            TextDecoder::Utf8(_) => input_len,
+            TextDecoder::Other(_) => input_len.saturating_mul(3) / 2,
+        }
+    }
 }
 
 /// Streaming UTF-8 validator and byte-by-byte U+FFFD repairer matching Swift's `repairUTF8`.
@@ -738,7 +786,7 @@ pub fn load_bytes(data: &[u8], forced_encoding: Option<TextEncoding>) -> Result<
     let bom_len = if has_bom { encoding.bom().len() } else { 0 };
     let body = &data[bom_len..];
 
-    if std::str::from_utf8(body).is_ok() && memchr::memchr(b'\r', body).is_none() {
+    if encoding == TextEncoding::Utf8 && std::str::from_utf8(body).is_ok() && memchr::memchr(b'\r', body).is_none() {
         let buffer = ByteBuffer::from_slice(body);
         return Ok(LoadedText {
             buffer,
@@ -750,11 +798,11 @@ pub fn load_bytes(data: &[u8], forced_encoding: Option<TextEncoding>) -> Result<
         });
     }
 
-    let mut sink = OutputSink::memory(body.len());
-    let mut repairer = Utf8Repairer::new();
+    let mut decoder = TextDecoder::new(encoding);
+    let mut sink = OutputSink::memory(decoder.capacity_hint(body.len()));
     let mut norm = NewlineNormalizer::new();
-    repairer.process(body, &mut |span| norm.process(span, &mut sink))?;
-    repairer.finish(&mut |span| norm.process(span, &mut sink))?;
+    decoder.process(body, &mut |span| norm.process(span, &mut sink))?;
+    decoder.finish(&mut |span| norm.process(span, &mut sink))?;
     norm.finish(&mut sink)?;
 
     let buffer = ByteBuffer::from_vec(sink.finish_memory());
@@ -765,7 +813,7 @@ pub fn load_bytes(data: &[u8], forced_encoding: Option<TextEncoding>) -> Result<
         has_bom,
         line_ending,
         mixed_line_endings,
-        invalid_sequences: repairer.invalid,
+        invalid_sequences: decoder.invalid(),
     })
 }
 
@@ -812,7 +860,7 @@ fn load_small_file(
     let bom_len = if has_bom { encoding.bom().len() } else { 0 };
     let body = &data[bom_len..];
 
-    if std::str::from_utf8(body).is_ok() && memchr::memchr(b'\r', body).is_none() {
+    if encoding == TextEncoding::Utf8 && std::str::from_utf8(body).is_ok() && memchr::memchr(b'\r', body).is_none() {
         if bom_len > 0 {
             data.drain(..bom_len);
         }
@@ -827,11 +875,11 @@ fn load_small_file(
         });
     }
 
-    let mut sink = OutputSink::memory(body.len());
-    let mut repairer = Utf8Repairer::new();
+    let mut decoder = TextDecoder::new(encoding);
+    let mut sink = OutputSink::memory(decoder.capacity_hint(body.len()));
     let mut norm = NewlineNormalizer::new();
-    repairer.process(body, &mut |span| norm.process(span, &mut sink))?;
-    repairer.finish(&mut |span| norm.process(span, &mut sink))?;
+    decoder.process(body, &mut |span| norm.process(span, &mut sink))?;
+    decoder.finish(&mut |span| norm.process(span, &mut sink))?;
     norm.finish(&mut sink)?;
 
     let buffer = ByteBuffer::from_vec(sink.finish_memory());
@@ -842,7 +890,7 @@ fn load_small_file(
         has_bom,
         line_ending,
         mixed_line_endings,
-        invalid_sequences: repairer.invalid,
+        invalid_sequences: decoder.invalid(),
     })
 }
 
@@ -869,6 +917,7 @@ fn load_large_file(
     // macOS fast path: if the sample is valid UTF-8 with no CR, try APFS clonefile (COW) + mmap.
     #[cfg(target_os = "macos")]
     if options.allow_clonefile
+        && encoding == TextEncoding::Utf8
         && scan::is_valid_utf8_sample(sample_body)
         && memchr::memchr(b'\r', sample_body).is_none()
     {
@@ -884,14 +933,14 @@ fn load_large_file(
         }
     }
 
-    // General path: 1-pass UTF-8 repair + LF normalization into a private temporary file.
+    // General path: 1-pass decoding (or UTF-8 repair) + LF normalization into a private temporary file.
     let tmp = tempfile::tempfile()?;
     let mut sink = OutputSink::temp_file(tmp, chunk_size.max(DEFAULT_CHUNK_SIZE));
-    let mut repairer = Utf8Repairer::new();
+    let mut decoder = TextDecoder::new(encoding);
     let mut norm = NewlineNormalizer::new();
 
     for piece in sample_body.chunks(chunk_size) {
-        repairer.process(piece, &mut |span| norm.process(span, &mut sink))?;
+        decoder.process(piece, &mut |span| norm.process(span, &mut sink))?;
     }
 
     let mut total_read = sample_len as u64;
@@ -902,10 +951,10 @@ fn load_large_file(
             break;
         }
         total_read += n as u64;
-        repairer.process(&read_buf[..n], &mut |span| norm.process(span, &mut sink))?;
+        decoder.process(&read_buf[..n], &mut |span| norm.process(span, &mut sink))?;
     }
 
-    repairer.finish(&mut |span| norm.process(span, &mut sink))?;
+    decoder.finish(&mut |span| norm.process(span, &mut sink))?;
     norm.finish(&mut sink)?;
 
     let meta_after = file.metadata()?;
@@ -923,7 +972,7 @@ fn load_large_file(
         has_bom,
         line_ending,
         mixed_line_endings,
-        invalid_sequences: repairer.invalid,
+        invalid_sequences: decoder.invalid(),
     })
 }
 

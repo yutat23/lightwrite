@@ -47,11 +47,6 @@ func check(_ path: String) {
     }
     guard status == LW_STATUS_OK, let doc else {
         let message = lw_last_error_message().map { String(cString: $0) } ?? ""
-        if status == LW_STATUS_UNSUPPORTED_ENCODING && loaded.encoding != .utf8 {
-            // Non-UTF-8 conversion is not in the Rust core yet (stage 2).
-            print("  - skipped: Swift loaded it as \(loaded.encoding); Rust: \(message)")
-            return
-        }
         fail("Rust failed (\(status)): \(message); Swift loaded it as \(loaded.encoding)")
         return
     }
@@ -104,6 +99,34 @@ func generatedCases() -> [String] {
         i += 1
     }
     cases.append(("big-crlf", big))
+
+    // Other encodings (Foundation's encoders; close to, not always equal to, iconv's).
+    let japanese = "日本語のテキスト ｶﾀｶﾅ ①② ～〜 ¥\\ 髙﨑\r\n二行目\r\nABC\r\n"
+    let encoded: [(String, String.Encoding, [UInt8])] = [
+        ("sjis", .shiftJIS, []),
+        ("euc", .japaneseEUC, []),
+        ("jis", .iso2022JP, []),
+        ("utf16le-bom", .utf16LittleEndian, [0xFF, 0xFE]),
+        ("utf16be-bom", .utf16BigEndian, [0xFE, 0xFF]),
+        ("cp1252", .windowsCP1252, []),
+    ]
+    for (name, encoding, bom) in encoded {
+        let text = encoding == .windowsCP1252 ? "Café crème – “quotes” €\r\nœuvre\n" : japanese
+        guard let data = String(repeating: text, count: 20).data(using: encoding, allowLossyConversion: true) else { continue }
+        cases.append((name, bom + Array(data)))
+    }
+    // Shift_JIS with invalid bytes, and a Shift_JIS file over the 16 MiB threshold.
+    cases.append(("sjis-invalid", Array("テキスト\n".data(using: .shiftJIS)!) + [0x81, 0x20, 0x0A, 0xFD, 0x0A, 0x82]))
+    var bigSJIS: [UInt8] = []
+    let sjisLine = Array("行 テキスト ｶﾅ line\r\n".data(using: .shiftJIS)!)
+    while bigSJIS.count < 18 << 20 { bigSJIS += sjisLine }
+    cases.append(("big-sjis", bigSJIS))
+    // ISO-2022-JP whose kanji run crosses the 1 MiB conversion chunk of the Swift loader: the chunk
+    // boundary falls between the two bytes of a character.
+    var jis: [UInt8] = [0x1B, 0x24, 0x42]
+    while jis.count < (1 << 20) + 4096 { jis += [0x30, 0x21] }
+    jis += [0x1B, 0x28, 0x42, 0x0A] + Array("ascii line\n".utf8)
+    cases.append(("jis-chunk-boundary", jis))
     return cases.map { name, bytes in
         let url = dir.appendingPathComponent(name + ".txt")
         FileManager.default.createFile(atPath: url.path, contents: Data(bytes))

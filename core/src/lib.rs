@@ -1,6 +1,7 @@
 //! Core UI-independent text engine for LightWrite.
 
 pub mod buffer;
+pub mod encoding;
 pub mod load;
 pub mod model;
 pub mod nav;

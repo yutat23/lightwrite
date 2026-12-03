@@ -2,7 +2,7 @@ use std::io::Write;
 
 use lightwrite_core::buffer::{scan, BLOCK_SIZE};
 use lightwrite_core::{
-    load_bytes, load_file_with_options, ByteBuffer, EncodingDetector, LineEnding, LoadError,
+    load_bytes, load_file_with_options, ByteBuffer, EncodingDetector, LineEnding,
     LoadOptions, LoadedText, TextEncoding,
 };
 use tempfile::NamedTempFile;
@@ -206,42 +206,41 @@ fn very_long_line_spans_multiple_blocks() {
 }
 
 #[test]
-fn unsupported_encodings_are_detected_and_rejected() {
-    // UTF-16 LE BOM
-    let err = load_bytes(&[0xFF, 0xFE, b'a', 0x00], None).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::Utf16Le)));
+fn other_encodings_are_detected_and_decoded() {
+    let text = |bytes: &[u8], forced: Option<TextEncoding>| {
+        let t = load_bytes(bytes, forced).unwrap();
+        (String::from_utf8(t.buffer.as_bytes().to_vec()).unwrap(), t.encoding, t.has_bom, t.invalid_sequences)
+    };
 
-    // UTF-16 BE BOM
-    let err = load_bytes(&[0xFE, 0xFF, 0x00, b'a'], None).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::Utf16Be)));
+    // UTF-16 with BOMs
+    assert_eq!(text(&[0xFF, 0xFE, b'a', 0x00], None), ("a".into(), TextEncoding::Utf16Le, true, 0));
+    assert_eq!(text(&[0xFE, 0xFF, 0x00, b'a'], None), ("a".into(), TextEncoding::Utf16Be, true, 0));
 
-    // UTF-16 LE without BOM (NUL parity)
-    let utf16le_no_bom: Vec<u8> = "hello world test".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    // UTF-16 LE without BOM (NUL parity), CRLF normalized
+    let utf16le_no_bom: Vec<u8> = "hello world\r\ntest".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     assert_eq!(EncodingDetector::detect(&utf16le_no_bom), (TextEncoding::Utf16Le, false));
-    let err = load_bytes(&utf16le_no_bom, None).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::Utf16Le)));
+    let t = load_bytes(&utf16le_no_bom, None).unwrap();
+    assert_eq!(t.buffer.as_bytes(), b"hello world\ntest");
+    assert_eq!(t.line_ending, LineEnding::Crlf);
 
     // ISO-2022-JP
     let jis = b"\x1B$B$3$s$K$A$O\x1B(B\n";
     assert_eq!(EncodingDetector::detect(jis), (TextEncoding::Iso2022Jp, false));
-    let err = load_bytes(jis, None).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::Iso2022Jp)));
+    assert_eq!(text(jis, None), ("こんにちは\n".into(), TextEncoding::Iso2022Jp, false, 0));
 
     // Shift_JIS ("日本語のテキスト")
     let sjis = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, 0x82, 0xCC, 0x83, 0x65, 0x83, 0x4C, 0x83, 0x58, 0x83, 0x67];
     assert_eq!(EncodingDetector::detect(&sjis), (TextEncoding::ShiftJis, false));
-    let err = load_bytes(&sjis, None).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::ShiftJis)));
+    assert_eq!(text(&sjis, None), ("日本語のテキスト".into(), TextEncoding::ShiftJis, false, 0));
 
     // EUC-JP ("日本語のテキスト")
     let euc = [0xC6, 0xFC, 0xCB, 0xDC, 0xB8, 0xEC, 0xA4, 0xCE, 0xA5, 0xC6, 0xA5, 0xAD, 0xA5, 0xB9, 0xA5, 0xC8];
     assert_eq!(EncodingDetector::detect(&euc), (TextEncoding::EucJp, false));
-    let err = load_bytes(&euc, None).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::EucJp)));
+    assert_eq!(text(&euc, None), ("日本語のテキスト".into(), TextEncoding::EucJp, false, 0));
 
-    // Forced non-UTF-8 encoding
-    let err = load_bytes(b"hello", Some(TextEncoding::ShiftJis)).err().unwrap();
-    assert!(matches!(err, LoadError::UnsupportedEncoding(TextEncoding::ShiftJis)));
+    // Forced encoding; invalid and truncated sequences become U+FFFD
+    assert_eq!(text(b"hello", Some(TextEncoding::ShiftJis)), ("hello".into(), TextEncoding::ShiftJis, false, 0));
+    assert_eq!(text(&[0x81, 0x20, 0x41, 0x82], Some(TextEncoding::ShiftJis)), ("\u{FFFD} A\u{FFFD}".into(), TextEncoding::ShiftJis, false, 2));
 }
 
 #[test]
