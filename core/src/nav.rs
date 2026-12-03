@@ -45,10 +45,13 @@ impl CharClass {
             | 0x3006
             | 0x20000..=0x2FFFF => Self::Kanji,
             0xFF10..=0xFF19 | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A => Self::FullwidthWord,
-            _ => match char::from_u32(v) {
-                Some(c) if c.is_alphabetic() => Self::Word,
-                _ => Self::Symbol,
-            },
+            _ => {
+                if crate::unicode_tables::is_alphabetic(v) {
+                    Self::Word
+                } else {
+                    Self::Symbol
+                }
+            }
         }
     }
 

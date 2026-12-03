@@ -274,6 +274,31 @@ Windows を Mac から `cargo check` するときは C コンパイラがない�
 レビュー(GPT-6.2-Sol)を受けて直した点: 範囲外オフセットを PCRE2 に渡さない、PCRE2 の確保失敗、上記の PCRE2 二重リンクと
 クロスビルド時の黙ったスキップ、前回のエラーが次の検索に残る件。
 
+### 2e: 表示レイアウト(2026-12-04、実装は Neon)
+
+`layout`: `LineLayout.swift` の移植(UTF-8 の解読、文字幅、折り返しと禁則・ぶら下げ、セル位置、byte⇔cell)。`rows`: アプリ側
+`EditorLayout.swift` の UI に依存しない部分(文字幅のキャッシュ表と、折り返し時の行⇔表示行の索引)。
+
+- 幅関数はジェネリクスで受ける(描画のホットパスでインライン化)。ASCII と規則で決まる幅は表に事前に入れ、UI は未登録の文字を
+  まとめて受け取って実測値を一括登録する(`MissingScalarCollector`)。`full_width_grid` では 6 か 12、そうでなければ 3〜12 に丸める。
+- 行索引は「各行の追加行数」の Fenwick 木。未計測・折り返さない行は 0 なので、1000 万行の初期化はほぼ一瞬(Mac 0.02 ms)。
+  段階的な計測は結果をためてから一括で反映し、幅関数が panic しても索引が食い違わない。レイアウト設定・幅表のリビジョン・
+  幅の提供元(表か生の関数か)が変わると計測し直す(生の関数を差し替えるときは呼び出し側が `invalidate`)。
+- ゼロ幅(Mn / Me)と単語の文字(`isAlphabetic`)の表は `scripts/gen-unicode-tables.swift` が Swift から生成する。
+  Swift の `isAlphabetic` は Rust の `char::is_alphabetic` と私用領域の 35 文字で違うので、`nav` の文字分類もこの表に替えた。
+- 検証: `Tests/LayoutFixtures`(`swift run -c release LayoutFixtures core/tests/fixtures/layout.json`)が Swift の `LineLayout` /
+  `CellWalker` の結果(全行マーク、全バイト位置の byte→cell、cell→byte など 46 ケース、3 種の幅規則)を書き出し、Rust と完全一致。
+  文字幅は全スカラーのハッシュで Swift と一致。行索引は素朴な配列による参照実装とランダム編集で比較。
+- 1 MiB の 1 行のレイアウト(Mac、release): ASCII 0.09 ms、日本語混じり 0.74 ms、80 桁折り返し 1.4〜2.2 ms。
+  1000 万行(うち 10 万行が折り返し)での改行の挿入・削除は約 20 ms(Fenwick 木を作り直す。Swift 版も編集ごとに作り直している)。
+- 残る制限: 幅関数が極端な値(`usize::MAX` など)を返すと、飽和した位置で以降の折り返しがずれる(panic はしない)。
+
+これを調べる途中で Swift 版の不具合が見つかり修正した: 折り返し表示で、計測済みの行の前に行を挿入すると、
+後続の行の表示行数が別の行の値で上書きされていた(`EditorLayout.apply`。自己テストに再現シナリオを追加)。
+
+レビュー(GPT-6.2-Sol、2 回)を受けて直した点: 設定・幅表・幅の提供元が変わったときの索引の無効化、巨大なタブ幅や幅での panic、
+幅関数の panic 後の不整合、幅の登録の検証、未登録文字の収集の二乗時間、Swift 由来の固定データ、計測の予算の overflow。
+
 ### 2f: 保存(2026-12-04)
 
 `save`: `TextWriter` の移植(文字コード・BOM・改行の変換)と、安全なファイルの置き換え。Swift 版は `NSDocument` の安全な保存に任せていた部分。

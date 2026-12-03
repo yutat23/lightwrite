@@ -69,5 +69,10 @@ let package = Package(
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteBench"
         ),
+        .executableTarget(
+            name: "LayoutFixtures",
+            dependencies: ["LightWriteCore"],
+            path: "Tests/LayoutFixtures"
+        ),
     ]
 )
