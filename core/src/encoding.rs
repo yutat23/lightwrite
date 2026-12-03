@@ -510,11 +510,9 @@ enum EncodeKind {
 pub struct Encoder {
     kind: EncodeKind,
     pending: Vec<u8>,
-    /// ISO-2022-JP: the set the output is in, and the set it was in before the last character
-    /// converted. iconv saves its state before each character and goes back to that on an error
-    /// (citrus `iconv_std`), so the character before a failing one is in effect forgotten.
+    /// ISO-2022-JP: the set the output is in. A `?` for an unencodable character is always
+    /// written in ASCII (iconv and Swift write it in the current set; see `push_replacement`).
     shifted: Iso2022Set,
-    saved_shifted: Iso2022Set,
     errors: usize,
     out: Vec<u8>,
 }
@@ -535,7 +533,6 @@ impl Encoder {
             kind,
             pending: Vec::new(),
             shifted: Iso2022Set::Ascii,
-            saved_shifted: Iso2022Set::Ascii,
             errors: 0,
             out: Vec::with_capacity(OUT_FLUSH + 64),
         })
@@ -577,7 +574,6 @@ impl Encoder {
             if matches!(self.kind, EncodeKind::Iso2022Jp) && self.shifted != Iso2022Set::Ascii {
                 self.push(Iso2022Set::Ascii.escape(), emit)?;
                 self.shifted = Iso2022Set::Ascii;
-                self.saved_shifted = Iso2022Set::Ascii;
             }
         }
         self.flush(emit)
@@ -640,11 +636,9 @@ impl Encoder {
                 .find_map(|set| set.encode(c).map(|b| (set, b)))
         };
         let Some((set, bytes)) = found else {
-            self.shifted = self.saved_shifted;
             self.errors += 1;
             return self.push_replacement(emit);
         };
-        self.saved_shifted = self.shifted;
         if self.shifted != set {
             self.push(set.escape(), emit)?;
             self.shifted = set;
@@ -656,6 +650,12 @@ impl Encoder {
     where
         F: FnMut(&[u8]) -> io::Result<()>,
     {
+        // `?` goes out in ASCII, as if typed. iconv (and Swift) write it in whatever set is active,
+        // so in JIS X 0208 it pairs with the next byte and garbles the following character.
+        if matches!(self.kind, EncodeKind::Iso2022Jp) && self.shifted != Iso2022Set::Ascii {
+            self.push(Iso2022Set::Ascii.escape(), emit)?;
+            self.shifted = Iso2022Set::Ascii;
+        }
         let q: &[u8] = match self.kind {
             EncodeKind::Utf16 { big_endian: false } => &[0x3F, 0],
             EncodeKind::Utf16 { big_endian: true } => &[0, 0x3F],

@@ -6,6 +6,7 @@ pub mod load;
 pub mod model;
 pub mod nav;
 pub mod piece;
+pub mod save;
 pub mod search;
 pub mod snapshot;
 

@@ -230,6 +230,17 @@ fn check_decode(e: TextEncoding, input: &[u8], rng: &mut Rng) {
 fn check_encode(e: TextEncoding, text: &str, rng: &mut Rng) {
     let expected = iconv_encode_per_char(e, text);
     let got = encode_all(e, text);
+    if e == TextEncoding::Iso2022Jp && expected.1 > 0 {
+        // Deliberate difference: the core writes `?` in ASCII, iconv in whatever set is active
+        // (and after an error iconv's idea of that set is not what it wrote). The output must be
+        // iconv's for the text with `?` typed in place of each unencodable character.
+        assert_eq!(got.1, expected.1, "{e:?} error count for {text:?}");
+        let lossy: String =
+            text.chars().map(|c| if iconv_encode_per_char(e, &c.to_string()).1 > 0 { '?' } else { c }).collect();
+        assert_eq!(got.0, iconv_encode_per_char(e, &lossy).0, "{e:?} lossy encode of {text:?}");
+        assert_eq!(encode_chunked(e, text, rng), got, "{e:?} chunked encode of {text:?}");
+        return;
+    }
     assert_eq!(got, expected, "{e:?} encode of {text:?} ({})", text.chars().map(|c| format!("U+{:04X}", c as u32)).collect::<Vec<_>>().join(" "));
     let chunked = encode_chunked(e, text, rng);
     assert_eq!(chunked, expected, "{e:?} chunked encode of {text:?}");
