@@ -85,10 +85,10 @@ fn utf16_columns_and_long_lines() {
     assert_eq!(labels(&hits), ["emoji.txt:1", "long.txt:1", "long.txt:2", "u16.txt:2"]);
     assert_eq!(hits[0].column, 5);
     assert_eq!(hits[0].matches, vec![4..10, 13..19]);
-    // A match past the 2,000-byte cut keeps its column; its range is empty.
+    // A match past the 2,000-byte cut keeps its column; its highlight is clipped to the preview.
     assert_eq!(hits[1].text.len(), 2000);
     assert_eq!(hits[1].column, 3001);
-    assert_eq!(hits[1].matches, vec![3000..3000]);
+    assert_eq!(hits[1].matches, vec![2000..2000]);
     assert_eq!(hits[3].text, "b needle");
 }
 
@@ -141,11 +141,14 @@ fn glob_matches_fnmatch() {
     let patterns = [
         "*", "*.txt", "a*", "*a", "a?", "?", "[ab]", "[!ab]", "[^ab]", "[a-c]x", "[]a]", "[!]a]", "[a-]", "[", "a[",
         "\\a", "a\\", "\\*", "*\\?", "[\\]]", "**", "*.[ch]", "x*y*z", "[A-Z]*", "[z-a]", "ab[", "[[]", "[a\\-z]",
+        "[[:digit:]]", "[[:alpha:]]*", "[![:alpha:]]", "[[:upper:]]", "[[:lower:]]", "[[:punct:]]", "[[:bogus:]]", "[[:digit:]",
+        "[[:alpha:][:digit:]]", "[a[:digit:]]", "[[:", "?.txt",
     ];
-    let names = ["", "a", "a[", "[x", "[]", "b", "c", "-", "]", "[", "*", "?", "\\", "ab", "A.TXT", "x.txt", "ba", "xaybz", "xyz", "Q", "a.h", "aa"];
+    let names = ["", "a", "a[", "[x", "[]", "7", "7.txt", "Z", "z", ".", "\u{130}.txt", "\u{e9}", "b", "c", "-", "]", "[", "*", "?", "\\", "ab", "A.TXT", "x.txt", "ba", "xaybz", "xyz", "Q", "a.h", "aa"];
     let mut bad = Vec::new();
     for p in patterns {
-        for n in names {
+        // C-locale fnmatch works on bytes; non-ASCII names are checked below instead.
+        for n in names.iter().copied().filter(|n| n.is_ascii()) {
             let (cp, cn) = (CString::new(p).unwrap(), CString::new(n).unwrap());
             // SAFETY: both arguments are valid NUL-terminated strings.
             let expected = unsafe { libc::fnmatch(cp.as_ptr(), cn.as_ptr(), FNM_CASEFOLD) } == 0;
@@ -155,4 +158,28 @@ fn glob_matches_fnmatch() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+    // `?` is one character; only ASCII letters fold.
+    assert!(glob("?.txt", "\u{130}.txt") && glob("??", "日本") && !glob("?", "日本"));
+    assert!(!glob("\u{e9}", "\u{c9}") && glob("*.TXT", "\u{e9}.txt"));
+}
+
+#[test]
+fn dense_matches_on_one_long_line() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("dense.txt"), format!("{}\r\nnext", "ab".repeat(500_000))).unwrap();
+    let start = std::time::Instant::now();
+    let (hits, _) = run(GrepOptions::new(dir.path()), "b");
+    assert!(start.elapsed().as_secs() < 5, "linear in the line length");
+    assert_eq!(hits.len(), 1);
+    let m = &hits[0].matches;
+    assert_eq!(m.len(), 500_000);
+    assert_eq!((m[0].clone(), m[999].clone()), (1..2, 1999..2000));
+    assert_eq!(m[1000], 2000..2000, "clipped to the 2,000-byte preview");
+    // A match ending in the CR is highlighted only up to the preview.
+    let mut o = GrepOptions::new(dir.path());
+    o.search.regex = true;
+    let (hits, _) = run(o, "next|b\\r");
+    assert_eq!(labels(&hits), ["dense.txt:1", "dense.txt:2"]);
+    assert_eq!(hits[0].matches, vec![2000..2000]);
+    assert_eq!(hits[1].matches, vec![0..4]);
 }

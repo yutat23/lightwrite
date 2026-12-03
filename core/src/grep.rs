@@ -195,31 +195,35 @@ impl GrepSearch {
                 return true;
             }
         };
-        let mut entries: Vec<_> = entries
-            .filter_map(|e| match e {
-                Ok(e) => Some(e),
-                Err(err) => {
-                    self.summary().errors.push(format!("{}: {err}", dir.display()));
-                    None
-                }
-            })
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
+        let mut list = Vec::new();
+        for e in entries {
             if cancel.is_cancelled() {
                 return false;
             }
-            let path = entry.path();
-            let name = entry.file_name();
+            match e {
+                Ok(e) => list.push((e.file_name(), e)),
+                Err(err) => self.summary().errors.push(format!("{}: {err}", dir.display())),
+            }
+        }
+        list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, entry) in list {
+            if cancel.is_cancelled() {
+                return false;
+            }
             let name = name.to_string_lossy();
-            // `symlink_metadata`: links (and Windows junctions) are neither followed nor searched.
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            // The entry's own metadata: links (and Windows junctions) are neither followed nor
+            // searched, and on Windows it comes from the listing, so cloud files are not opened.
+            let Ok(meta) = entry.metadata() else { continue };
             if !self.options.include_hidden && is_hidden(&name, &meta) {
                 continue;
             }
             if self.options.exclude_patterns.iter().any(|p| glob(p, &name)) {
                 continue;
             }
+            if is_dataless(&meta) {
+                continue;
+            }
+            let path = entry.path();
             let ft = meta.file_type();
             if ft.is_dir() {
                 if self.options.recursive && !is_package(&name) && !self.walk_dir(&path, cancel, visit) {
@@ -231,9 +235,6 @@ impl GrepSearch {
                 continue;
             }
             if !self.options.file_patterns.is_empty() && !self.options.file_patterns.iter().any(|p| glob(p, &name)) {
-                continue;
-            }
-            if is_dataless(&meta) {
                 continue;
             }
             if !visit(path) {
@@ -262,6 +263,8 @@ impl GrepSearch {
             };
             let last = n == 0;
             let mut data = std::mem::take(&mut carry);
+            // Bytes before this were already known to hold no line feed.
+            let searched = data.len();
             if !last {
                 let mut start = 0;
                 if first {
@@ -287,8 +290,8 @@ impl GrepSearch {
                 decode_into(d, &[], true, &mut data);
             }
             if !last {
-                match memchr::memrchr(b'\n', &data) {
-                    Some(lf) => carry = data.split_off(lf + 1),
+                match memchr::memrchr(b'\n', &data[searched..]) {
+                    Some(lf) => carry = data.split_off(searched + lf + 1),
                     None => {
                         carry = data;
                         continue;
@@ -317,7 +320,11 @@ impl GrepSearch {
         }
         let mut counted_to = 0;
         let mut line = *line_base;
-        let mut last_line_start = None;
+        // The line of the previous match: its bounds, preview length, and the UTF-16 offset of the
+        // previous match start, so dense matches on one long line cost linear time.
+        let mut cur: Option<(usize, usize, usize)> = None; // (line start, line end, preview UTF-16 length)
+        let mut last_pos = 0;
+        let mut last_prefix = 0;
         let max_hits = self.options.max_hits;
         matcher.for_each_match(data, 0..data.len(), || cancel.is_cancelled(), |m| {
             let r = m.range();
@@ -326,29 +333,31 @@ impl GrepSearch {
             }
             line += memchr::memchr_iter(b'\n', &data[counted_to..r.start]).count();
             counted_to = r.start;
-            let ls = memchr::memrchr(b'\n', &data[..r.start]).map_or(0, |i| i + 1);
-            let le = memchr::memchr(b'\n', &data[r.start..]).map_or(data.len(), |i| r.start + i);
-            let text_end = le.min(ls + MAX_LINE_TEXT);
-            let mut text = &data[ls..text_end];
-            if text.last() == Some(&b'\r') {
-                text = &text[..text.len() - 1];
-            }
-            let prefix = utf16_len(&data[ls..r.start]);
-            let matched = utf16_len(&data[r.start..r.end.min(text_end).max(r.start)]);
-            let mr = prefix..prefix + matched;
-            match hits.last_mut() {
-                Some(h) if last_line_start == Some(ls) => h.matches.push(mr),
-                _ => {
-                    hits.push(GrepHit {
-                        path: path.to_path_buf(),
-                        line,
-                        column: prefix + 1,
-                        text: String::from_utf8_lossy(text).into_owned(),
-                        matches: vec![mr],
-                    });
-                    last_line_start = Some(ls);
+            // A match at the line feed itself (`$`, `\n`) belongs to the line it ends.
+            let same_line = matches!(cur, Some((ls, le, _)) if r.start >= ls && r.start <= le);
+            if !same_line {
+                let ls = memchr::memrchr(b'\n', &data[..r.start]).map_or(0, |i| i + 1);
+                let le = memchr::memchr(b'\n', &data[r.start..]).map_or(data.len(), |i| r.start + i);
+                let mut text = &data[ls..le.min(ls + MAX_LINE_TEXT)];
+                if text.last() == Some(&b'\r') {
+                    text = &text[..text.len() - 1];
                 }
+                let shown = String::from_utf8_lossy(text).into_owned();
+                let shown_len = shown.encode_utf16().count();
+                last_prefix = utf16_len(&data[ls..r.start]);
+                last_pos = r.start;
+                hits.push(GrepHit { path: path.to_path_buf(), line, column: last_prefix + 1, text: shown, matches: Vec::new() });
+                cur = Some((ls, le, shown_len));
+            } else {
+                last_prefix += utf16_len(&data[last_pos..r.start]);
+                last_pos = r.start;
             }
+            let (_, le, shown_len) = cur.expect("set above");
+            let matched = utf16_len(&data[r.start..r.end.min(le)]);
+            // Highlights are clipped to the preview; the column still tells where the match is.
+            let start = last_prefix.min(shown_len);
+            let end = (last_prefix + matched).min(shown_len);
+            hits.last_mut().expect("pushed above").matches.push(start..end);
             hits.len() < max_hits
         });
         *line_base = line + memchr::memchr_iter(b'\n', &data[counted_to..]).count();
@@ -390,10 +399,12 @@ fn utf16_len(bytes: &[u8]) -> usize {
     n
 }
 
-/// Case-insensitive `fnmatch` as on macOS: `*`, `?`, `[a-z]`, `[!x]` and `\` escapes.
+/// `fnmatch(pattern, name, FNM_CASEFOLD)` as on macOS: `*`, `?`, `[a-z]`, `[!x]`, `[[:digit:]]`
+/// and `\` escapes. Case folding and the classes cover ASCII, as in the C locale; unlike there,
+/// `?` matches one character rather than one byte.
 pub fn glob(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
-    let n: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let n: Vec<char> = name.chars().map(|c| c.to_ascii_lowercase()).collect();
     glob_match(&p, &n)
 }
 
@@ -411,9 +422,8 @@ fn glob_match(p: &[char], n: &[char]) -> bool {
             Some('?') => Some(pi + 1),
             Some('[') => match class(p, pi, n[ni]) {
                 Some((true, end)) => Some(end),
-                Some((false, _)) => None,
                 // Like macOS `fnmatch`, an unclosed `[` never matches.
-                None => None,
+                _ => None,
             },
             Some('\\') if pi + 1 < p.len() => (p[pi + 1] == n[ni]).then_some(pi + 2),
             Some(&c) => (c == n[ni]).then_some(pi + 1),
@@ -437,7 +447,8 @@ fn glob_match(p: &[char], n: &[char]) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
-/// Matches `c` against the bracket expression at `p[start]`; returns (matched, index after `]`).
+/// Matches `c` against the bracket expression at `p[start]`; returns (matched, index after `]`),
+/// or `None` if it is not closed.
 fn class(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
     let mut i = start + 1;
     let negate = matches!(p.get(i), Some('!') | Some('^'));
@@ -452,6 +463,14 @@ fn class(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
             return Some((matched != negate, i + 1));
         }
         first = false;
+        if lo == '[' && p.get(i + 1) == Some(&':') {
+            if let Some(len) = p[i + 2..].windows(2).position(|w| w == [':', ']']) {
+                let name: String = p[i + 2..i + 2 + len].iter().collect();
+                matched |= posix_class(&name, c)?;
+                i += len + 4;
+                continue;
+            }
+        }
         if lo == '\\' {
             i += 1;
             lo = *p.get(i)?;
@@ -470,6 +489,25 @@ fn class(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
             matched = true;
         }
     }
+}
+
+/// `[:name:]` in the C locale. An unknown name makes the whole pattern fail, like `fnmatch`.
+fn posix_class(name: &str, c: char) -> Option<bool> {
+    Some(match name {
+        "alnum" => c.is_ascii_alphanumeric(),
+        "alpha" => c.is_ascii_alphabetic(),
+        "blank" => c == ' ' || c == '\t',
+        "cntrl" => c.is_ascii_control(),
+        "digit" => c.is_ascii_digit(),
+        "graph" => c.is_ascii_graphic(),
+        "lower" => c.is_ascii_lowercase(),
+        "print" => c.is_ascii_graphic() || c == ' ',
+        "punct" => c.is_ascii_punctuation(),
+        "space" => matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'),
+        "upper" => c.is_ascii_uppercase(),
+        "xdigit" => c.is_ascii_hexdigit(),
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "macos")]
