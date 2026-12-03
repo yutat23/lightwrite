@@ -10,6 +10,7 @@ pub mod piece;
 pub mod save;
 pub mod search;
 pub mod snapshot;
+pub mod syntax;
 
 pub use buffer::{ByteBuffer, IndexInfo};
 pub use load::{

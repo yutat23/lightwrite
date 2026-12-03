@@ -60,6 +60,11 @@ let package = Package(
             path: "Tests/LightWriteFFICheck"
         ),
         .executableTarget(
+            name: "SyntaxFixtures",
+            dependencies: ["LightWriteCore"],
+            path: "Tests/SyntaxFixtures"
+        ),
+        .executableTarget(
             name: "LightWriteBench",
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteBench"
