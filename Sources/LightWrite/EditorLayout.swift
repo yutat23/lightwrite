@@ -115,6 +115,9 @@ final class EditorLayout {
     private var rowCounts: [Int32] = []
     private var fenwick: [Int] = []
     private var measuredUpTo = 0
+    /// Set while `apply` measures new lines: `rowCounts` still has the old line numbering then,
+    /// so `makeEntry` must not write a count into it.
+    private var measuringChange = false
     private var measureScheduled = false
     /// Called when total rows change asynchronously (progressive wrap measurement).
     var onRowsChanged: (() -> Void)?
@@ -169,7 +172,7 @@ final class EditorLayout {
         }
         let layout = bytes.withUnsafeBufferPointer { LineLayout(bytes: $0, params: params, width: widths.function) }
         if layout.totalCells > maxCells { maxCells = layout.totalCells }
-        if isWrapping && line < rowCounts.count && Int(rowCounts[line]) != layout.rowCount && overlay?.line != line {
+        if isWrapping && !measuringChange && line < rowCounts.count && Int(rowCounts[line]) != layout.rowCount && overlay?.line != line {
             setRowCount(line, layout.rowCount)
         }
         return LineEntry(layout: layout, bytes: bytes)
@@ -200,6 +203,8 @@ final class EditorLayout {
         let newCount = change.newLastLine - change.firstLine + 1
         var fresh = [Int32](repeating: 1, count: max(0, newCount))
         if newCount <= 20_000 {
+            measuringChange = true
+            defer { measuringChange = false }
             for i in 0..<newCount { fresh[i] = Int32(entry(change.firstLine + i).layout.rowCount) }
         } else {
             measuredUpTo = min(measuredUpTo, change.firstLine)
