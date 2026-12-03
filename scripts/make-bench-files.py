@@ -11,13 +11,13 @@ words = ["lorem", "ipsum", "dolor", "sit", "amet", "日本語", "テキスト", 
          "function", "return", "value", "検索", "置換", "needle42", "INFO", "WARN", "ERROR"]
 
 
-def write_lines(path, target):
-    with open(path, "w", encoding="utf-8") as f:
+def write_lines(path, target, eol="\n"):
+    with open(path, "w", encoding="utf-8", newline="") as f:
         n = 0
         i = 0
         chunk = []
         while n < target:
-            line = f"2026-10-30 12:{i % 60:02d}:{i % 60:02d} [{i}] " + " ".join(rng.choice(words) for _ in range(rng.randint(3, 14))) + "\n"
+            line = f"2026-10-30 12:{i % 60:02d}:{i % 60:02d} [{i}] " + " ".join(rng.choice(words) for _ in range(rng.randint(3, 14))) + eol
             chunk.append(line)
             n += len(line.encode("utf-8"))
             i += 1
@@ -35,4 +35,6 @@ if "1gb" in which:
 if "longline" in which:
     with open(os.path.join(out, "bench-longline.json"), "w", encoding="utf-8") as f:
         f.write("[" + ",".join('{"id":%d,"name":"項目%d","v":"%s"}' % (i, i, rng.choice(words)) for i in range(220000)) + "]\n")
+if "1gb-crlf" in which:
+    write_lines(os.path.join(out, "bench-1gb-crlf.log"), 1 << 30, eol="\r\n")
 print("done")
