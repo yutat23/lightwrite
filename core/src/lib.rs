@@ -2,9 +2,17 @@
 
 pub mod buffer;
 pub mod load;
+pub mod model;
+pub mod nav;
+pub mod piece;
+pub mod snapshot;
 
 pub use buffer::{ByteBuffer, IndexInfo};
 pub use load::{
     load_bytes, load_file, load_file_with_options, EncodingDetector, LineEnding, LoadError,
     LoadOptions, LoadedText, TextEncoding, DEFAULT_CHUNK_SIZE, DEFAULT_MMAP_THRESHOLD,
 };
+pub use model::{ApplyResult, EditKind, Selection, TextChange, TextEdit, TextModel};
+pub use nav::{CharClass, TextNavigation};
+pub use piece::{AddStore, Piece, PieceTable};
+pub use snapshot::TextSnapshot;

@@ -9,6 +9,7 @@ memchr = "2"
 memmap2 = "0.9"
 rayon = "1"
 tempfile = "3"
+unicode-segmentation = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
