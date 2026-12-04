@@ -93,6 +93,8 @@ pub struct View {
     pub(crate) focused: bool,
     pub(crate) caret_on: bool,
     pub(crate) minimap: MinimapCache,
+    /// Tokens of lines by their start state (`decor::line_tokens`).
+    pub(crate) token_cache: std::collections::HashMap<usize, (u8, Rc<Vec<lightwrite_core::syntax::Token>>)>,
     pub(crate) wrap: bool,
     pub(crate) target: Option<Target>,
     pub(crate) lost_targets: u32,
@@ -282,11 +284,8 @@ pub fn mark_saved(
         v.path = Some(path);
         v.doc.apply_saved(encoding, has_bom, line_ending, state_id);
         if v.doc.language_name.is_none() && detected_lang.is_some() {
-            v.doc.language_name = detected_lang;
-            let s = settings::current();
-            v.tab_width = s.tab_width_for(v.doc.language_name.as_deref());
-            v.soft_tabs = s.soft_tabs_for(v.doc.language_name.as_deref());
-            v.reconfigure(false);
+            // Highlighting, comments and tab settings follow the language found from the new name.
+            v.set_language(detected_lang);
         }
         v.title_changed = true;
         v.status_changed = true;
@@ -462,6 +461,7 @@ impl View {
             focused: false,
             caret_on: true,
             minimap: MinimapCache::default(),
+            token_cache: Default::default(),
             wrap,
             target: None,
             lost_targets: 0,
@@ -832,7 +832,7 @@ impl View {
             if let Some(h) = self.highlighter.as_mut() {
                 h.apply(&change);
             }
-            self.minimap.invalidate_from(change.first_line);
+            self.forget_lines_from(change.first_line);
             self.layout.apply(change, self.model.table(), &self.widths);
             self.schedule_measure();
         }
@@ -1169,6 +1169,7 @@ impl View {
         let refs: Vec<(usize, &[u8])> = token_lines.iter().map(|(l, e)| (*l, e.bytes.as_slice())).collect();
         let (tokens, provisional) = self.tokens_for(&refs);
         let tokens_of = |line: usize| token_lines.binary_search_by_key(&line, |(l, _)| *l).ok().map(|i| tokens[i].as_slice());
+        let last_line = last_line.min(line_count.saturating_sub(1));
         // Lines whose start state is not known yet are colored again once the highlighter gets there.
         if provisional || self.highlighter.as_ref().is_some_and(|h| h.valid_lines() <= last_line) {
             self.schedule_highlight(last_line);
@@ -1189,7 +1190,7 @@ impl View {
         let active_lines: Vec<usize> = if caret_lines.is_empty() { vec![caret_line] } else { caret_lines.clone() };
         let text_right = self.text_right();
         let ruler_caret = disp.ruler.then(|| self.ruler_caret_x());
-        let minimap = disp.minimap.then(|| (self.minimap_lines().1, self.minimap_region()));
+        let minimap = self.minimap_shown().then(|| (self.minimap_lines().1, self.minimap_region()));
 
         let t = self.target.as_ref().unwrap();
         let rt: &ID2D1RenderTarget = &t.rt;

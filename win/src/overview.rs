@@ -66,8 +66,14 @@ impl View {
         if self.display.ruler { RULER_HEIGHT } else { 0.0 }
     }
 
+    /// The minimap's width: none when it would leave the text too narrow.
     pub(crate) fn minimap_width(&self) -> f32 {
-        if self.display.minimap { MINIMAP_WIDTH } else { 0.0 }
+        let room = self.client_size().0 - self.gutter_width() - MINIMAP_WIDTH;
+        if self.display.minimap && room >= self.m().half * 16.0 { MINIMAP_WIDTH } else { 0.0 }
+    }
+
+    pub(crate) fn minimap_shown(&self) -> bool {
+        self.minimap_width() > 0.0
     }
 
     /// x where the text area ends (the minimap starts), in DIPs.
@@ -108,20 +114,34 @@ impl View {
         (vy, (viewport.1 as f32 * LINE_PITCH).max(LINE_PITCH * 2.0))
     }
 
-    /// Scrolls the editor so that the minimap's box starts at `region_top` (DIPs).
-    pub(crate) fn scroll_from_minimap(&mut self, region_top: f32) {
-        let viewport = self.editor_viewport();
+    /// How far the minimap's box travels from the first scroll position to the last (DIPs).
+    fn minimap_travel(&self) -> f32 {
         let n = self.model.table().line_count();
-        let cap = self.minimap_capacity();
-        let line = if n <= cap {
-            (region_top / LINE_PITCH).max(0.0) as usize
-        } else {
-            // Inverts the proportional mapping: box top = (first - top) * pitch, top = (n - cap) * first / (n - vis).
-            let scrollable = n.saturating_sub(viewport.1).max(1) as f64;
-            let k = (n - cap) as f64 / scrollable;
-            ((region_top.max(0.0) / LINE_PITCH) as f64 / (1.0 - k).max(0.0001)) as usize
-        };
-        self.scroll_to_line(line.min(n.saturating_sub(1)));
+        let vis = self.editor_viewport().1;
+        // The box moves one pitch per line while the whole document fits; else over the minimap less its height.
+        n.min(self.minimap_capacity()).saturating_sub(vis) as f32 * LINE_PITCH
+    }
+
+    /// Visual rows the editor scrolls for each DIP the box moves (0 when it cannot move).
+    pub(crate) fn minimap_rows_per_dip(&self) -> f64 {
+        let travel = self.minimap_travel();
+        if travel < 1.0 { 0.0 } else { self.max_top_row() as f64 / travel as f64 }
+    }
+
+    /// Scrolls the editor so that the minimap's box starts at `region_top` (DIPs): the box's travel
+    /// covers the editor's whole scroll range (visual rows, so wrapped lines scroll too).
+    pub(crate) fn scroll_from_minimap(&mut self, region_top: f32) {
+        let row = region_top.max(0.0) as f64 * self.minimap_rows_per_dip();
+        self.scroll_to_row(row);
+    }
+
+    /// Puts visual row `row` (fractional) at the top.
+    pub(crate) fn scroll_to_row(&mut self, row: f64) {
+        let row = row.clamp(0.0, self.max_top_row() as f64);
+        self.scroll_row = row.floor() as usize;
+        self.scroll_sub = 0.0;
+        self.scrollbars_changed = true;
+        self.invalidate();
     }
 
     /// Puts `line`'s first row at the top of the editor.
@@ -139,12 +159,11 @@ impl View {
         }
         let t = self.model.table();
         let r = t.line_range(line);
-        let bytes = t.bytes_in(r.start..r.end.min(r.start + MAX_CHARS * 3));
+        // The whole line is tokenized (a token's pattern may look past the minimap's width), as the editor does.
+        let whole = r.len() <= SyntaxHighlighter::MAX_TOKENIZED_LINE && self.highlighter.is_some();
+        let bytes = t.bytes_in(r.start..if whole { r.end } else { r.end.min(r.start + MAX_CHARS * 3) });
         let known = self.highlighter.as_ref().is_none_or(|h| h.state_at_line(line).is_some());
-        let tokens = match self.highlighter.as_mut() {
-            Some(h) if known && bytes.len() <= SyntaxHighlighter::MAX_TOKENIZED_LINE => h.tokens(&bytes, line),
-            _ => Vec::new(),
-        };
+        let tokens = if whole && known { self.line_tokens(line, &bytes, true) } else { std::rc::Rc::new(Vec::new()) };
         let tab = self.tab_width.max(1);
         let mut out = Vec::new();
         let (mut col, mut run_start, mut run_color, mut tk, mut i) = (0usize, None::<usize>, PLAIN, 0usize, 0usize);
@@ -188,7 +207,7 @@ impl View {
     pub(crate) fn minimap_lines(&mut self) -> (usize, Vec<Blocks>) {
         let top = self.minimap_top(self.editor_viewport());
         let end = self.model.table().line_count().min(top + self.minimap_capacity() + 1);
-        self.schedule_highlight(end);
+        self.schedule_highlight(end.saturating_sub(1));
         (top, (top..end).map(|l| self.minimap_blocks(l)).collect())
     }
 

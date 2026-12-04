@@ -301,16 +301,21 @@ impl StatusBar {
             t.brush.SetColor(&self.colors.gutter_border);
             rt.FillRectangle(&rect(0.0, 0.0, w, 1.0), &t.brush);
 
-            // Right-side items: line ending (rightmost) and encoding (+ BOM).
+            // Right-side items, from the right: line ending, encoding (+ BOM), indentation, language.
+            // Items that no longer fit are left out (not drawn over one another).
             let mut rx = w - PAD_X;
             for (idx, (item, layout, tw)) in measured_right.iter().enumerate() {
+                let gap = if idx > 0 { GAP_X + 1.0 } else { 0.0 };
+                if rx - gap - *tw < PAD_X {
+                    break;
+                }
                 if idx > 0 {
                     rx -= GAP_X * 0.5;
                     t.brush.SetColor(&self.colors.gutter_border);
                     rt.FillRectangle(&rect(rx - 1.0, 5.0, rx, h - 5.0), &t.brush);
                     rx -= GAP_X * 0.5 + 1.0;
                 }
-                let x = (rx - *tw).max(PAD_X);
+                let x = rx - *tw;
                 t.brush.SetColor(&self.colors.gutter_current);
                 rt.DrawTextLayout(Vector2 { X: x, Y: 0.5 }, layout, &t.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 hits.push((*item, x, x + tw));
@@ -403,6 +408,10 @@ fn facts(view: HWND) -> Option<Facts> {
 fn open_menu(hwnd: HWND, item: Item, x: i32) {
     let Ok(frame_hwnd) = (unsafe { GetParent(hwnd) }) else { return };
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return };
+    // The document is replaced when a load finishes: nothing to change until then.
+    if view::is_loading(view_hwnd) {
+        return;
+    }
     let Some(f) = facts(view_hwnd) else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -469,6 +478,10 @@ fn open_menu(hwnd: HWND, item: Item, x: i32) {
 /// Applies the menu choice `id` of `item` to the frame's document (also called by the self-test).
 pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return };
+    // A load may have started while the menu was open.
+    if view::is_loading(view_hwnd) {
+        return;
+    }
     match item {
         Item::Position => {}
         Item::Language => {
@@ -511,6 +524,9 @@ pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
             })
             .unwrap_or(0);
             if bad > 0 && !confirm(frame_hwnd, &format!("{} で表せない文字が {bad} 個あります。\nこのまま保存すると失敗します。文字コードを変更しますか？", enc.display_name())) {
+                return;
+            }
+            if view::is_loading(view_hwnd) {
                 return;
             }
             view::with_view(view_hwnd, |v| {

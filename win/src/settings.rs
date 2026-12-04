@@ -135,9 +135,21 @@ fn save() -> std::io::Result<()> {
     };
     let json = current().to_json_pretty().map_err(std::io::Error::other)?;
     fs::create_dir_all(&dir)?;
-    let tmp = dir.join("settings.json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)
+    // A name of its own (another instance may be saving too), created new, then moved over the file.
+    static SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("settings.json.{}-{n}.tmp", std::process::id()));
+    let written = (|| {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()
+    })();
+    let r = written.and_then(|()| fs::rename(&tmp, &path));
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// Re-reads Windows' `AppsUseLightTheme` registry value. Returns `true` if the dark state changed.

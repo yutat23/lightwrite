@@ -568,6 +568,28 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         let x = v.ruler_caret_x();
         c.check("ruler caret column", (x as f64 - (v.origin_x() + 4.0 * crate::text::CELLS_PER_HALF as f64 * v.m().cell as f64)).abs() < 0.5);
         c.check("render after minimap scroll", v.render().is_ok());
+        // The box's travel covers the whole scroll range.
+        v.scroll_from_minimap(1.0e6);
+        c.eq("minimap reaches the end", v.scroll_row, v.max_top_row());
+        // Colors of a line are cached between paints (the caret blinks).
+        let line0 = b"fn main() { let x = 1; }".to_vec();
+        let (a1, _) = v.tokens_for(&[(0, line0.as_slice())]);
+        let (a2, _) = v.tokens_for(&[(0, line0.as_slice())]);
+        c.check("tokens cached", std::rc::Rc::ptr_eq(&a1[0], &a2[0]));
+        v.model.set_selections(vec![Selection::caret(0)]);
+        v.insert_text("// ", EditKind::Other);
+        let edited = text(v).lines().next().unwrap_or("").as_bytes().to_vec();
+        let (a3, _) = v.tokens_for(&[(0, edited.as_slice())]);
+        c.check("edit forgets cached tokens", !std::rc::Rc::ptr_eq(&a1[0], &a3[0]) && a3[0].iter().any(|t| t.token_type == TokenType::Comment));
+        v.command(Command::Undo);
+        // A short document highlighted to its end does not keep the timer going.
+        set_text(v, "fn a() {}\n");
+        while v.highlighting || v.highlighter.as_ref().is_some_and(|h| h.valid_lines() < 2) {
+            v.schedule_highlight(1);
+            v.highlight_tick();
+        }
+        let _ = v.minimap_lines();
+        c.check("no highlighting left at the end", !v.highlighting);
         v.set_language(None);
     });
     crate::settings::update(|s| s.show_minimap = false);

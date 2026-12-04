@@ -2,6 +2,7 @@
 //! as the Mac app does), the display options from the settings (line numbers, current line,
 //! invisibles, page guide, caret), and the caret blink.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use lightwrite_core::syntax::{SyntaxHighlighter, Token, TokenType};
@@ -76,6 +77,7 @@ impl View {
             .should_enable_highlighting(s.large_file_threshold_mb);
         self.highlighter = lang.filter(|_| enabled).map(SyntaxHighlighter::new);
         self.minimap.clear();
+        self.token_cache.clear();
         self.soft_tabs = s.soft_tabs_for(self.doc.language_name.as_deref());
         let tab_width = s.tab_width_for(self.doc.language_name.as_deref());
         if tab_width != self.tab_width {
@@ -88,21 +90,45 @@ impl View {
 
     /// Tokens of the visible lines `lines` (bytes as shown), and whether any line's start state is
     /// not known yet (its colors are provisional until the highlighter catches up).
-    pub(crate) fn tokens_for(&mut self, lines: &[(usize, &[u8])]) -> (Vec<Vec<Token>>, bool) {
-        let Some(h) = self.highlighter.as_mut() else {
-            return (Vec::new(), false);
-        };
+    pub(crate) fn tokens_for(&mut self, lines: &[(usize, &[u8])]) -> (Vec<Rc<Vec<Token>>>, bool) {
         let mut pending = false;
-        let tokens = lines
-            .iter()
-            .map(|&(line, bytes)| {
-                if h.state_at_line(line).is_none() {
-                    pending = true;
+        let comp_line = self.comp.as_ref().map(|c| c.line);
+        let mut out = Vec::with_capacity(lines.len());
+        for &(line, bytes) in lines {
+            let known = self.highlighter.as_ref().is_some_and(|h| h.state_at_line(line).is_some());
+            pending |= !known;
+            // The line under a composition is shown with it: not the cached text.
+            out.push(self.line_tokens(line, bytes, known && comp_line != Some(line)));
+        }
+        (out, pending)
+    }
+
+    /// Tokens of `line` (`bytes`), from the cache when `cache` (its start state is known and the
+    /// bytes are the document's). Painting asks again on every frame (the caret blinks).
+    pub(crate) fn line_tokens(&mut self, line: usize, bytes: &[u8], cache: bool) -> Rc<Vec<Token>> {
+        let Some(h) = self.highlighter.as_mut() else { return Rc::new(Vec::new()) };
+        let state = h.state_at_line(line);
+        if cache {
+            if let Some((s, t)) = self.token_cache.get(&line) {
+                if Some(*s) == state {
+                    return Rc::clone(t);
                 }
-                h.tokens(bytes, line)
-            })
-            .collect();
-        (tokens, pending)
+            }
+        }
+        let tokens = Rc::new(h.tokens(bytes, line));
+        if let (true, Some(s)) = (cache, state) {
+            if self.token_cache.len() > 4096 {
+                self.token_cache.clear();
+            }
+            self.token_cache.insert(line, (s, Rc::clone(&tokens)));
+        }
+        tokens
+    }
+
+    /// The text changed from `line` on: its colors and minimap blocks are made again.
+    pub(crate) fn forget_lines_from(&mut self, line: usize) {
+        self.token_cache.retain(|&l, _| l < line);
+        self.minimap.invalidate_from(line);
     }
 
     /// Starts highlighting up to `line` in the background (a few milliseconds per timer tick).
@@ -110,6 +136,8 @@ impl View {
         let Some(h) = self.highlighter.as_ref() else {
             return;
         };
+        // The last line's state is known once `valid_lines` reaches the line count.
+        let line = line.min(self.model.table().line_count().saturating_sub(1));
         if h.valid_lines() > line || self.highlighting {
             return;
         }
@@ -139,7 +167,9 @@ impl View {
     pub(crate) fn apply_settings(&mut self) {
         let s = settings::current();
         let display = Display::from_settings(&s);
-        let gutter_changed = display.line_numbers != self.display.line_numbers || display.minimap != self.display.minimap;
+        let gutter_changed = display.line_numbers != self.display.line_numbers
+            || display.minimap != self.display.minimap
+            || display.ruler != self.display.ruler;
         self.display = display;
         self.colors = settings::active_colors();
         let size = (s.font_size as f32).clamp(6.0, 72.0);
@@ -310,8 +340,13 @@ pub(crate) fn color_tokens(
         return;
     };
     let n = run.units.len();
-    for t in tokens {
-        if t.token_type == TokenType::Plain || t.range.end <= first || t.range.start >= end {
+    // Only the tokens of the drawn part of the line.
+    let from = tokens.partition_point(|t| t.range.end <= first);
+    for t in &tokens[from..] {
+        if t.range.start >= end {
+            break;
+        }
+        if t.token_type == TokenType::Plain {
             continue;
         }
         let a = run.unit_byte[..n].partition_point(|&b| b < t.range.start);

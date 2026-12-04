@@ -23,7 +23,7 @@ pub(crate) enum DragMode {
     Text,
     Gutter,
     Rect,
-    /// Dragging the minimap's box (grabbed `MouseState::grab` DIPs below its top).
+    /// Dragging the minimap's box (from `MouseState::grab`).
     Minimap,
 }
 
@@ -37,7 +37,8 @@ pub(crate) struct MouseState {
     /// The last double click (for a triple click): time and position.
     double_at: Option<(u32, i32, i32)>,
     timer_on: bool,
-    grab: f32,
+    /// Where a minimap drag started: pointer y (DIPs) and the editor's top row then.
+    grab: (f32, f64),
 }
 
 impl MouseState {
@@ -98,16 +99,14 @@ impl View {
         self.goal_x = None;
         self.mouse.last = (px, py);
         let (x, y) = (px as f32 / self.scale(), py as f32 / self.scale());
-        if x >= self.text_right() && self.display.minimap {
-            // Grab the box, or center it on the clicked line.
+        if x >= self.text_right() && self.minimap_shown() {
+            // Grab the box where it is, or first center it on the pointer; the drag moves it from there.
             let (vy, vh) = self.minimap_region();
             self.mouse.mode = DragMode::Minimap;
-            if y >= vy && y <= vy + vh {
-                self.mouse.grab = y - vy;
-            } else {
-                self.mouse.grab = vh / 2.0;
+            if !(y >= vy && y <= vy + vh) {
                 self.scroll_from_minimap(y - vh / 2.0);
             }
+            self.mouse.grab = (y, self.scroll_row as f64);
             return;
         }
         if y < self.ruler_height() {
@@ -192,7 +191,8 @@ impl View {
             DragMode::None => {}
             DragMode::Minimap => {
                 let y = py as f32 / self.scale();
-                self.scroll_from_minimap(y - self.mouse.grab);
+                let (y0, row0) = self.mouse.grab;
+                self.scroll_to_row(row0 + (y - y0) as f64 * self.minimap_rows_per_dip());
             }
             DragMode::Rect => {
                 let Some(mut r) = self.rect else { return };
@@ -247,9 +247,10 @@ impl View {
         let s = self.scale();
         let (_, h) = self.client_size();
         let w = self.text_right();
+        let top = self.ruler_height();
         let (x, y) = (px as f32 / s, py as f32 / s);
         let speed = |d: f32| d.signum() * (d.abs() * 0.6 + 4.0).min(300.0);
-        let dy = if y < 0.0 { y } else if y > h { y - h } else { 0.0 };
+        let dy = if y < top { y - top } else if y > h { y - h } else { 0.0 };
         let left = self.gutter_width();
         let dx = if self.is_wrapping() { 0.0 } else if x < left { x - left } else if x > w { x - w } else { 0.0 };
         if dx == 0.0 && dy == 0.0 {
@@ -318,9 +319,12 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 }
                 let outside = with_state(hwnd, |v: &mut View| {
                     v.mouse_drag(px, py);
-                    let (w, h) = v.client_size();
+                    // Outside the text: past the window's edges, over the ruler or over the minimap.
+                    let (_, h) = v.client_size();
                     let s = v.scale();
-                    v.mouse.is_dragging() && (px < 0 || py < 0 || px as f32 > w * s || py as f32 > h * s)
+                    let (x, y) = (px as f32 / s, py as f32 / s);
+                    let selecting = v.mouse.is_dragging() && v.mouse.mode != DragMode::Minimap;
+                    selecting && (x < 0.0 || y < v.ruler_height() || x > v.text_right() || y > h)
                 });
                 // Armed once when the pointer leaves (re-arming would keep postponing it).
                 let outside = outside == Some(true);

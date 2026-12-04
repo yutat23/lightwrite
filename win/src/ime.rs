@@ -120,7 +120,9 @@ impl View {
         // A caret scrolled out of view keeps the IME windows at the nearest edge of the text.
         let (w, h) = (self.text_right(), self.client_size().1);
         let x = x.clamp(self.gutter_width(), w.max(self.gutter_width()));
-        let y = y.clamp(0.0, (h - m.line_height).max(0.0));
+        // Within the text: below the ruler, above the bottom edge.
+        let top = self.ruler_height();
+        let y = y.clamp(top, (h - m.line_height).max(top));
         (POINT { x: (x * s) as i32, y: (y * s) as i32 }, (m.line_height * s) as i32)
     }
 
