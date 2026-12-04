@@ -125,85 +125,38 @@ public final class Matcher {
 public struct Match: Sendable {
     public var groups: [Range<Int>?]
     public var range: Range<Int> { groups[0]! }
+    public init(groups: [Range<Int>?]) { self.groups = groups }
 }
 
 /// Replacement template: `$0` `$&` `$1`…`$99` `${name}` `\1`…`\9` and `\n` `\t` `\\` `\$`.
+/// Parsed and expanded by the Rust core.
 public struct ReplacementTemplate: Sendable {
-    enum Part: Sendable { case literal([UInt8]), group(Int), named(String) }
-    let parts: [Part]
-    public let isLiteral: Bool
-    /// The template as given, for the Rust core's replace-all.
+    /// The template as given.
     let source: String
     let regex: Bool
 
     public init(_ template: String, regex: Bool) {
         source = template
         self.regex = regex
-        guard regex else {
-            parts = [.literal(Array(template.utf8))]
-            isLiteral = true
-            return
-        }
-        var parts: [Part] = []
-        var lit: [UInt8] = []
-        let s = Array(template.utf8)
-        var i = 0
-        func flush() { if !lit.isEmpty { parts.append(.literal(lit)); lit = [] } }
-        func digits(_ j: Int, max: Int) -> (Int, Int)? {
-            var k = j, v = 0
-            while k < s.count && k - j < max, s[k] >= 0x30 && s[k] <= 0x39 { v = v * 10 + Int(s[k] - 0x30); k += 1 }
-            return k > j ? (v, k) : nil
-        }
-        while i < s.count {
-            let c = s[i]
-            if c == UInt8(ascii: "$") && i + 1 < s.count {
-                let n = s[i + 1]
-                if n == UInt8(ascii: "&") { flush(); parts.append(.group(0)); i += 2; continue }
-                if n == UInt8(ascii: "$") { lit.append(c); i += 2; continue }
-                if n == UInt8(ascii: "{"), let close = s[(i + 2)...].firstIndex(of: UInt8(ascii: "}")) {
-                    let name = String(decoding: s[(i + 2)..<close], as: UTF8.self)
-                    flush()
-                    parts.append(Int(name).map { .group($0) } ?? .named(name))
-                    i = close + 1
-                    continue
-                }
-                if let (v, k) = digits(i + 1, max: 2) { flush(); parts.append(.group(v)); i = k; continue }
-            } else if c == UInt8(ascii: "\\") && i + 1 < s.count {
-                let n = s[i + 1]
-                switch n {
-                case UInt8(ascii: "n"): lit.append(10); i += 2; continue
-                case UInt8(ascii: "t"): lit.append(9); i += 2; continue
-                case UInt8(ascii: "r"): lit.append(13); i += 2; continue
-                case UInt8(ascii: "\\"), UInt8(ascii: "$"): lit.append(n); i += 2; continue
-                case UInt8(ascii: "0")...UInt8(ascii: "9"): flush(); parts.append(.group(Int(n - 0x30))); i += 2; continue
-                default: break
-                }
-            }
-            lit.append(c)
-            i += 1
-        }
-        flush()
-        self.parts = parts
-        isLiteral = parts.allSatisfy { if case .literal = $0 { return true } else { return false } }
     }
 
-    public func expand(_ m: Match, subject: UnsafePointer<UInt8>, names: [String: Int], into out: inout [UInt8]) {
-        for part in parts {
-            switch part {
-            case .literal(let b): out.append(contentsOf: b)
-            case .group(let g):
-                if g < m.groups.count, let r = m.groups[g] { out.append(contentsOf: UnsafeBufferPointer(start: subject + r.lowerBound, count: r.count)) }
-            case .named(let n):
-                if let g = names[n], g < m.groups.count, let r = m.groups[g] {
-                    out.append(contentsOf: UnsafeBufferPointer(start: subject + r.lowerBound, count: r.count))
-                }
-            }
-        }
-    }
-
-    public func expand(_ m: Match, subject: UnsafePointer<UInt8>, names: [String: Int]) -> [UInt8] {
+    /// The replacement for `m`, whose ranges are offsets into `subject` (`length` bytes).
+    public func expand(_ m: Match, subject: UnsafePointer<UInt8>, length: Int, regex r: Regex) -> [UInt8] {
         var out: [UInt8] = []
-        expand(m, subject: subject, names: names, into: &out)
+        var source = source
+        let unset = Int(bitPattern: UInt.max)  // SIZE_MAX
+        let groups = m.groups.map { g in g.map { LWRange(start: $0.lowerBound, end: $0.upperBound) } ?? LWRange(start: unset, end: unset) }
+        _ = withExtendedLifetime(r) {
+            source.withUTF8 { t in
+                groups.withUnsafeBufferPointer { g in
+                    withUnsafeMutablePointer(to: &out) { ctx in
+                        lw_template_expand(r.raw, t.baseAddress, t.count, regex, subject, length, g.baseAddress, g.count, ctx) { ctx, p, n in
+                            ctx!.assumingMemoryBound(to: [UInt8].self).pointee.append(contentsOf: UnsafeBufferPointer(start: p, count: n))
+                        }
+                    }
+                }
+            }
+        }
         return out
     }
 }

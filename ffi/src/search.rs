@@ -475,6 +475,50 @@ pub unsafe extern "C" fn lw_replace_all(
     })
 }
 
+/// Sends to `cb`, once, `template` expanded for one match: `groups` (`group_count` of them, group 0
+/// first, unset groups as `SIZE_MAX..SIZE_MAX`) are byte ranges in `subject`; `r` resolves `${name}`.
+///
+/// # Safety
+/// `r` a live regex, `template` `template_len` bytes, `subject` `len` bytes, `groups` readable for `group_count`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lw_template_expand(
+    r: *const LWRegex,
+    template: *const u8,
+    template_len: usize,
+    template_regex: bool,
+    subject: *const u8,
+    len: usize,
+    groups: *const LWRange,
+    group_count: usize,
+    ctx: *mut c_void,
+    cb: LWBytesCallback,
+) -> LWStatus {
+    guard(|| {
+        let (Some(r), Some(cb)) = (unsafe { r.as_ref() }, cb) else { return invalid("null argument") };
+        let Some(t) = (unsafe { slice(template, template_len) }).and_then(|b| std::str::from_utf8(b).ok()) else {
+            return invalid("template is not UTF-8");
+        };
+        let (Some(subject), Some(groups)) = (unsafe { slice(subject, len) }, unsafe { slice(groups, group_count) }) else {
+            return invalid("invalid buffer");
+        };
+        let mut m = search::Match { groups: Vec::with_capacity(groups.len()) };
+        for g in groups {
+            if g.start == usize::MAX && g.end == usize::MAX {
+                m.groups.push(None);
+            } else if g.start <= g.end && g.end <= subject.len() {
+                m.groups.push(Some(g.start..g.end));
+            } else {
+                return invalid("group outside the subject");
+            }
+        }
+        let out = ReplacementTemplate::new(t, template_regex).expand(&m, subject, r.regex.group_names());
+        // SAFETY: plain callback; `out` is ours.
+        unsafe { cb(ctx, out.as_ptr(), out.len()) };
+        LW_STATUS_OK
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +577,27 @@ mod tests {
             let st = lw_replace_all(r, tpl.as_ptr(), tpl.len(), true, s, false, 0, 0, c, ptr::null_mut(), None, &mut out2, &mut n2);
             assert_eq!((st, n2), (LW_STATUS_OK, 0));
             assert!(out2.is_null());
+
+            unsafe extern "C" fn bytes(ctx: *mut c_void, p: *const u8, n: usize) {
+                let v = unsafe { &mut *(ctx as *mut Vec<u8>) };
+                v.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
+            }
+            let g = [LWRange { start: 3, end: 6 }, LWRange { start: 4, end: 6 }];
+            let tpl = "[${d}|$1|$2|\\t]";
+            let mut e: Vec<u8> = Vec::new();
+            let ctx = &mut e as *mut _ as *mut c_void;
+            let st = lw_template_expand(r, tpl.as_ptr(), tpl.len(), true, text.as_ptr(), text.len(), g.as_ptr(), 2, ctx, Some(bytes));
+            assert_eq!((st, e.as_slice()), (LW_STATUS_OK, &b"[22|22||\t]"[..]));
+            e.clear();
+            let st = lw_template_expand(r, tpl.as_ptr(), tpl.len(), false, text.as_ptr(), text.len(), g.as_ptr(), 2, ctx, Some(bytes));
+            assert_eq!((st, e.as_slice()), (LW_STATUS_OK, tpl.as_bytes()));
+            let unset = [LWRange { start: 3, end: 6 }, UNSET];
+            e.clear();
+            let st = lw_template_expand(r, tpl.as_ptr(), tpl.len(), true, text.as_ptr(), text.len(), unset.as_ptr(), 2, ctx, Some(bytes));
+            assert_eq!((st, e.as_slice()), (LW_STATUS_OK, &b"[|||\t]"[..]));
+            let bad = [LWRange { start: 3, end: 99 }];
+            let st = lw_template_expand(r, tpl.as_ptr(), tpl.len(), true, text.as_ptr(), text.len(), bad.as_ptr(), 1, ctx, Some(bytes));
+            assert_eq!(st, LW_STATUS_INVALID_ARGUMENT);
 
             lw_cancel_free(c);
             lw_table_free(out);

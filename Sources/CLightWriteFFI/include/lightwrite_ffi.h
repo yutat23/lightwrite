@@ -948,6 +948,22 @@ LWStatus lw_replace_all(const struct LWRegex *r,
                         struct LWTable **out,
                         size_t *count);
 
+// Sends to `cb`, once, `template` expanded for one match: `groups` (`group_count` of them, group 0
+// first, unset groups as `SIZE_MAX..SIZE_MAX`) are byte ranges in `subject`; `r` resolves `${name}`.
+//
+// # Safety
+// `r` a live regex, `template` `template_len` bytes, `subject` `len` bytes, `groups` readable for `group_count`.
+LWStatus lw_template_expand(const struct LWRegex *r,
+                            const uint8_t *template_,
+                            size_t template_len,
+                            bool template_regex,
+                            const uint8_t *subject,
+                            size_t len,
+                            const struct LWRange *groups,
+                            size_t group_count,
+                            void *ctx,
+                            LWBytesCallback cb);
+
 // Adds user definitions (a JSON array of definitions), replacing any with the same name.
 // Languages and highlighters made before keep working with the old definitions.
 //

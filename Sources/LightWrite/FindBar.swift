@@ -422,7 +422,7 @@ final class FindController {
         if let match = m.match(snap.base, length: snap.length, from: sel.range.lowerBound, startLimit: sel.range.lowerBound),
            match.range == sel.range {
             let template = ReplacementTemplate(state.replacement, regex: state.options.regex)
-            let bytes = template.expand(match, subject: snap.base, names: regex.groupNames)
+            let bytes = template.expand(match, subject: snap.base, length: snap.length, regex: regex)
             editor.model.apply([TextEdit(sel.range, String(decoding: bytes, as: UTF8.self))], kind: .other)
             editor.afterEdit()
         }

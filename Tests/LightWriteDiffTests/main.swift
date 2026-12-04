@@ -1025,7 +1025,8 @@ let searchPatterns: [(String, LightWriteCore.SearchOptions)] = [
     ("[^\\x00-\\x7f]+", .init(regex: true, wholeWord: true)),
 ]
 
-let replaceTemplates = ["", "$0", "[$1]", "${w}<${d}>", "\\n", "$$", "\\1\\t", "置換"]
+let replaceTemplates = ["", "$0", "[$1]", "${w}<${d}>", "\\n", "$$", "\\1\\t", "置換",
+                        "${1}$12$&", "\\$\\\\${", "${nope}$", "\\q\\r${+1}"]
 
 func insideCRLF(_ t: RefTable, _ offset: Int) -> Bool {
     offset > 0 && offset < t.length && t.byte(at: offset - 1) == 13 && t.byte(at: offset) == 10
@@ -1105,6 +1106,15 @@ func runSearchChecks(
         assertMatch(nr?.table.string, refText, seed: seed, step: step, op: op, check: rcheck + " text")
     } catch {
         fail(seed: seed, step: step, op: op, check: rcheck, newVal: error, refVal: "")
+    }
+
+    // Single replace: expand the template for one match (the reference match, so both expand the same groups).
+    let from = randomScalarBoundary(rt, &rng)
+    if let rm = refRegex.makeMatcher().match(rs.base, length: rs.length, from: from, startLimit: rs.length) {
+        let ne = LightWriteCore.ReplacementTemplate(template, regex: isRegex)
+            .expand(LightWriteCore.Match(groups: rm.groups), subject: ns.base, length: ns.length, regex: newRegex)
+        let re = LightWriteCoreSwift.ReplacementTemplate(template, regex: isRegex).expand(rm, subject: rs.base, names: refRegex.groupNames)
+        assertMatch(ne, re, seed: seed, step: step, op: op, check: "expand(\(template), regex: \(isRegex), match: \(rm.range)) \(what)")
     }
 }
 
