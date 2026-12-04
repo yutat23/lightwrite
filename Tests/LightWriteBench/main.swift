@@ -260,25 +260,37 @@ bench("grep large files (regex)") { if grep(dir, "needle\\d+", regex: true) == -
 
 let jaLines: [[UInt8]] = (0..<min(20_000, ja.table.lineCount)).map { ja.table.bytes(in: ja.table.lineRange($0)) }
 let wrapped = LayoutParams(tabWidth: 4, wrapColumns: 80, asciiWidth: 6)
+#if SWIFT_CORE
 let width: CellWidthFunction = { CharWidth.cells($0) * 6 }
+func lineLayout(_ p: UnsafeBufferPointer<UInt8>) -> LineLayout { LineLayout(bytes: p, params: wrapped, width: width) }
+/// Walks every character of a line (the drawing loop).
+func walk(_ p: UnsafeBufferPointer<UInt8>) -> Int {
+    let w = CellWalker(bytes: p, params: wrapped, width: width)
+    var i = 0, c = 0
+    while i < p.count { let s = w.step(i, cell: c); i += s.len; c += s.width }
+    return c
+}
+#else
+// As in the app: a width table (here without font measuring, so unknown scalars get estimates).
+let widthTable = WidthTable(fullWidthGrid: true)
+func lineLayout(_ p: UnsafeBufferPointer<UInt8>) -> LineLayout { LineLayout(bytes: p, params: wrapped, widths: widthTable) }
+func walk(_ p: UnsafeBufferPointer<UInt8>) -> Int {
+    var c = 0
+    CellWalker(bytes: p, params: wrapped, widths: widthTable).forEachStep(from: .init(byte: 0, cell: 0), to: p.count) { _, _, w, _ in c += w }
+    return c
+}
+#endif
 bench("LineLayout 20k Japanese lines (wrap)") {
     var rows = 0
-    for l in jaLines { rows &+= l.withUnsafeBufferPointer { LineLayout(bytes: $0, params: wrapped, width: width).rowCount } }
+    for l in jaLines { rows &+= l.withUnsafeBufferPointer { lineLayout($0).rowCount } }
     if rows == -1 { print(rows) }
 }
-bench("CellWalker step 20k Japanese lines") {
+bench("walk 20k Japanese lines") {
     var cells = 0
-    for l in jaLines {
-        l.withUnsafeBufferPointer { p in
-            let w = CellWalker(bytes: p, params: wrapped, width: width)
-            var i = 0, c = 0
-            while i < p.count { let s = w.step(i, cell: c); i += s.len; c += s.width }
-            cells &+= c
-        }
-    }
+    for l in jaLines { cells &+= l.withUnsafeBufferPointer { walk($0) } }
     if cells == -1 { print(cells) }
 }
 let longLine = Array(String(repeating: "abc\tdef漢字 ", count: 1 << 20 / 12).utf8)
 bench("LineLayout 1 MiB single line (wrap)") {
-    _ = longLine.withUnsafeBufferPointer { LineLayout(bytes: $0, params: wrapped, width: width).rowCount }
+    _ = longLine.withUnsafeBufferPointer { lineLayout($0).rowCount }
 }

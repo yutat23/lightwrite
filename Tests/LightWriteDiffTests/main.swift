@@ -1242,6 +1242,125 @@ func runGrepChecks(seed: UInt64) {
     }
 }
 
+// MARK: - Line layout
+
+let layoutTokens = asciiTokens.filter { !$0.contains("\n") && !$0.contains("\r") } + japaneseTokens + emojiAndCombiningTokens
+    + ["\t", "\t\t", "    ", "hello world", "foo-bar", "\u{200B}", "\u{FE0F}", "\u{0301}", "\u{3000}", "。", "、", "）", "Ω", "ü", "♪"]
+
+/// Deterministic per-scalar "measured" width in cells (what CoreText would say).
+func fakeMeasure(_ v: UInt32, grid: Bool) -> Int {
+    let h = (v &* 2_654_435_761) >> 7
+    return grid ? (h & 1 == 0 ? 6 : 12) : Int(3 + h % 10)
+}
+
+/// The widths a Rust width table gives with `fakeMeasure` (core rules first, then normalized measures).
+func tableWidth(_ v: UInt32, grid: Bool) -> Int {
+    if v < 0xA0 { return 6 }
+    if (0xD800...0xDFFF).contains(v) { return 6 }
+    if LightWriteCoreSwift.CharWidth.isZeroWidth(v) { return 0 }
+    if grid && LightWriteCoreSwift.CharWidth.isWide(v) { return 12 }
+    let m = fakeMeasure(v, grid: grid)
+    return grid ? (m > 8 ? 12 : 6) : min(12, max(3, m))
+}
+
+func runLayoutChecks(seed: UInt64) {
+    var rng = SplitMix64(seed: seed ^ 0x1A_E0_07)
+    for round in 0..<20 {
+        let n = rng.pick([0, 1, 5, 30, 200, 3000])
+        let text = (0..<rng.nextInt(n + 1)).map { _ in rng.pick(layoutTokens) }.joined()
+        let bytes = Array(text.utf8)
+        let useTable = rng.nextBool()
+        let grid = rng.nextBool()
+        let unit = useTable ? 6 : rng.pick([1, 6])
+        let wrap: Int? = rng.nextInt(3) == 0 ? nil : rng.pick([1, 8, 13, 40, 80, 200]) * unit
+        let tab = rng.pick([1, 2, 4, 8])
+        let np = LightWriteCore.LayoutParams(tabWidth: tab, wrapColumns: wrap, asciiWidth: unit)
+        let rp = LightWriteCoreSwift.LayoutParams(tabWidth: tab, wrapColumns: wrap, asciiWidth: unit)
+        let refWidth: (UInt32) -> Int = useTable ? { tableWidth($0, grid: grid) } : { LightWriteCoreSwift.CharWidth.cells($0) * unit }
+        let table = LightWriteCore.WidthTable(fullWidthGrid: grid) { fakeMeasure($0, grid: grid) }
+        let op = "layout round \(round) table=\(useTable) grid=\(grid) tab=\(tab) wrap=\(wrap.map(String.init) ?? "nil") unit=\(unit) text=\(String(reflecting: String(text.prefix(300))))"
+        bytes.withUnsafeBufferPointer { p in
+            let nl = useTable ? LightWriteCore.LineLayout(bytes: p, params: np, widths: table)
+                : LightWriteCore.LineLayout(bytes: p, params: np, width: { LightWriteCore.CharWidth.cells($0) * unit })
+            let rl = LightWriteCoreSwift.LineLayout(bytes: p, params: rp, width: refWidth)
+            func m(_ x: LightWriteCore.LineLayout.Mark) -> [Int] { [x.byte, x.cell] }
+            func m(_ x: LightWriteCoreSwift.LineLayout.Mark) -> [Int] { [x.byte, x.cell] }
+            func check<T: Equatable>(_ a: T, _ b: T, _ what: String) { assertMatch(a, b, seed: seed, step: round, op: op, check: what) }
+            check(nl.rows.map(m), rl.rows.map(m), "rows")
+            check(nl.checkpoints.map(m), rl.checkpoints.map(m), "checkpoints")
+            check([nl.byteLength, nl.totalCells], [rl.byteLength, rl.totalCells], "byteLength, totalCells")
+            let nw = useTable ? LightWriteCore.CellWalker(bytes: p, params: np, widths: table)
+                : LightWriteCore.CellWalker(bytes: p, params: np, width: { LightWriteCore.CharWidth.cells($0) * unit })
+            let rw = LightWriteCoreSwift.CellWalker(bytes: p, params: rp, width: refWidth)
+
+            // Whole-row walks against stepping the reference walker.
+            for r in 0..<rl.rowCount {
+                var got: [[Int]] = []
+                let rr = rl.rowRange(r)
+                nw.forEachStep(from: nl.rows[r], to: rr.upperBound) { v, len, w, cell in got.append([Int(v), len, w, cell]) }
+                var want: [[Int]] = []
+                var i = rr.lowerBound, cell = rl.rows[r].cell
+                while i < rr.upperBound {
+                    let st = rw.step(i, cell: cell)
+                    want.append([Int(st.scalar), st.len, st.width, cell])
+                    i += st.len
+                    cell += st.width
+                }
+                check(got, want, "walk row \(r)")
+            }
+            for _ in 0..<6 {
+                var b = rng.nextInt(bytes.count + 1)
+                while b < bytes.count && bytes[b] & 0xC0 == 0x80 { b += 1 }
+                let c = rng.nextInt(rl.totalCells + 20)
+                let row = rng.nextInt(rl.rowCount)
+                check(nl.row(forByte: b), rl.row(forByte: b), "row(forByte: \(b))")
+                check(m(nl.mark(beforeByte: b)), m(rl.mark(beforeByte: b)), "mark(beforeByte: \(b))")
+                check(m(nl.mark(beforeCell: c)), m(rl.mark(beforeCell: c)), "mark(beforeCell: \(c))")
+                check(m(nl.mark(beforeCell: c, row: row)), m(rl.mark(beforeCell: c, row: row)), "mark(beforeCell: \(c), row: \(row))")
+                let mk = rl.mark(beforeByte: b)
+                let nmk = LightWriteCore.LineLayout.Mark(byte: mk.byte, cell: mk.cell)
+                check(nw.cell(atByte: b, from: nmk), rw.cell(atByte: b, from: mk), "cell(atByte: \(b))")
+                let fc = Double(c) + rng.pick([0, 0.25, 0.5, 0.75])
+                let cm = rl.mark(beforeCell: c)
+                let ncm = LightWriteCore.LineLayout.Mark(byte: cm.byte, cell: cm.cell)
+                check(nw.byte(nearestCell: fc, from: ncm, limit: bytes.count), rw.byte(nearestCell: fc, from: cm, limit: bytes.count),
+                      "byte(nearestCell: \(fc))")
+                let a = nw.byte(atOrAfterCell: c, from: ncm, limit: bytes.count)
+                let e = rw.byte(atOrAfterCell: c, from: cm, limit: bytes.count)
+                check([a.byte, a.cell], [e.byte, e.cell], "byte(atOrAfterCell: \(c))")
+                if b < bytes.count {
+                    let s1 = nw.step(b, cell: c), s2 = rw.step(b, cell: c)
+                    check([Int(s1.scalar), s1.len, s1.width], [Int(s2.scalar), s2.len, s2.width], "step(\(b), cell: \(c))")
+                }
+                if useTable {
+                    // The editor's geometry helpers (EditorLayout before 3f1) on the reference walker.
+                    let (cell, crow) = nl.cellAndRow(p, params: np, widths: table, byte: b)
+                    check([cell, crow], [rw.cell(atByte: b, from: rl.mark(beforeByte: b)), rl.row(forByte: b)], "cellAndRow(\(b))")
+                    let rr = rl.rowRange(row)
+                    var want = rw.byte(nearestCell: fc, from: rl.mark(beforeCell: max(0, Int(fc)), row: row), limit: rr.upperBound)
+                    if row != rl.rowCount - 1 && want >= rr.upperBound && rr.upperBound > rr.lowerBound {
+                        var j = rr.upperBound - 1
+                        while j > 0 && bytes[j] & 0xC0 == 0x80 { j -= 1 }
+                        want = max(0, j)
+                    }
+                    check(nl.byte(p, params: np, widths: table, row: row, cell: fc), want, "byte(row: \(row), cell: \(fc))")
+                    let c1 = c + rng.nextInt(40)
+                    let s = rw.byte(atOrAfterCell: c, from: rl.mark(beforeCell: c), limit: p.count)
+                    var eb = rw.byte(atOrAfterCell: c1, from: rl.mark(beforeCell: c1), limit: p.count)
+                    if eb.cell < c1 && eb.byte < p.count {
+                        let st = rw.step(eb.byte, cell: eb.cell)
+                        eb = (eb.byte + st.len, eb.cell + st.width)
+                    }
+                    let got = nl.byteRange(p, params: np, widths: table, cells: c, c1)
+                    check([got.0.lowerBound, got.0.upperBound, got.startCell, got.endCell],
+                          [s.byte, max(s.byte, eb.byte), s.cell, eb.cell], "byteRange(\(c), \(c1))")
+                    check(LightWriteCore.LineLayout.countRows(bytes: p, params: np, widths: table), rl.rowCount, "countRows")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - CLI Entrypoint
 
 struct Config {
@@ -1309,6 +1428,7 @@ for offset in 0..<config.seedCount {
     runSeed(seed: config.startSeed &+ UInt64(offset), steps: config.steps)
     runSyntaxChecks(seed: config.startSeed &+ UInt64(offset))
     if offset % 10 == 0 { runGrepChecks(seed: config.startSeed &+ UInt64(offset)) }
+    runLayoutChecks(seed: config.startSeed &+ UInt64(offset))
 }
 
 print("\(config.seedCount) seeds, \(config.steps) steps, ALL MATCH")

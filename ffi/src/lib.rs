@@ -18,6 +18,7 @@ use std::ptr;
 
 mod grep;
 mod io;
+mod layout;
 mod model;
 mod search;
 mod syntax;
@@ -25,6 +26,7 @@ mod table;
 
 pub use grep::*;
 pub use io::*;
+pub use layout::*;
 pub use model::*;
 pub use search::*;
 pub use syntax::*;

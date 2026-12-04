@@ -58,6 +58,9 @@ typedef struct LWHighlighter LWHighlighter;
 // A compiled language (shared, immutable).
 typedef struct LWLanguage LWLanguage;
 
+// Wrapped rows and checkpoints of one line.
+typedef struct LWLineLayout LWLineLayout;
+
 // Matching state for one thread (opaque). Free with `lw_matcher_free`.
 typedef struct LWMatcher LWMatcher;
 
@@ -72,6 +75,9 @@ typedef struct LWSnapshot LWSnapshot;
 
 // An immutable text (opaque). Free with `lw_table_free`.
 typedef struct LWTable LWTable;
+
+// Per-scalar cell widths (Rust `CellWidthTable`). Use from one thread at a time.
+typedef struct LWWidths LWWidths;
 
 typedef int32_t LWStatus;
 
@@ -172,6 +178,44 @@ typedef struct LWSaveOptions {
   // Save even when some characters become `?`.
   bool allow_lossy;
 } LWSaveOptions;
+
+// Returns the width in cells of `scalar`.
+typedef size_t (*LWMeasureCallback)(void *ctx, uint32_t scalar);
+
+// Where widths come from. `widths` may be NULL (then `measure` gives every non-ASCII width);
+// at least one of the two must be set.
+typedef struct LWWidthSource {
+  struct LWWidths *widths;
+  void *ctx;
+  LWMeasureCallback measure;
+} LWWidthSource;
+
+typedef struct LWLayoutParams {
+  size_t tab_width;
+  // Wrap width in cells; 0 for no wrapping.
+  size_t wrap_columns;
+  // Cells taken by one half-width (ASCII) character.
+  size_t ascii_width;
+} LWLayoutParams;
+
+typedef struct LWLineLayoutInfo {
+  size_t byte_length;
+  size_t total_cells;
+  size_t row_count;
+} LWLineLayoutInfo;
+
+// A (byte, cell) position relative to the start of a line.
+typedef struct LWMark {
+  size_t byte;
+  size_t cell;
+} LWMark;
+
+// One character of a line: its scalar, UTF-8 length and width in cells.
+typedef struct LWCellStep {
+  uint32_t scalar;
+  uint32_t len;
+  size_t width;
+} LWCellStep;
 
 // Counters and history flags of a model.
 typedef struct LWModelState {
@@ -365,6 +409,191 @@ LWStatus lw_encode(const struct LWTable *table,
 // # Safety
 // `table` must be a live table.
 size_t lw_unencodable_count(const struct LWTable *table, uint8_t encoding);
+
+struct LWWidths *lw_widths_new(bool full_width_grid);
+
+// # Safety
+// `w` must come from this library and not be used afterwards (NULL is allowed).
+void lw_widths_free(struct LWWidths *w);
+
+// Changes when a width that layouts may have used changes (see `CellWidthTable::revision`).
+//
+// # Safety
+// `w` must be a live table.
+uint64_t lw_widths_revision(const struct LWWidths *w);
+
+// Forgets every measured width.
+//
+// # Safety
+// `w` must be a live table not used elsewhere during the call.
+void lw_widths_clear_measured(struct LWWidths *w);
+
+// Width of `scalar` in cells from `src` (measuring it if needed).
+//
+// # Safety
+// `src` valid as described at `LWWidthSource`; its table not used elsewhere during the call.
+size_t lw_widths_cells(const struct LWWidthSource *src, uint32_t scalar);
+
+// Lays out one line (its bytes without the LF); NULL on invalid arguments.
+//
+// # Safety
+// `(bytes, len)` readable or `(NULL, 0)`; `params` readable; `src` valid (see `LWWidthSource`).
+struct LWLineLayout *lw_line_layout_new(const uint8_t *bytes,
+                                        size_t len,
+                                        const struct LWLayoutParams *params,
+                                        const struct LWWidthSource *src);
+
+// # Safety
+// `l` must come from this library and not be used afterwards (NULL is allowed).
+void lw_line_layout_free(struct LWLineLayout *l);
+
+// # Safety
+// `l` must be a live layout.
+struct LWLineLayoutInfo lw_line_layout_info(const struct LWLineLayout *l);
+
+// Copies the start of each row (at most `capacity`); returns the number of rows.
+//
+// # Safety
+// `l` must be a live layout; `out` writable for `capacity` marks (or NULL with 0).
+size_t lw_line_layout_rows(const struct LWLineLayout *l, struct LWMark *out, size_t capacity);
+
+// Copies the checkpoints (sorted (byte, cell) marks of long lines, at most `capacity`);
+// returns their number.
+//
+// # Safety
+// `l` must be a live layout; `out` writable for `capacity` marks (or NULL with 0).
+size_t lw_line_layout_checkpoints(const struct LWLineLayout *l,
+                                  struct LWMark *out,
+                                  size_t capacity);
+
+// Sub-row containing relative byte `b`.
+//
+// # Safety
+// `l` must be a live layout.
+size_t lw_line_layout_row_for_byte(const struct LWLineLayout *l, size_t b);
+
+// Nearest known (byte, cell) at or before byte `b`.
+//
+// # Safety
+// `l` must be a live layout.
+struct LWMark lw_line_layout_mark_before_byte(const struct LWLineLayout *l, size_t b);
+
+// Nearest known (byte, cell) at or before cell `c`, within sub-row `row` (or the whole line if
+// `row` is `SIZE_MAX`).
+//
+// # Safety
+// `l` must be a live layout.
+struct LWMark lw_line_layout_mark_before_cell(const struct LWLineLayout *l, size_t c, size_t row);
+
+// Cell and sub-row of relative byte `rel` (`bytes` is the line the layout was made from).
+//
+// # Safety
+// As `lw_line_layout_new`, plus `l` live and `cell`/`row` writable.
+LWStatus lw_line_layout_cell_and_row(const struct LWLineLayout *l,
+                                     const uint8_t *bytes,
+                                     size_t len,
+                                     const struct LWLayoutParams *params,
+                                     const struct LWWidthSource *src,
+                                     size_t rel,
+                                     size_t *cell,
+                                     size_t *row);
+
+// Relative byte closest to the (fractional) cell `cell` in sub-row `row`.
+//
+// # Safety
+// As `lw_line_layout_cell_and_row`.
+size_t lw_line_layout_byte_at_row_cell(const struct LWLineLayout *l,
+                                       const uint8_t *bytes,
+                                       size_t len,
+                                       const struct LWLayoutParams *params,
+                                       const struct LWWidthSource *src,
+                                       size_t row,
+                                       double cell);
+
+// Relative byte range covering cells `[c0, c1)`, including partly covered characters, and the
+// cells where it starts and ends.
+//
+// # Safety
+// As `lw_line_layout_cell_and_row`; `range`, `start_cell`, `end_cell` writable.
+LWStatus lw_line_layout_byte_range_for_cells(const struct LWLineLayout *l,
+                                             const uint8_t *bytes,
+                                             size_t len,
+                                             const struct LWLayoutParams *params,
+                                             const struct LWWidthSource *src,
+                                             size_t c0,
+                                             size_t c1,
+                                             struct LWRange *range,
+                                             size_t *start_cell,
+                                             size_t *end_cell);
+
+// Number of wrapped rows of a line, without keeping its layout.
+//
+// # Safety
+// As `lw_line_layout_new`.
+size_t lw_layout_count_rows(const uint8_t *bytes,
+                            size_t len,
+                            const struct LWLayoutParams *params,
+                            const struct LWWidthSource *src);
+
+// The character at byte `i` of a line when it starts at `cell`.
+//
+// # Safety
+// As `lw_line_layout_new`; `i < len`.
+struct LWCellStep lw_walk_step(const uint8_t *bytes,
+                               size_t len,
+                               const struct LWLayoutParams *params,
+                               const struct LWWidthSource *src,
+                               size_t i,
+                               size_t cell);
+
+// Cell at byte `target`, walking from `from`.
+//
+// # Safety
+// As `lw_line_layout_new`.
+size_t lw_walk_cell_at_byte(const uint8_t *bytes,
+                            size_t len,
+                            const struct LWLayoutParams *params,
+                            const struct LWWidthSource *src,
+                            size_t target,
+                            struct LWMark from);
+
+// Character boundary closest to the (fractional) `target_cell`, walking from `from` up to `limit`.
+//
+// # Safety
+// As `lw_line_layout_new`.
+size_t lw_walk_byte_nearest_cell(const uint8_t *bytes,
+                                 size_t len,
+                                 const struct LWLayoutParams *params,
+                                 const struct LWWidthSource *src,
+                                 double target_cell,
+                                 struct LWMark from,
+                                 size_t limit);
+
+// First character boundary from `from` (up to `limit`) whose end cell is past `target_cell`.
+//
+// # Safety
+// As `lw_line_layout_new`.
+struct LWMark lw_walk_byte_at_or_after_cell(const uint8_t *bytes,
+                                            size_t len,
+                                            const struct LWLayoutParams *params,
+                                            const struct LWWidthSource *src,
+                                            size_t target_cell,
+                                            struct LWMark from,
+                                            size_t limit);
+
+// Walks the characters from `from` up to byte `end`, writing one step per character (at most
+// `capacity`; `end - from.byte` is always enough). Returns the number written.
+//
+// # Safety
+// As `lw_line_layout_new`; `out` writable for `capacity` steps (or NULL with 0).
+size_t lw_walk_row(const uint8_t *bytes,
+                   size_t len,
+                   const struct LWLayoutParams *params,
+                   const struct LWWidthSource *src,
+                   struct LWMark from,
+                   size_t end,
+                   struct LWCellStep *out,
+                   size_t capacity);
 
 // A model over a copy of `table` (shares its pieces), with one caret at 0 and no history.
 //

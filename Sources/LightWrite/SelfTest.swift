@@ -287,7 +287,8 @@ enum SelfTest {
                 while Date().timeIntervalSince(ws) < 60 && ed.layout.isMeasuringWrap {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
                 }
-                print(String(format: "wrap measured: %d rows in %.2f s", ed.layout.totalRows, Date().timeIntervalSince(ws)))
+                print(String(format: "wrap measured: %d rows in %.2f s (wrap at %d cells)", ed.layout.totalRows,
+                             Date().timeIntervalSince(ws), ed.layout.params.wrapColumns ?? 0))
             }
             time("jump to end + draw") { ed.moveToEndOfDocument(nil); wc.window?.displayIfNeeded() }
             time("jump to middle line + draw") { wc.goTo(line: ed.model.table.lineCount / 2); wc.window?.displayIfNeeded() }

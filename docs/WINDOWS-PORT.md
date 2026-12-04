@@ -559,6 +559,30 @@ PCRE2 は Rust 側のものを使う。構文ハイライトと Grep が使う S
 推定と違う値で登録したときだけ。誰も尋ねていないスカラーの初登録では上げないので、新しい漢字に出会っても `RowIndex` の計測は
 捨てられない。複製は印も写す。テスト: `width_revision_changes_only_when_a_used_width_changes`(`core/tests/layout_tests.rs`)。
 
+### 3f1: 文字幅・行レイアウト・文字送り(2026-12-04)
+
+`LineLayout` / `CellWalker` と文字幅を Rust(`ffi/src/layout.rs`)の包みにした。
+
+- 幅は `LWWidthSource` から取る: Rust の幅表(`WidthTable`、中身は `CellWidthTable`)に先に聞き、知らないスカラーだけ計測の
+  コールバック(アプリでは CoreText)を呼んで表に登録する(1 スカラーにつき 1 回)。3f0 により初登録ではリビジョンが変わらない。
+  表なしで関数だけ渡す形(テスト用、非 ASCII は毎回コールバック)も残す。
+- アプリの `CellWidthTable`(EditorLayout.swift)は Rust の表と CoreText の計測だけになった。ASCII・C1・ゼロ幅・全角グリッドの
+  全角はコアの規則が決めるので、計測は残りのスカラーにだけ来る。
+- `LineLayout` はハンドルを持ち、行の先頭(`rows`)だけ Swift に写す。`mark(before…)`、`row(forByte:)`、エディタの位置計算
+  (`cellAndRow` / `byte(row:cell:)` / `byteRange`、元は EditorLayout にあった)は Rust の同名の処理を呼ぶ。
+  折り返しの行数だけ要るときは `LineLayout.countRows`。
+- 描画の 1 行分の文字送りは `CellWalker.forEachStep`(`lw_walk_row`)で、表示行を 1 回の呼び出しで配列に書き出してから Swift で回す。
+  ミニマップは Swift の `decodeUTF8` / `CharWidth` の小さな判定を残す(決めどおり)。Swift の `TextScan` は削除。
+- `LightWriteDiffTests` に行レイアウトを足した: タブ・絵文字・ZWJ・結合文字・全角を含む行を、タブ幅・折り返し幅・半角幅・
+  全角グリッドを変えて、(a) 幅関数、(b) 決まった偽の計測を持つ幅表、の 2 通りで Swift の参照実装と比べる。行の先頭、
+  チェックポイント、全セル数、1 行分の文字送り、`row(forByte:)`、`mark(before…)`、`cell(atByte:)`、`byte(nearestCell:)`、
+  `byte(atOrAfterCell:)`、`step`、エディタの位置計算 3 つ、`countRows`。2000 シードで一致。
+
+ベンチ(Swift → Rust): 日本語 2 万行のレイアウト 27 → 8 ms、2 万行の文字送り 22 → 4 ms(Rust は 1 行 1 回の呼び出し)、
+1 MiB の 1 行 7 → 2.2 ms。アプリ(95MB): 折り返しなしで打鍵 + 描画 1.24 → 1.3 ms、スクロール 1.05 → 0.97 ms、
+折り返しありで打鍵 + 描画 10.1 → 10.3 ms(大半は Swift の折り返し索引。3f2 で見直す)、スクロール 0.82 → 0.77 ms、
+折り返しの計測 0.82 → 0.52 s。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |
