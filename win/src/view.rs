@@ -502,7 +502,7 @@ impl View {
             caret_line,
             caret_cell,
             CELLS_PER_HALF,
-            None,
+            self.rect,
             &self.doc,
             self.tab_width,
             self.soft_tabs,
@@ -514,6 +514,9 @@ impl View {
         let s = settings::current();
         self.loading = false;
         self.comp = None;
+        // The old text's rectangle and drag do not apply to the new one.
+        self.rect = None;
+        self.mouse.cancel();
         self.model.reset(loaded.table);
         let state_id = self.model.state_id();
         self.doc.apply_loaded_metadata(
@@ -1156,8 +1159,9 @@ impl View {
         let (tokens, provisional) = self.tokens_for(&refs);
         let tokens_of = |line: usize| token_lines.binary_search_by_key(&line, |(l, _)| *l).ok().map(|i| tokens[i].as_slice());
         // Lines whose start state is not known yet are colored again once the highlighter gets there.
-        let _ = provisional;
-        self.schedule_highlight(last_line);
+        if provisional || self.highlighter.as_ref().is_some_and(|h| h.valid_lines() <= last_line) {
+            self.schedule_highlight(last_line);
+        }
         // Lines with a caret (current-line highlight), and the lines whose numbers stand out.
         let mut caret_lines: Vec<usize> = Vec::new();
         if disp.current_line && self.rect.is_none() {

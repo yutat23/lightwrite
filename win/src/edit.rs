@@ -57,6 +57,7 @@ impl View {
         self.model.break_undo_coalescing();
         self.model.set_selections(sels);
         self.goal_x = None;
+        self.status_changed = true;
         self.scroll_to_caret();
         self.invalidate();
     }
@@ -217,6 +218,7 @@ impl View {
         let res = rect::apply_extend_rect(&mut self.model, cur, d_line, d_cell, params, |v| self.widths.cells(v));
         self.rect = Some(res.rect);
         self.goal_x = None;
+        self.status_changed = true;
         self.scroll_to_caret();
         self.invalidate();
     }
@@ -228,6 +230,7 @@ impl View {
         self.model.break_undo_coalescing();
         self.model.set_selections(sels);
         self.rect = Some(r);
+        self.status_changed = true;
         self.invalidate();
     }
 

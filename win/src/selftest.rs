@@ -454,6 +454,15 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         v.command(Command::ToggleComment);
         c.check("toggle comment back", text(v).starts_with("fn main()"));
 
+        // The status bar follows a rectangle and reports its size.
+        v.model.set_selections(vec![Selection::caret(0)]);
+        v.status_changed = false;
+        v.extend_rect(1, 0);
+        v.extend_rect(0, 1);
+        c.check("rectangle flags the status", v.status_changed);
+        c.check("status shows the rectangle", v.status_bar_info().selection.starts_with("矩形 2 行"));
+        v.escape();
+
         // Plain text: no highlighting, no comment.
         v.set_language(None);
         c.check(

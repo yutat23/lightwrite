@@ -160,6 +160,8 @@ impl View {
         let table = self.model.table();
         let sels = lightwrite_editor::commands::normalize_selections(table, &sels);
         self.model.set_selections(sels);
+        self.status_changed = true;
+        self.reset_blink();
         self.invalidate();
     }
 
@@ -207,6 +209,7 @@ impl View {
                 // A Ctrl+drag may reach other cursors: overlapping selections are merged.
                 let sels = lightwrite_editor::commands::normalize_selections(self.model.table(), &sels);
                 self.model.set_selections(sels);
+                self.status_changed = true;
                 self.invalidate();
             }
         }
