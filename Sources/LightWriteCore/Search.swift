@@ -5,21 +5,23 @@ import Foundation
 public final class TextSnapshot: @unchecked Sendable {
     public let base: UnsafePointer<UInt8>
     public let length: Int
-    private let owner: ByteBuffer
+    private let owner: AnyObject
 
     public init(_ table: PieceTable) {
         length = table.length
-        if let (buffer, start) = table.singlePiece {
-            owner = buffer
-            base = UnsafePointer(buffer.base + start)
+        if let span = table.singleSpan {
+            owner = span.owner
+            base = span.base
         } else if table.length == 0 {
-            owner = ByteBuffer.appendable(capacity: 1)
-            base = UnsafePointer(owner.base)
+            let b = ByteBuffer.appendable(capacity: 1)
+            owner = b
+            base = UnsafePointer(b.base)
         } else {
             let sink = OutputSink(capacityHint: table.length)
             table.forEachSpan(in: 0..<table.length) { sink.write($0); return true }
-            owner = (try? sink.finish()) ?? ByteBuffer.copying(table.bytes(in: 0..<table.length))
-            base = UnsafePointer(owner.base)
+            let b = (try? sink.finish()) ?? ByteBuffer.copying(table.bytes(in: 0..<table.length))
+            owner = b
+            base = UnsafePointer(b.base)
         }
     }
 

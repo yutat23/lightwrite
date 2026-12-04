@@ -445,6 +445,31 @@ Windows のクラウド専用ファイル、長い行での二乗時間、ハイ
 アプリ(95MB ASCII、折り返しなし / あり): 開いて初回描画 0.23 s、スクロール中央値 1.05 / 0.82 ms、cold 1.75 / 1.28 ms、
 入力 + 描画 1.24 / 10.1 ms、折り返し計測 0.82 s。日本語 23MB: スクロール 1.11 ms、cold 1.83 ms、入力 1.42 / 2.59 ms、折り返し計測 0.17 s。
 
+### 3b1: 本文・編集・カーソル移動(2026-12-04)
+
+`LightWriteCore` の `PieceTable` / `TextModel` / `TextNavigation` を Rust(`ffi/src/table.rs` / `model.rs`)のラッパーにした。
+`Selection` / `TextEdit` / `TextChange` / `EditKind` / `CharClass` は Swift の値型のまま。
+
+- `PieceTable` は不変の表ハンドル + 長さ・改行数・UTF-16 長。`TextModel.table` は変更のたびに捨て、次に読むときに 1 回だけ取り直す。
+  選択範囲・世代・`stateID`・Undo/Redo の可否も変更後に 1 回読んで Swift 側に持つ(読むたびに FFI を呼ばない)。
+- 公開しなくなったもの: `PieceTable` の直接編集(`insert` / `delete` / `replace`)、`AddStore`、`TextModel.store`、`singlePiece` / `pieceCount`
+  (アプリは使っていない)。内部の白箱テストは `LightWriteCoreSwiftTests` に移した。
+- コアの `TextModel::try_apply`: 範囲外・重なり・UTF-8 の途中を panic でなくエラーで返す(FFI は `LW_STATUS_INVALID_ARGUMENT`、モデルは変えない)。
+  Swift のラッパーはデバッグビルドで assert、リリースでは何もしない。
+- Swift に合わせた点: `maxUndoLevels` を下げても履歴はすぐには削らず、次の(結合されない)編集で削る。全置換は履歴を削らない。
+- 移行中の仮の経路: 読み込みはまだ Swift なので、読んだ本文を Rust に 1 回コピーする(メモリが本文 1 つ分増える、3b2 で解消)。
+  検索のスナップショットは、編集前の 1 片の本文なら Rust の領域をそのまま借り、それ以外は span のコールバックで集める(3c で Rust の `TextSnapshot` に置換)。
+- 差分テスト `LightWriteDiffTests`(Neon 作): 10 種の初期文書に、入力の連続・複数箇所の編集・選択の代入・Undo/Redo・reset・全置換・
+  `maxUndoLevels` の変更を乱数で流し、毎手、戻り値・`TextChange`・選択・世代・`stateID`・Undo/Redo の可否・長さ類を、数手ごとに
+  行・UTF-16 変換・バイト列・カーソル移動の照会と、古い `PieceTable` が変わらないことを比べる。3000 シード × 800 手で一致。
+- コアの高速化: UTF-16 単位数 → バイト位置の変換(`scan::byte_offset_after_utf16`)を 8 バイトずつ読み飛ばすようにした(2 万回で 1.67 s → 39 ms)。
+
+ベンチ(Swift コア → この段階): 20 万行の範囲 + バイト列 910 → 551 ms、`line(at:)` + UTF-16 往復 676 → 約 100 ms、
+60 行 × 2000 フレーム 520 → 306 ms、1 万か所編集 + Undo 1202 → 284 ms、500 カーソル 126 → 100 ms、構文 818 → 511 ms(本文の読み出しが速くなった分)。
+遅くなったもの: 編集後のスナップショット 21 → 27 ms(仮の経路)、CRLF 保存 61 → 77 ms(Swift の保存が span をコールバックで読むため、3b2 で置換)。
+アプリ: スクロール・cold スクロールは同等。入力 + 描画は 95MB ASCII で 1.24 → 1.31 ms、折り返しあり 10.1 → 11.5 ms、日本語 1.42 → 1.69 ms
+(3f2 の後にまとめて見直す)。メモリは上記のコピー分増える。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |

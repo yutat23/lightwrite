@@ -24,7 +24,7 @@ pub use load::{
     load_bytes, load_file, load_file_with_options, EncodingDetector, LineEnding, LoadError,
     LoadOptions, LoadedText, TextEncoding, DEFAULT_CHUNK_SIZE, DEFAULT_MMAP_THRESHOLD,
 };
-pub use model::{ApplyResult, EditKind, Selection, TextChange, TextEdit, TextModel};
+pub use model::{ApplyResult, EditError, EditKind, Selection, TextChange, TextEdit, TextModel};
 pub use nav::{CharClass, TextNavigation};
 pub use piece::{AddStore, Piece, PieceTable};
 pub use rows::{RowIndex, RowPosition, IMMEDIATE_MEASURE_LIMIT};

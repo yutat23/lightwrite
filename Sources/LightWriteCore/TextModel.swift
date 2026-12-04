@@ -1,3 +1,4 @@
+import CLightWriteFFI
 import Foundation
 
 public struct Selection: Equatable, Sendable {
@@ -30,53 +31,84 @@ public enum EditKind: Equatable {
     case typing, deleteBackward, deleteForward, other
 }
 
-/// Document text plus selections and undo history.
+/// Document text plus selections and undo history, held by the Rust core.
+/// Use from one thread at a time (the main thread once a window shows the document).
 public final class TextModel {
-    public private(set) var table: PieceTable
-    public let store = AddStore()
-    public var selections: [Selection] = [Selection(0)] {
-        didSet { if selections.isEmpty { selections = [Selection(0)] } }
+    private let box: ModelBox
+    private var cachedTable: PieceTable?
+    private var currentSelections: [Selection] = [Selection(0)]
+
+    /// The current text. Cheap to read repeatedly; refreshed after each change.
+    public var table: PieceTable {
+        if let t = cachedTable { return t }
+        let t = PieceTable(raw: withExtendedLifetime(box) { lw_model_table(box.raw) })
+        cachedTable = t
+        return t
     }
+
+    public var selections: [Selection] {
+        get { currentSelections }
+        set {
+            let s = newValue.isEmpty ? [Selection(0)] : newValue
+            let c = s.map { LWSelection(anchor: cSize($0.anchor), head: cSize($0.head)) }
+            withExtendedLifetime(box) { _ = lw_model_set_selections(box.raw, c, c.count) }
+            currentSelections = s
+        }
+    }
+
     /// Increments on every text change.
     public private(set) var generation = 0
     /// Identifies the current text state (restored by undo), for "dirty" tracking.
     public private(set) var stateID = 0
-    private var nextStateID = 1
+    public private(set) var canUndo = false
+    public private(set) var canRedo = false
 
-    struct UndoRecord {
-        var table: PieceTable
-        var selections: [Selection]
-        var stateID: Int
+    public var maxUndoLevels: Int {
+        get { withExtendedLifetime(box) { lw_model_max_undo_levels(box.raw) } }
+        set { withExtendedLifetime(box) { lw_model_set_max_undo_levels(box.raw, cSize(newValue)) } }
     }
-    private var undoStack: [UndoRecord] = []
-    private var redoStack: [UndoRecord] = []
-    private var lastKind: EditKind?
-    private var lastSelectionsAfterEdit: [Selection] = []
-    public var maxUndoLevels = 10_000
 
     public var onChange: ((TextChange) -> Void)?
 
     public init(table: PieceTable = PieceTable()) {
-        self.table = table
+        guard let raw = table.withRaw({ lw_model_new($0) }) else { fatalError("Rust core: cannot create a model") }
+        box = ModelBox(raw)
+        refresh()
     }
 
-    public var canUndo: Bool { !undoStack.isEmpty }
-    public var canRedo: Bool { !redoStack.isEmpty }
+    /// Re-reads what a change may have altered.
+    private func refresh() {
+        cachedTable = nil
+        withExtendedLifetime(box) {
+            let st = lw_model_state(box.raw)
+            generation = Int(st.generation)
+            stateID = Int(st.state_id)
+            canUndo = st.can_undo
+            canRedo = st.can_redo
+            let n = lw_model_selection_count(box.raw)
+            let sels = [LWSelection](unsafeUninitializedCapacity: n) { buf, count in
+                count = lw_model_copy_selections(box.raw, buf.baseAddress, n)
+            }
+            currentSelections = sels.isEmpty ? [Selection(0)] : sels.map { Selection(anchor: $0.anchor, head: $0.head) }
+        }
+    }
+
+    private func changed(_ c: LWChange) {
+        refresh()
+        onChange?(TextChange(firstLine: c.first_line, oldLastLine: c.old_last_line, newLastLine: c.new_last_line))
+    }
 
     /// Ends typing coalescing so the next edit starts a new undo step.
-    public func breakUndoCoalescing() { lastKind = nil }
+    public func breakUndoCoalescing() {
+        withExtendedLifetime(box) { lw_model_break_undo_coalescing(box.raw) }
+    }
 
     /// Replaces the whole text (e.g. revert) and clears history.
     public func reset(_ table: PieceTable) {
-        let old = self.table
-        self.table = table
-        undoStack.removeAll()
-        redoStack.removeAll()
-        lastKind = nil
-        selections = [Selection(0)]
-        generation += 1
-        stateID = nextStateID; nextStateID += 1
-        onChange?(TextChange(firstLine: 0, oldLastLine: old.lineFeeds, newLastLine: table.lineFeeds))
+        var c = LWChange()
+        let status = withExtendedLifetime(box) { table.withRaw { lw_model_reset(box.raw, $0, &c) } }
+        precondition(status == LW_STATUS_OK, CoreError.last(status).message)
+        changed(c)
     }
 
     /// Applies non-overlapping edits atomically. Returns each edit's inserted range in new coordinates
@@ -95,99 +127,64 @@ public final class TextModel {
             inserted[i] = start..<(start + n)
             delta += n - e.range.count
         }
-        let noop = edits.allSatisfy { $0.range.isEmpty && $0.text.isEmpty }
-        if noop { return inserted }
+        if edits.allSatisfy({ $0.range.isEmpty && $0.text.isEmpty }) { return inserted }
 
-        let old = table
-        let coalesce = kind != .other && kind == lastKind && selections == lastSelectionsAfterEdit && !undoStack.isEmpty
-        if !coalesce {
-            undoStack.append(UndoRecord(table: old, selections: selections, stateID: stateID))
-            if undoStack.count > maxUndoLevels { undoStack.removeFirst(undoStack.count - maxUndoLevels) }
+        var text: [UInt8] = []
+        var batch: [LWEdit] = []
+        batch.reserveCapacity(edits.count)
+        for e in edits {
+            precondition(e.range.lowerBound >= 0, "negative edit range")
+            let offset = text.count
+            text.append(contentsOf: e.text.utf8)
+            batch.append(LWEdit(start: e.range.lowerBound, end: e.range.upperBound, text_offset: offset, text_len: text.count - offset))
         }
-        redoStack.removeAll()
-
-        let firstOffset = edits[order.first!].range.lowerBound
-        let lastOffset = edits[order.last!].range.upperBound
-        let firstLine = old.line(at: firstOffset)
-        let oldLastLine = old.line(at: lastOffset)
-
-        var t = table
-        for i in order.reversed() {
-            let e = edits[i]
-            t.delete(e.range)
-            if !e.text.isEmpty { t.insert(e.text, at: e.range.lowerBound, store: store) }
+        // The app's closures only map the inserted ranges, so they can run before the edit is applied.
+        let after = selectionsAfter.map { $0(inserted) }
+        let sels = (after ?? []).map { LWSelection(anchor: cSize($0.anchor), head: cSize($0.head)) }
+        var c = LWChange()
+        var didChange = false
+        let status = withExtendedLifetime(box) {
+            lw_model_apply(box.raw, batch, batch.count, text, text.count, kind.code, sels, sels.count, after != nil, &c, &didChange)
         }
-        table = t
-        generation += 1
-        stateID = nextStateID; nextStateID += 1
-        if let selectionsAfter {
-            selections = selectionsAfter(inserted)
-        } else {
-            selections = inserted.map { Selection($0.upperBound) }
+        guard status == LW_STATUS_OK else {
+            assertionFailure("edit rejected: \(CoreError.last(status).message)")
+            return inserted
         }
-        lastKind = kind
-        lastSelectionsAfterEdit = selections
-        onChange?(TextChange(firstLine: firstLine, oldLastLine: oldLastLine,
-                             newLastLine: oldLastLine + (table.lineFeeds - old.lineFeeds)))
+        if didChange { changed(c) }
         return inserted
     }
 
     /// Replaces the whole text with a prebuilt table as one undoable step (used by replace-all).
     public func replaceAll(with newTable: PieceTable, selections newSelections: [Selection]) {
-        undoStack.append(UndoRecord(table: table, selections: selections, stateID: stateID))
-        redoStack.removeAll()
-        swapIn(newTable, selections: newSelections, stateID: nextStateID)
-        nextStateID += 1
-        lastKind = nil
+        let sels = newSelections.map { LWSelection(anchor: cSize($0.anchor), head: cSize($0.head)) }
+        var c = LWChange()
+        let status = withExtendedLifetime(box) { newTable.withRaw { lw_model_replace_all(box.raw, $0, sels, sels.count, &c) } }
+        precondition(status == LW_STATUS_OK, CoreError.last(status).message)
+        changed(c)
     }
 
     public func undo() {
-        guard let rec = undoStack.popLast() else { return }
-        redoStack.append(UndoRecord(table: table, selections: selections, stateID: stateID))
-        swapIn(rec.table, selections: rec.selections, stateID: rec.stateID)
-        lastKind = nil
+        var c = LWChange()
+        var didChange = false
+        _ = withExtendedLifetime(box) { lw_model_undo(box.raw, &c, &didChange) }
+        if didChange { changed(c) }
     }
 
     public func redo() {
-        guard let rec = redoStack.popLast() else { return }
-        undoStack.append(UndoRecord(table: table, selections: selections, stateID: stateID))
-        swapIn(rec.table, selections: rec.selections, stateID: rec.stateID)
-        lastKind = nil
-    }
-
-    private func swapIn(_ newTable: PieceTable, selections newSelections: [Selection], stateID id: Int) {
-        let old = table
-        let (prefix, suffix) = old.commonEdges(with: newTable)
-        table = newTable
-        generation += 1
-        stateID = id
-        selections = newSelections.map { Selection(anchor: min($0.anchor, newTable.length), head: min($0.head, newTable.length)) }
-        let firstLine = old.line(at: prefix)
-        let oldLast = old.line(at: max(prefix, old.length - suffix))
-        let newLast = newTable.line(at: max(prefix, newTable.length - suffix))
-        onChange?(TextChange(firstLine: firstLine, oldLastLine: oldLast, newLastLine: newLast))
+        var c = LWChange()
+        var didChange = false
+        _ = withExtendedLifetime(box) { lw_model_redo(box.raw, &c, &didChange) }
+        if didChange { changed(c) }
     }
 }
 
-extension PieceTable {
-    /// Lengths of the identical leading and trailing spans, judged by shared pieces (cheap, conservative).
-    func commonEdges(with other: PieceTable) -> (prefix: Int, suffix: Int) {
-        let a = leaves.flatMap(\.pieces), b = other.leaves.flatMap(\.pieces)
-        func same(_ x: Piece, _ y: Piece) -> Bool { x.buffer === y.buffer && x.start == y.start && x.length == y.length }
-        var prefix = 0, i = 0
-        while i < a.count && i < b.count {
-            if same(a[i], b[i]) { prefix += a[i].length; i += 1; continue }
-            if a[i].buffer === b[i].buffer && a[i].start == b[i].start { prefix += min(a[i].length, b[i].length) }
-            break
+extension EditKind {
+    var code: UInt8 {
+        switch self {
+        case .typing: UInt8(LW_EDIT_TYPING)
+        case .deleteBackward: UInt8(LW_EDIT_DELETE_BACKWARD)
+        case .deleteForward: UInt8(LW_EDIT_DELETE_FORWARD)
+        case .other: UInt8(LW_EDIT_OTHER)
         }
-        var suffix = 0, j = 0
-        let maxSuffix = min(length, other.length) - prefix
-        while j < a.count && j < b.count {
-            let x = a[a.count - 1 - j], y = b[b.count - 1 - j]
-            if same(x, y) { suffix += x.length; j += 1; continue }
-            if x.buffer === y.buffer && x.start + x.length == y.start + y.length { suffix += min(x.length, y.length) }
-            break
-        }
-        return (prefix, max(0, min(suffix, maxSuffix)))
     }
 }

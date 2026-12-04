@@ -110,6 +110,28 @@ pub struct ApplyResult {
     pub change: Option<TextChange>,
 }
 
+/// Why [`TextModel::try_apply`] rejected a batch of edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    OutOfBounds { range: Range<usize>, len: usize },
+    Overlap { range: Range<usize>, previous_end: usize },
+    NotCharBoundary { range: Range<usize> },
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EditError::OutOfBounds { range, len } => write!(f, "edit range {range:?} out of bounds 0..{len}"),
+            EditError::Overlap { range, previous_end } => {
+                write!(f, "edit range {range:?} overlaps the previous one (ends at {previous_end})")
+            }
+            EditError::NotCharBoundary { range } => write!(f, "edit range {range:?} is not on UTF-8 character boundaries"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
 struct UndoRecord {
     table: PieceTable,
     selections: Vec<Selection>,
@@ -211,11 +233,10 @@ impl TextModel {
         self.max_undo_levels
     }
 
+    /// Limits the undo history. As in the Swift model, older steps are dropped when the next
+    /// (non-coalesced) edit is recorded, not immediately.
     pub fn set_max_undo_levels(&mut self, max: usize) {
         self.max_undo_levels = max;
-        while self.undo_stack.len() > self.max_undo_levels {
-            self.undo_stack.pop_front();
-        }
     }
 
     #[inline]
@@ -262,9 +283,24 @@ impl TextModel {
     ///
     /// # Panics
     /// If a range is out of bounds, overlaps another, or is not on UTF-8 character boundaries;
-    /// the model is left unchanged.
+    /// the model is left unchanged. [`TextModel::try_apply`] reports these as errors instead.
     pub fn apply(&mut self, edits: &[TextEdit], kind: EditKind) -> ApplyResult {
         self.apply_inner(edits, kind, None::<fn(&[Range<usize>]) -> Vec<Selection>>)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Like [`TextModel::apply`], with the selections after the edit given directly (`None`: carets
+    /// at the end of each inserted range), and invalid edits reported as errors with the model unchanged.
+    pub fn try_apply(
+        &mut self,
+        edits: &[TextEdit],
+        kind: EditKind,
+        selections_after: Option<Vec<Selection>>,
+    ) -> Result<ApplyResult, EditError> {
+        match selections_after {
+            Some(sels) => self.apply_inner(edits, kind, Some(move |_: &[Range<usize>]| sels)),
+            None => self.apply_inner(edits, kind, None::<fn(&[Range<usize>]) -> Vec<Selection>>),
+        }
     }
 
     /// Applies non-overlapping edits atomically, computing post-edit selections via `selections_after`.
@@ -278,6 +314,7 @@ impl TextModel {
         F: FnOnce(&[Range<usize>]) -> Vec<Selection>,
     {
         self.apply_inner(edits, kind, Some(selections_after))
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn is_char_boundary(&self, offset: usize) -> bool {
@@ -289,15 +326,15 @@ impl TextModel {
         edits: &[TextEdit],
         kind: EditKind,
         selections_after: Option<F>,
-    ) -> ApplyResult
+    ) -> Result<ApplyResult, EditError>
     where
         F: FnOnce(&[Range<usize>]) -> Vec<Selection>,
     {
         if edits.is_empty() {
-            return ApplyResult {
+            return Ok(ApplyResult {
                 inserted: Vec::new(),
                 change: None,
-            };
+            });
         }
 
         let mut order: Vec<usize> = (0..edits.len()).collect();
@@ -307,16 +344,15 @@ impl TextModel {
         let mut prev_end = 0;
         for &i in &order {
             let r = &edits[i].range;
-            assert!(
-                r.start <= r.end && r.end <= self.table.len(),
-                "edit range {r:?} out of bounds 0..{}",
-                self.table.len()
-            );
-            assert!(r.start >= prev_end, "edit range {r:?} overlaps the previous one (ends at {prev_end})");
-            assert!(
-                self.is_char_boundary(r.start) && self.is_char_boundary(r.end),
-                "edit range {r:?} is not on UTF-8 character boundaries"
-            );
+            if r.start > r.end || r.end > self.table.len() {
+                return Err(EditError::OutOfBounds { range: r.clone(), len: self.table.len() });
+            }
+            if r.start < prev_end {
+                return Err(EditError::Overlap { range: r.clone(), previous_end: prev_end });
+            }
+            if !self.is_char_boundary(r.start) || !self.is_char_boundary(r.end) {
+                return Err(EditError::NotCharBoundary { range: r.clone() });
+            }
             prev_end = r.end;
         }
 
@@ -332,10 +368,10 @@ impl TextModel {
         }
 
         if edits.iter().all(|e| e.range.is_empty() && e.text.is_empty()) {
-            return ApplyResult {
+            return Ok(ApplyResult {
                 inserted,
                 change: None,
-            };
+            });
         }
 
         let coalesce = kind != EditKind::Other
@@ -382,14 +418,14 @@ impl TextModel {
 
         let line_diff = self.table.line_feeds() as isize - old_line_feeds as isize;
         let new_last_line = (old_last_line as isize + line_diff) as usize;
-        ApplyResult {
+        Ok(ApplyResult {
             inserted,
             change: Some(TextChange {
                 first_line,
                 old_last_line,
                 new_last_line,
             }),
-        }
+        })
     }
 
     /// Replaces the whole text with a prebuilt table as one undoable step (used by replace-all).
@@ -398,14 +434,12 @@ impl TextModel {
         new_table: PieceTable,
         new_selections: Vec<Selection>,
     ) -> TextChange {
+        // Like the Swift model, replace-all does not trim the history (the next edit does).
         self.undo_stack.push_back(UndoRecord {
             table: self.table.clone(),
             selections: self.selections.clone(),
             state_id: self.state_id,
         });
-        while self.undo_stack.len() > self.max_undo_levels {
-            self.undo_stack.pop_front();
-        }
         self.redo_stack.clear();
         let next_id = self.next_state_id;
         self.next_state_id += 1;

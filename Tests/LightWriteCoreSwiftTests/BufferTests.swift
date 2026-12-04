@@ -1,5 +1,5 @@
 import Foundation
-@testable import LightWriteCore
+@testable import LightWriteCoreSwift
 
 /// Reference implementation helpers over a plain byte array.
 private func refLineStarts(_ b: [UInt8]) -> [Int] {

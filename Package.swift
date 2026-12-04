@@ -33,7 +33,7 @@ let package = Package(
         ),
         .target(
             name: "LightWriteCore",
-            dependencies: ["CPCRE2"],
+            dependencies: ["CPCRE2", "CLightWriteFFI"],
             linkerSettings: [.linkedLibrary("iconv")]
         ),
         // The original Swift core, frozen: the reference for differential tests, benchmarks and
@@ -51,6 +51,11 @@ let package = Package(
             name: "LightWriteTests",
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteTests"
+        ),
+        .executableTarget(
+            name: "LightWriteCoreSwiftTests",
+            dependencies: ["LightWriteCoreSwift"],
+            path: "Tests/LightWriteCoreSwiftTests"
         ),
         .target(
             name: "CLightWriteFFI",
@@ -87,6 +92,12 @@ let package = Package(
             name: "LayoutFixtures",
             dependencies: ["LightWriteCoreSwift"],
             path: "Tests/LayoutFixtures"
+        ),
+        // Random edit sequences on LightWriteCore (Rust-backed) and LightWriteCoreSwift, compared step by step.
+        .executableTarget(
+            name: "LightWriteDiffTests",
+            dependencies: ["LightWriteCore", "LightWriteCoreSwift"],
+            path: "Tests/LightWriteDiffTests"
         ),
     ]
 )

@@ -82,7 +82,7 @@ func ioTests() {
         try s.write(to: url, atomically: false, encoding: .utf8)
         let loaded = try TextLoader.load(url: url)
         checkEqual(loaded.table.lineCount, 120_001)
-        check(loaded.table.singlePiece != nil, "direct mapping")
+        check(loaded.table.singleSpan != nil, "direct mapping")
         checkEqual(loaded.table.string(in: loaded.table.lineRange(99_999)), "99999 行目のテキスト abcdefg")
         // CRLF file of the same size goes through the normalizing path (spills to a temp file).
         let crlf = tempURL("crlf.txt")

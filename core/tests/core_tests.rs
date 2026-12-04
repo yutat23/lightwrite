@@ -573,3 +573,35 @@ fn line_feed_search_with_huge_n_is_none() {
     assert_eq!(b.position_of_line_feed_in(usize::MAX, 1..4 * BLOCK_SIZE), None);
     assert_eq!(b.position_of_line_feed_in(0, 1..4 * BLOCK_SIZE), Some(1));
 }
+
+/// The word-skipping `byte_offset_after_utf16` against a character-by-character reference.
+#[test]
+fn byte_offset_after_utf16_matches_reference() {
+    fn reference(bytes: &[u8], units: usize) -> usize {
+        let s = std::str::from_utf8(bytes).unwrap();
+        let mut u = 0;
+        for (i, c) in s.char_indices() {
+            if u + c.len_utf16() > units {
+                return i;
+            }
+            u += c.len_utf16();
+        }
+        bytes.len()
+    }
+    let parts = ["a", "bc", "é", "あ", "😀", "\n", "abcdefgh", "漢字かな", "👨‍👩‍👧"];
+    let mut seed = 0x1234_5678_u64;
+    for _ in 0..300 {
+        let mut s = String::new();
+        let n = (seed % 60) as usize;
+        for _ in 0..n {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            s.push_str(parts[(seed % parts.len() as u64) as usize]);
+        }
+        let total: usize = s.encode_utf16().count();
+        for units in 0..=total + 2 {
+            assert_eq!(scan::byte_offset_after_utf16(s.as_bytes(), units), reference(s.as_bytes(), units), "{s:?} {units}");
+        }
+    }
+}

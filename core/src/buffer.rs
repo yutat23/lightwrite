@@ -594,6 +594,23 @@ pub mod scan {
         let mut u = 0usize;
         let mut i = 0usize;
         let n = bytes.len();
+        // Skip whole 8-byte words while they fit: a word's units are its lead bytes (plus one per
+        // 4-byte lead), so stopping at a word end and finishing below gives the same boundary.
+        while i + 8 <= n {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            let k = if w & HIGHS == 0 {
+                8
+            } else {
+                let cont = w & !(w << 1) & HIGHS;
+                let four = w & (w << 1) & (w << 2) & (w << 3) & HIGHS;
+                8 - cont.count_ones() as usize + four.count_ones() as usize
+            };
+            if u + k > units {
+                break;
+            }
+            u += k;
+            i += 8;
+        }
         while i < n && u < units {
             let b = bytes[i];
             if b & 0xC0 == 0x80 {

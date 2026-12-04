@@ -7,8 +7,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define LW_EDIT_TYPING 0
+
+#define LW_EDIT_DELETE_BACKWARD 1
+
+#define LW_EDIT_DELETE_FORWARD 2
+
+#define LW_EDIT_OTHER 3
+
 // Loaded document text (read-only for now).
 typedef struct LWDocument LWDocument;
+
+// Document text plus selections and undo history (opaque). Free with `lw_model_free`.
+typedef struct LWModel LWModel;
+
+// An immutable text (opaque). Free with `lw_table_free`.
+typedef struct LWTable LWTable;
 
 typedef int32_t LWStatus;
 
@@ -25,6 +39,49 @@ typedef struct LWLoadInfo {
 
 // Receives a borrowed byte view; `bytes` is valid only during the call.
 typedef void (*LWBytesCallback)(void *ctx, const uint8_t *bytes, size_t len);
+
+// Counters and history flags of a model.
+typedef struct LWModelState {
+  // Increments on every text change.
+  uint64_t generation;
+  // Identifies the text state (restored by undo), for dirty tracking.
+  uint64_t state_id;
+  bool can_undo;
+  bool can_redo;
+} LWModelState;
+
+// A selection: byte offsets of the fixed end and the moving end.
+typedef struct LWSelection {
+  size_t anchor;
+  size_t head;
+} LWSelection;
+
+// One edit of a batch: replace bytes `start..end` with `text_len` bytes at `text_offset` of the batch's text buffer.
+typedef struct LWEdit {
+  size_t start;
+  size_t end;
+  size_t text_offset;
+  size_t text_len;
+} LWEdit;
+
+// Lines `first_line..=old_last_line` of the previous text became `first_line..=new_last_line`.
+typedef struct LWChange {
+  size_t first_line;
+  size_t old_last_line;
+  size_t new_last_line;
+} LWChange;
+
+// Sizes of a table.
+typedef struct LWTableInfo {
+  // Bytes (UTF-8).
+  size_t length;
+  size_t line_feeds;
+  // UTF-16 code units.
+  size_t utf16_length;
+} LWTableInfo;
+
+// Receives a borrowed byte span, valid only during the call. Return false to stop.
+typedef bool (*LWSpanCallback)(void *ctx, const uint8_t *bytes, size_t len);
 
 #define LW_STATUS_OK 0
 
@@ -82,6 +139,243 @@ LWStatus lw_document_with_line(const struct LWDocument *doc,
                                size_t line,
                                void *ctx,
                                LWBytesCallback cb);
+
+// A model over a copy of `table` (shares its pieces), with one caret at 0 and no history.
+//
+// # Safety
+// `table` must be a live table.
+struct LWModel *lw_model_new(const struct LWTable *table);
+
+// Frees a model (NULL is allowed). Tables taken from it stay valid.
+//
+// # Safety
+// `m` must come from `lw_model_new` and not be used afterwards.
+void lw_model_free(struct LWModel *m);
+
+// The current text as a new table handle (cheap; later edits do not affect it).
+//
+// # Safety
+// `m` must be a live model.
+struct LWTable *lw_model_table(const struct LWModel *m);
+
+// # Safety
+// `m` must be a live model.
+struct LWModelState lw_model_state(const struct LWModel *m);
+
+// Number of selections (at least 1).
+//
+// # Safety
+// `m` must be a live model.
+size_t lw_model_selection_count(const struct LWModel *m);
+
+// Copies up to `capacity` selections into `out`; returns how many were written.
+//
+// # Safety
+// `m` must be a live model; `out` must be writable for `capacity` elements (NULL when 0).
+size_t lw_model_copy_selections(const struct LWModel *m, struct LWSelection *out, size_t capacity);
+
+// Replaces the selections (an empty list becomes one caret at 0). Offsets are not checked.
+//
+// # Safety
+// `m` must be a live model; `selections` must point to `count` elements (NULL when 0).
+LWStatus lw_model_set_selections(struct LWModel *m,
+                                 const struct LWSelection *selections,
+                                 size_t count);
+
+// # Safety
+// `m` must be a live model.
+size_t lw_model_max_undo_levels(const struct LWModel *m);
+
+// Limits the undo history, dropping the oldest steps beyond `levels`.
+//
+// # Safety
+// `m` must be a live model.
+void lw_model_set_max_undo_levels(struct LWModel *m, size_t levels);
+
+// Ends typing coalescing so the next edit starts a new undo step.
+//
+// # Safety
+// `m` must be a live model.
+void lw_model_break_undo_coalescing(struct LWModel *m);
+
+// Applies non-overlapping edits atomically as one undo step (or merged into the previous one for
+// consecutive typing / deletion of the same `kind`).
+//
+// `text` holds the UTF-8 of all inserted strings; each edit names its slice. `selections` (with
+// `has_selections`) are the selections afterwards; without them, carets go to the end of each
+// inserted text. `*changed` is false when nothing changed (all edits empty), and then `*out` is not written.
+// Invalid edits (out of bounds, overlapping, splitting a UTF-8 sequence, text not UTF-8) return
+// `LW_STATUS_INVALID_ARGUMENT` and leave the model unchanged.
+//
+// # Safety
+// `m` must be a live model; the pointers must be valid for their counts (NULL when 0); `out` and `changed` writable.
+LWStatus lw_model_apply(struct LWModel *m,
+                        const struct LWEdit *edits,
+                        size_t edit_count,
+                        const uint8_t *text,
+                        size_t text_len,
+                        uint8_t kind,
+                        const struct LWSelection *selections,
+                        size_t selection_count,
+                        bool has_selections,
+                        struct LWChange *out,
+                        bool *changed);
+
+// Replaces the whole text (e.g. revert) and clears the history; one caret at 0.
+//
+// # Safety
+// `m` must be a live model and `table` a live table; `out` writable.
+LWStatus lw_model_reset(struct LWModel *m, const struct LWTable *table, struct LWChange *out);
+
+// Replaces the whole text with `table` as one undoable step (replace-all), with the given selections.
+//
+// # Safety
+// `m` must be a live model and `table` a live table; `selections` valid for `count` (NULL when 0); `out` writable.
+LWStatus lw_model_replace_all(struct LWModel *m,
+                              const struct LWTable *table,
+                              const struct LWSelection *selections,
+                              size_t count,
+                              struct LWChange *out);
+
+// Undoes the last step. `*changed` is false when there was nothing to undo.
+//
+// # Safety
+// `m` must be a live model; `out` and `changed` writable.
+LWStatus lw_model_undo(struct LWModel *m, struct LWChange *out, bool *changed);
+
+// Redoes the last undone step. `*changed` is false when there was nothing to redo.
+//
+// # Safety
+// `m` must be a live model; `out` and `changed` writable.
+LWStatus lw_model_redo(struct LWModel *m, struct LWChange *out, bool *changed);
+
+// An empty table.
+struct LWTable *lw_table_new_empty(void);
+
+// A table holding a copy of `len` bytes (expected to be UTF-8; not checked).
+//
+// # Safety
+// `bytes` must point to `len` readable bytes (NULL is allowed when `len` is 0); `out` must be writable.
+LWStatus lw_table_from_bytes(const uint8_t *bytes,
+                             size_t len,
+                             struct LWTable **out);
+
+// Another handle to the same text (cheap: shares pieces).
+//
+// # Safety
+// `t` must be a live table.
+struct LWTable *lw_table_clone(const struct LWTable *t);
+
+// Frees a table (NULL is allowed).
+//
+// # Safety
+// `t` must come from this library and not be used afterwards.
+void lw_table_free(struct LWTable *t);
+
+// # Safety
+// `t` must be a live table.
+struct LWTableInfo lw_table_info(const struct LWTable *t);
+
+// 0-based line containing byte `offset` (the last line for offsets past the end).
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_table_line_at(const struct LWTable *t, size_t offset);
+
+// Byte offset where `line` starts (the text length past the last line).
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_table_line_start(const struct LWTable *t, size_t line);
+
+// Byte offset where `line` ends, excluding its LF (the text length past the last line).
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_table_line_end(const struct LWTable *t, size_t line);
+
+// Start and end of `line` in one lookup.
+//
+// # Safety
+// `t` must be a live table; `start` and `end` must be writable (or NULL).
+void lw_table_line_range(const struct LWTable *t, size_t line, size_t *start, size_t *end);
+
+// UTF-16 offset of byte `offset` (the UTF-16 length past the end).
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_table_utf16_offset_at(const struct LWTable *t, size_t offset);
+
+// Byte offset after `units` UTF-16 code units (the length past the end).
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_table_offset_at_utf16(const struct LWTable *t, size_t units);
+
+// The byte at `offset`, or 0 past the end.
+//
+// # Safety
+// `t` must be a live table.
+uint8_t lw_table_byte_at(const struct LWTable *t, size_t offset);
+
+// Copies the bytes of `start..end` (clamped to the text) into `dst`, at most `capacity` bytes.
+// Returns the number of bytes written.
+//
+// # Safety
+// `t` must be a live table; `dst` must be writable for `capacity` bytes (NULL when `capacity` is 0).
+size_t lw_table_copy(const struct LWTable *t,
+                     size_t start,
+                     size_t end,
+                     uint8_t *dst,
+                     size_t capacity);
+
+// Calls `cb` with the contiguous spans covering `start..end` (clamped), in order, until it returns false.
+//
+// # Safety
+// `t` must be a live table; `cb` must not keep the pointers after returning.
+LWStatus lw_table_for_each_span(const struct LWTable *t,
+                                size_t start,
+                                size_t end,
+                                void *ctx,
+                                LWSpanCallback cb);
+
+// If the whole text is one contiguous span, lends it: valid while this table handle lives.
+//
+// # Safety
+// `t` must be a live table; `bytes` and `len` must be writable.
+bool lw_table_single_span(const struct LWTable *t, const uint8_t **bytes, size_t *len);
+
+// Start of the character (grapheme cluster) after the one at `offset`.
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_nav_next_character(const struct LWTable *t, size_t offset);
+
+// Start of the character (grapheme cluster) before `offset`.
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_nav_previous_character(const struct LWTable *t, size_t offset);
+
+// Nearest character boundary at or before `offset`.
+//
+// # Safety
+// `t` must be a live table.
+size_t lw_nav_snap_to_character(const struct LWTable *t, size_t offset);
+
+// # Safety
+// `t` must be a live table.
+size_t lw_nav_next_word(const struct LWTable *t, size_t offset);
+
+// # Safety
+// `t` must be a live table.
+size_t lw_nav_previous_word(const struct LWTable *t, size_t offset);
+
+// The word (or run of spaces / symbols) around `offset`.
+//
+// # Safety
+// `t` must be a live table; `start` and `end` must be writable (or NULL).
+void lw_nav_word_range(const struct LWTable *t, size_t offset, size_t *start, size_t *end);
 
 #ifdef __cplusplus
 }  // extern "C"
