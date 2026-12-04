@@ -96,13 +96,8 @@ final class EditorLayout {
     /// Marked (IME) text shown inside a line: (line, relative byte offset, bytes).
     private(set) var overlay: (line: Int, at: Int, bytes: [UInt8])?
 
-    // Wrap index (only when wrapping): row count per line and a Fenwick tree over it.
-    private var rowCounts: [Int32] = []
-    private var fenwick: [Int] = []
-    private var measuredUpTo = 0
-    /// Set while `apply` measures new lines: `rowCounts` still has the old line numbering then,
-    /// so `makeEntry` must not write a count into it.
-    private var measuringChange = false
+    /// Wrap index (only when wrapping).
+    private var rows: RowIndex?
     private var measureScheduled = false
     /// Called when total rows change asynchronously (progressive wrap measurement).
     var onRowsChanged: (() -> Void)?
@@ -119,7 +114,7 @@ final class EditorLayout {
     }
 
     var isWrapping: Bool { params.wrapColumns != nil }
-    var isMeasuringWrap: Bool { isWrapping && measuredUpTo < rowCounts.count }
+    var isMeasuringWrap: Bool { rows.map { $0.measuredUpTo < model.table.lineCount } ?? false }
 
     func configure(metrics: FontMetrics, widths: CellWidthTable, params: LayoutParams) {
         let changed = params != self.params || widths !== self.widths
@@ -157,8 +152,8 @@ final class EditorLayout {
         }
         let layout = bytes.withUnsafeBufferPointer { LineLayout(bytes: $0, params: params, widths: widths.table) }
         if layout.totalCells > maxCells { maxCells = layout.totalCells }
-        if isWrapping && !measuringChange && line < rowCounts.count && Int(rowCounts[line]) != layout.rowCount && overlay?.line != line {
-            setRowCount(line, layout.rowCount)
+        if let rows, overlay?.line != line, line < model.table.lineCount, rows.rowCount(ofLine: line) != layout.rowCount {
+            rows.setRowCount(line, layout.rowCount)
         }
         return LineEntry(layout: layout, bytes: bytes)
     }
@@ -181,107 +176,35 @@ final class EditorLayout {
             cacheBytes += e.bytes.count + 64
         }
         cache = newCache
-        guard isWrapping else { return }
-        let lineCount = model.table.lineCount
-        let first = min(change.firstLine, rowCounts.count)
-        let oldLast = min(change.oldLastLine, rowCounts.count - 1)
-        let newCount = change.newLastLine - change.firstLine + 1
-        var fresh = [Int32](repeating: 1, count: max(0, newCount))
-        if newCount <= 20_000 {
-            measuringChange = true
-            defer { measuringChange = false }
-            for i in 0..<newCount { fresh[i] = Int32(entry(change.firstLine + i).layout.rowCount) }
-        } else {
-            measuredUpTo = min(measuredUpTo, change.firstLine)
-            scheduleMeasure()
-        }
-        if first <= oldLast {
-            rowCounts.replaceSubrange(first...oldLast, with: fresh)
-        } else {
-            rowCounts.insert(contentsOf: fresh, at: first)
-        }
-        if rowCounts.count != lineCount {
-            // Defensive resync.
-            rowCounts = [Int32](repeating: 1, count: lineCount)
-            measuredUpTo = 0
-            scheduleMeasure()
-        }
-        if measuredUpTo > change.oldLastLine { measuredUpTo += delta }
-        buildFenwick()
+        guard let rows else { return }
+        rows.apply(change, table: model.table, params: params, widths: widths.table)
+        if isMeasuringWrap { scheduleMeasure() }
     }
 
     // MARK: Rows
 
-    var totalRows: Int {
-        isWrapping ? prefix(rowCounts.count) : model.table.lineCount
-    }
+    var totalRows: Int { rows?.totalRows ?? model.table.lineCount }
 
-    func rowCount(ofLine line: Int) -> Int {
-        isWrapping ? Int(rowCounts[min(line, rowCounts.count - 1)]) : 1
-    }
+    func rowCount(ofLine line: Int) -> Int { rows?.rowCount(ofLine: line) ?? 1 }
 
-    func firstRow(ofLine line: Int) -> Int {
-        isWrapping ? prefix(min(line, rowCounts.count)) : line
-    }
+    func firstRow(ofLine line: Int) -> Int { rows?.firstRow(ofLine: line) ?? line }
 
     /// (line, sub-row) for a visual row.
     func position(ofRow row: Int) -> (line: Int, sub: Int) {
-        guard isWrapping else { return (min(max(0, row), model.table.lineFeeds), 0) }
-        let r = max(0, row)
-        // Fenwick descent: largest line index whose prefix <= r.
-        var pos = 0
-        var remaining = r
-        var step = 1
-        while step * 2 <= fenwick.count - 1 { step *= 2 }
-        while step > 0 {
-            let next = pos + step
-            if next < fenwick.count && fenwick[next] <= remaining {
-                pos = next
-                remaining -= fenwick[next]
-            }
-            step /= 2
-        }
-        let line = min(pos, rowCounts.count - 1)
-        if pos >= rowCounts.count { return (line, Int(rowCounts[line]) - 1) }
-        return (line, min(remaining, Int(rowCounts[line]) - 1))
-    }
-
-    private func prefix(_ n: Int) -> Int {
-        var i = n, s = 0
-        while i > 0 { s += fenwick[i]; i -= i & -i }
-        return s
-    }
-
-    private func setRowCount(_ line: Int, _ count: Int) {
-        let delta = count - Int(rowCounts[line])
-        rowCounts[line] = Int32(count)
-        var i = line + 1
-        while i < fenwick.count { fenwick[i] += delta; i += i & -i }
-    }
-
-    private func buildFenwick() {
-        let n = rowCounts.count
-        fenwick = [Int](repeating: 0, count: n + 1)
-        for i in 0..<n { fenwick[i + 1] = Int(rowCounts[i]) }
-        for i in 1...max(1, n) where i <= n {
-            let j = i + (i & -i)
-            if j <= n { fenwick[j] += fenwick[i] }
-        }
+        guard let rows else { return (min(max(0, row), model.table.lineFeeds), 0) }
+        return rows.position(ofRow: max(0, row))
     }
 
     private func rebuildWrapIndex() {
         guard isWrapping else {
-            rowCounts = []
-            fenwick = []
+            rows = nil
             return
         }
-        let n = model.table.lineCount
-        rowCounts = [Int32](repeating: 1, count: n)
-        measuredUpTo = 0
+        let index = RowIndex(lineCount: model.table.lineCount)
+        rows = index
         if model.table.length < 4 << 20 {
-            measure(budget: .infinity)
+            index.measure(table: model.table, params: params, widths: widths.table)
         } else {
-            buildFenwick()
             scheduleMeasure()
         }
     }
@@ -292,54 +215,11 @@ final class EditorLayout {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.measureScheduled = false
-            guard self.isWrapping else { return }
-            self.measure(budget: 0.012)
+            guard let rows = self.rows else { return }
+            rows.measure(table: self.model.table, params: self.params, widths: self.widths.table, budget: 0.012)
             self.onRowsChanged?()
-            if self.measuredUpTo < self.rowCounts.count { self.scheduleMeasure() }
+            if self.isMeasuringWrap { self.scheduleMeasure() }
         }
-    }
-
-    /// Measures row counts sequentially from `measuredUpTo`, within a time budget.
-    private func measure(budget: TimeInterval) {
-        let table = model.table
-        let n = rowCounts.count
-        guard measuredUpTo < n else { buildFenwick(); return }
-        let deadline = Date().addingTimeInterval(budget)
-        var line = measuredUpTo
-        var lineBuf: [UInt8] = []
-        let widths = self.widths.table!
-        let params = self.params
-        var done = false
-        var counter = 0
-        func finishLine() {
-            let rows = lineBuf.withUnsafeBufferPointer { LineLayout.countRows(bytes: $0, params: params, widths: widths) }
-            if line < n { rowCounts[line] = Int32(rows) }
-            line += 1
-            lineBuf.removeAll(keepingCapacity: true)
-            counter += 1
-            if counter & 127 == 0 && Date() > deadline { done = true }
-        }
-        let start = table.lineStart(line)
-        table.forEachSpan(in: start..<table.length) { span in
-            var s = 0
-            let base = span.baseAddress!
-            while s < span.count {
-                if let hit = memchr(base + s, 10, span.count - s) {
-                    let j = UnsafeRawPointer(hit).assumingMemoryBound(to: UInt8.self) - base
-                    lineBuf.append(contentsOf: UnsafeBufferPointer(start: base + s, count: j - s))
-                    finishLine()
-                    s = j + 1
-                    if done { return false }
-                } else {
-                    lineBuf.append(contentsOf: UnsafeBufferPointer(start: base + s, count: span.count - s))
-                    s = span.count
-                }
-            }
-            return true
-        }
-        if !done && line < n { finishLine() }  // last line (no trailing LF)
-        measuredUpTo = done ? line : n
-        buildFenwick()
     }
 
     // MARK: Geometry helpers

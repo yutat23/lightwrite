@@ -742,7 +742,39 @@ func runSeed(seed: UInt64, steps: Int) {
 
     var newChanges: [RawChange] = []
     var refChanges: [RawChange] = []
-    newModel.onChange = { newChanges.append(RawChange.from($0)) }
+    // A wrapped-row index kept up to date edit by edit, checked against fresh reference layouts.
+    let rowGrid = seed % 2 == 0
+    let rowParams = LightWriteCore.LayoutParams(tabWidth: 4, wrapColumns: [8, 13, 40, 120][Int(seed % 4)] * 6, asciiWidth: 6)
+    let rowWidths = LightWriteCore.WidthTable(fullWidthGrid: rowGrid) { fakeMeasure($0, grid: rowGrid) }
+    let rowIndex = LightWriteCore.RowIndex(lineCount: newModel.table.lineCount)
+    rowIndex.measure(table: newModel.table, params: rowParams, widths: rowWidths)
+    newModel.onChange = {
+        newChanges.append(RawChange.from($0))
+        rowIndex.apply($0, table: newModel.table, params: rowParams, widths: rowWidths)
+    }
+    func checkRows(step: Int, op: String) {
+        rowIndex.measure(table: newModel.table, params: rowParams, widths: rowWidths)  // lines left for later
+        let t = refModel.table
+        let rp = LightWriteCoreSwift.LayoutParams(tabWidth: 4, wrapColumns: rowParams.wrapColumns, asciiWidth: 6)
+        var first = 0
+        var firsts: [Int] = []
+        for line in 0..<t.lineCount {
+            let bytes = t.bytes(in: t.lineStart(line)..<t.lineEnd(line))
+            let want = bytes.withUnsafeBufferPointer { LightWriteCoreSwift.LineLayout(bytes: $0, params: rp, width: { tableWidth($0, grid: rowGrid) }).rowCount }
+            assertMatch(rowIndex.rowCount(ofLine: line), want, seed: seed, step: step, op: op, check: "RowIndex rowCount(ofLine: \(line))")
+            firsts.append(first)
+            first += want
+        }
+        assertMatch(rowIndex.totalRows, first, seed: seed, step: step, op: op, check: "RowIndex totalRows")
+        for _ in 0..<5 {
+            let line = rng.nextInt(t.lineCount)
+            assertMatch(rowIndex.firstRow(ofLine: line), firsts[line], seed: seed, step: step, op: op, check: "RowIndex firstRow(\(line))")
+            let row = rng.nextInt(first)
+            let want = (firsts.lastIndex { $0 <= row })!
+            let got = rowIndex.position(ofRow: row)
+            assertMatch([got.line, got.sub], [want, row - firsts[want]], seed: seed, step: step, op: op, check: "RowIndex position(ofRow: \(row))")
+        }
+    }
     refModel.onChange = { refChanges.append(RawChange.from($0)) }
 
     compareState(newModel, refModel, newChanges: [], refChanges: [], seed: seed, step: 0, op: "init(\(docKind))", checkFullString: true)
@@ -963,6 +995,7 @@ func runSeed(seed: UInt64, steps: Int) {
         if step % queryInterval == 0 || step == steps {
             runQueries(newModel.table, refModel.table, seed: seed, step: step, op: opDesc, rng: &rng)
             runSearchChecks(newModel.table, refModel.table, seed: seed, step: step, op: opDesc, rng: &rng)
+            checkRows(step: step, op: opDesc)
         }
         if step % 25 == 0 || step == steps {
             verifySnapshots(snapshots, seed: seed, step: step, op: opDesc, rng: &rng)

@@ -75,13 +75,18 @@ pub struct LWWidthSource {
 }
 
 /// A width function over a source, valid while the source's table and callback are.
-struct Widths<'a> {
+pub(crate) struct Widths<'a> {
     table: Option<RefCell<&'a mut CellWidthTable>>,
     ctx: *mut c_void,
     measure: Option<unsafe extern "C" fn(*mut c_void, u32) -> usize>,
 }
 
 impl Widths<'_> {
+    /// Revision of the table, if there is one.
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.table.as_ref().map(|t| t.borrow().revision())
+    }
+
     /// # Safety
     /// `src.widths` must be a live table or NULL, used by nothing else during the borrow.
     unsafe fn new(src: &LWWidthSource) -> Option<Self> {
@@ -92,7 +97,7 @@ impl Widths<'_> {
         Some(Self { table, ctx: src.ctx, measure: src.measure })
     }
 
-    fn cells(&self, v: u32) -> usize {
+    pub(crate) fn cells(&self, v: u32) -> usize {
         let Some(table) = &self.table else {
             // SAFETY: the callback's contract.
             return self.measure.map_or(0, |m| unsafe { m(self.ctx, v) });
@@ -115,11 +120,11 @@ impl Widths<'_> {
 
 /// # Safety
 /// `p` readable and `src` valid as for [`Widths::new`].
-unsafe fn source<'a>(src: *const LWWidthSource) -> Option<Widths<'a>> {
+pub(crate) unsafe fn source<'a>(src: *const LWWidthSource) -> Option<Widths<'a>> {
     unsafe { Widths::new(src.as_ref()?) }
 }
 
-fn params(p: *const LWLayoutParams) -> Option<LayoutParams> {
+pub(crate) fn params(p: *const LWLayoutParams) -> Option<LayoutParams> {
     // SAFETY: callers pass NULL or a readable struct.
     unsafe { p.as_ref() }.map(|p| (*p).into())
 }

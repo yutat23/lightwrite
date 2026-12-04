@@ -70,6 +70,9 @@ typedef struct LWModel LWModel;
 // A compiled pattern (opaque, shareable). Free with `lw_regex_free`.
 typedef struct LWRegex LWRegex;
 
+// Row counts per line and a Fenwick tree over them. Use from one thread at a time.
+typedef struct LWRowIndex LWRowIndex;
+
 // A contiguous, immutable copy of (or view on) one text (opaque, shareable). Free with `lw_snapshot_free`.
 typedef struct LWSnapshot LWSnapshot;
 
@@ -247,6 +250,12 @@ typedef struct LWChange {
   size_t old_last_line;
   size_t new_last_line;
 } LWChange;
+
+// Position of a visual row: logical line and sub-row.
+typedef struct LWRowPosition {
+  size_t line;
+  size_t sub;
+} LWRowPosition;
 
 // Receives a group name (UTF-8, `len` bytes, valid only during the call) and its group number.
 typedef void (*LWGroupNameCallback)(void *ctx, const uint8_t *name, size_t len, size_t group);
@@ -704,6 +713,82 @@ LWStatus lw_model_undo(struct LWModel *m, struct LWChange *out, bool *changed);
 // # Safety
 // `m` must be a live model; `out` and `changed` writable.
 LWStatus lw_model_redo(struct LWModel *m, struct LWChange *out, bool *changed);
+
+// An index of `line_count` lines, each one row until measured.
+struct LWRowIndex *lw_rows_new(size_t line_count);
+
+// # Safety
+// `r` must come from this library and not be used afterwards (NULL is allowed).
+void lw_rows_free(struct LWRowIndex *r);
+
+// Total visual rows.
+//
+// # Safety
+// `r` must be a live index.
+size_t lw_rows_total(const struct LWRowIndex *r);
+
+// Lines measured so far, in order from the top (lines after it count as one row unless set).
+//
+// # Safety
+// `r` must be a live index.
+size_t lw_rows_measured_up_to(const struct LWRowIndex *r);
+
+// Rows of `line` (clamped to the last line).
+//
+// # Safety
+// `r` must be a live index.
+size_t lw_rows_row_count(const struct LWRowIndex *r, size_t line);
+
+// First visual row of `line`.
+//
+// # Safety
+// `r` must be a live index.
+size_t lw_rows_first_row(const struct LWRowIndex *r, size_t line);
+
+// Line and sub-row of visual `row` (past the end: the last row).
+//
+// # Safety
+// `r` must be a live index.
+struct LWRowPosition lw_rows_position(const struct LWRowIndex *r, size_t row);
+
+// Sets the row count of one line (for example from a layout made for drawing).
+//
+// # Safety
+// `r` must be a live index not used elsewhere during the call.
+void lw_rows_set_row_count(struct LWRowIndex *r, size_t line, size_t count);
+
+// Forgets every count: `line_count` lines of one row, nothing measured.
+//
+// # Safety
+// `r` must be a live index not used elsewhere during the call.
+void lw_rows_reset(struct LWRowIndex *r, size_t line_count);
+
+// Follows an edit of `t` (the text after it): the changed lines are measured now (up to 20,000),
+// or left to `lw_rows_measure` beyond that. A change of layout parameters or width revision
+// starts over.
+//
+// # Safety
+// `r` a live index and `src` (see `LWWidthSource`) not used elsewhere during the call; `t` a live
+// table; `p` readable.
+LWStatus lw_rows_apply_change(struct LWRowIndex *r,
+                              size_t first_line,
+                              size_t old_last_line,
+                              size_t new_last_line,
+                              const struct LWTable *t,
+                              const struct LWLayoutParams *p,
+                              const struct LWWidthSource *src);
+
+// Measures lines from `lw_rows_measured_up_to`, at most `max_lines` and for about `budget_seconds`
+// (negative: no limit). Returns the number of lines measured.
+//
+// # Safety
+// As `lw_rows_apply_change`.
+size_t lw_rows_measure(struct LWRowIndex *r,
+                       const struct LWTable *t,
+                       const struct LWLayoutParams *p,
+                       const struct LWWidthSource *src,
+                       size_t max_lines,
+                       double budget_seconds);
 
 // Compiles the find text: literal unless `options.regex`, whole words, case. On a bad pattern
 // returns `LW_STATUS_REGEX` with PCRE2's message and `*error_offset` (byte offset in the pattern).

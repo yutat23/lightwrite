@@ -346,6 +346,21 @@ impl RowIndex {
         });
     }
 
+    /// [`Self::apply_change`] with a width function standing for a width table at `width_revision`
+    /// (for example a table that measures unknown scalars through a callback).
+    pub fn apply_change_with_revision<F>(
+        &mut self,
+        change: TextChange,
+        table: &PieceTable,
+        params: LayoutParams,
+        width_revision: Option<u64>,
+        width: F,
+    ) where
+        F: Fn(u32) -> usize,
+    {
+        self.apply_change_inner(change, table, params, width_revision, width);
+    }
+
     fn apply_change_inner<F>(
         &mut self,
         change: TextChange,
@@ -445,6 +460,22 @@ impl RowIndex {
             max_lines,
             budget,
         )
+    }
+
+    /// [`Self::measure_chunk`] with a width function standing for a width table at `width_revision`.
+    pub fn measure_chunk_with_revision<F>(
+        &mut self,
+        table: &PieceTable,
+        params: LayoutParams,
+        width_revision: Option<u64>,
+        width: F,
+        max_lines: usize,
+        budget: Option<Duration>,
+    ) -> usize
+    where
+        F: Fn(u32) -> usize,
+    {
+        self.measure_chunk_inner(table, params, width_revision, width, max_lines, budget)
     }
 
     fn sync_config_for_measure(&mut self, params: LayoutParams, width_revision: Option<u64>) {
