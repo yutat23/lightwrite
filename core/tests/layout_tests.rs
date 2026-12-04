@@ -1419,7 +1419,7 @@ fn verify_fixture_case<F: Fn(u32) -> usize + Copy>(
 fn swift_generated_fixtures_exact_parity() {
     let fixture_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/layout.json");
     let raw = std::fs::read_to_string(fixture_path)
-        .expect("core/tests/fixtures/layout.json must exist (generate with LayoutFixtures)");
+        .expect("core/tests/fixtures/layout.json must exist (written by the former Swift core)");
     let root = JsonParser::parse(&raw);
     let root_obj = root.as_obj();
     assert_eq!(root_obj["schema_version"].as_i64(), 1);

@@ -1,15 +1,7 @@
-// Core benchmark. The same source builds twice: LightWriteBench (the app's LightWriteCore) and
-// LightWriteBenchSwift (the frozen Swift core, -D SWIFT_CORE), so the two can be compared.
-//   swift run -c release LightWriteBench [--quick] [--filter name]
-//   swift run -c release LightWriteBenchSwift [--quick] [--filter name]
+// Core benchmark (LightWriteCore over the Rust core).
+//   scripts/build-core.sh && swift run -c release LightWriteBench [--quick] [--filter name]
 import Foundation
-#if SWIFT_CORE
-import LightWriteCoreSwift
-let implementation = "swift"
-#else
 import LightWriteCore
-let implementation = "core"
-#endif
 
 let args = CommandLine.arguments
 let quick = args.contains("--quick")
@@ -100,7 +92,7 @@ if !FileManager.default.fileExists(atPath: codeFile.path) {
     try! s.write(to: codeFile, atomically: true, encoding: .utf8)
 }
 
-print("LightWrite core bench (\(implementation)), data in \(dir.path)")
+print("LightWrite core bench, data in \(dir.path)")
 
 // MARK: Load / save
 
@@ -260,17 +252,6 @@ bench("grep large files (regex)") { if grep(dir, "needle\\d+", regex: true) == -
 
 let jaLines: [[UInt8]] = (0..<min(20_000, ja.table.lineCount)).map { ja.table.bytes(in: ja.table.lineRange($0)) }
 let wrapped = LayoutParams(tabWidth: 4, wrapColumns: 80, asciiWidth: 6)
-#if SWIFT_CORE
-let width: CellWidthFunction = { CharWidth.cells($0) * 6 }
-func lineLayout(_ p: UnsafeBufferPointer<UInt8>) -> LineLayout { LineLayout(bytes: p, params: wrapped, width: width) }
-/// Walks every character of a line (the drawing loop).
-func walk(_ p: UnsafeBufferPointer<UInt8>) -> Int {
-    let w = CellWalker(bytes: p, params: wrapped, width: width)
-    var i = 0, c = 0
-    while i < p.count { let s = w.step(i, cell: c); i += s.len; c += s.width }
-    return c
-}
-#else
 // As in the app: a width table (here without font measuring, so unknown scalars get estimates).
 let widthTable = WidthTable(fullWidthGrid: true)
 func lineLayout(_ p: UnsafeBufferPointer<UInt8>) -> LineLayout { LineLayout(bytes: p, params: wrapped, widths: widthTable) }
@@ -279,7 +260,6 @@ func walk(_ p: UnsafeBufferPointer<UInt8>) -> Int {
     CellWalker(bytes: p, params: wrapped, widths: widthTable).forEachStep(from: .init(byte: 0, cell: 0), to: p.count) { _, _, w, _ in c += w }
     return c
 }
-#endif
 bench("LineLayout 20k Japanese lines (wrap)") {
     var rows = 0
     for l in jaLines { rows &+= l.withUnsafeBufferPointer { lineLayout($0).rowCount } }

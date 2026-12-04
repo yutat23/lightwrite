@@ -1,9 +1,8 @@
 //! Syntax highlighting (Swift `Syntax.swift`): declarative language definitions, a line
 //! tokenizer with a one-byte state for multiline spans, and an incremental per-line state cache.
 //!
-//! The built-in definitions are `core/data/languages.json`, written from the Swift app's
-//! `BuiltinLanguages` by `Tests/SyntaxFixtures`, so both apps highlight the same way. User
-//! definitions use the same JSON shape.
+//! The built-in definitions are `core/data/languages.json` (first written from the former Swift
+//! core's `BuiltinLanguages`; edit it directly now). User definitions use the same JSON shape.
 
 use std::collections::HashMap;
 use std::ops::Range;

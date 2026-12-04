@@ -35,13 +35,6 @@ let package = Package(
             name: "LightWriteCore",
             dependencies: ["CPCRE2", "CLightWriteFFI"]
         ),
-        // The original Swift core, frozen: the reference for differential tests, benchmarks and
-        // fixture generators while LightWriteCore moves onto the Rust core (docs/WINDOWS-PORT.md, stage 3).
-        .target(
-            name: "LightWriteCoreSwift",
-            dependencies: ["CPCRE2"],
-            linkerSettings: [.linkedLibrary("iconv")]
-        ),
         .executableTarget(
             name: "LightWrite",
             dependencies: ["LightWriteCore"]
@@ -50,11 +43,6 @@ let package = Package(
             name: "LightWriteTests",
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteTests"
-        ),
-        .executableTarget(
-            name: "LightWriteCoreSwiftTests",
-            dependencies: ["LightWriteCoreSwift"],
-            path: "Tests/LightWriteCoreSwiftTests"
         ),
         .target(
             name: "CLightWriteFFI",
@@ -65,37 +53,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "LightWriteFFICheck",
-            dependencies: ["LightWriteCore", "LightWriteCoreSwift"],
-            path: "Tests/LightWriteFFICheck"
-        ),
-        .executableTarget(
-            name: "SyntaxFixtures",
-            dependencies: ["LightWriteCoreSwift"],
-            path: "Tests/SyntaxFixtures"
-        ),
-        .executableTarget(
             name: "LightWriteBench",
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteBench"
-        ),
-        // Same source as LightWriteBench (a symlink), built against the frozen Swift core.
-        .executableTarget(
-            name: "LightWriteBenchSwift",
-            dependencies: ["LightWriteCoreSwift"],
-            path: "Tests/LightWriteBenchSwift",
-            swiftSettings: [.define("SWIFT_CORE")]
-        ),
-        .executableTarget(
-            name: "LayoutFixtures",
-            dependencies: ["LightWriteCoreSwift"],
-            path: "Tests/LayoutFixtures"
-        ),
-        // Random edit sequences on LightWriteCore (Rust-backed) and LightWriteCoreSwift, compared step by step.
-        .executableTarget(
-            name: "LightWriteDiffTests",
-            dependencies: ["LightWriteCore", "LightWriteCoreSwift"],
-            path: "Tests/LightWriteDiffTests"
         ),
     ]
 )

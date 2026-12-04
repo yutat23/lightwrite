@@ -627,6 +627,16 @@ Swift では `RowIndex`)に置き換えた。
 - 矩形貼り付けのキャレット位置で、1 文字ごとに幅を FFI で聞いていた。`CellWalker` で 1 回にまとめた(幅の決まりは
   描画と同じになり、ZWJ の後の文字は 0 幅になる)。
 
+### 3g: Swift コアの削除(2026-12-04)
+
+凍結していた Swift コア(`LightWriteCoreSwift`)と、それを参照実装として使っていたものを削除した: `LightWriteCoreSwiftTests`、
+`LightWriteDiffTests`、`LightWriteFFICheck`、`LightWriteBenchSwift`、`SyntaxFixtures`、`LayoutFixtures`。削除の直前に
+`LightWriteDiffTests` を 400 シード × 150 ステップで回し、すべて一致した。
+
+以後の検証: Rust 側のテスト(`cargo test`。Swift コアが書いたフィクスチャ `core/tests/fixtures/` との一致を含む)、
+`LightWriteTests`(Swift のラッパー)、アプリの SelfTest、`LightWriteBench`。組み込みの言語定義は
+`core/data/languages.json` を直接編集する。Swift 版との性能比較の数値は、この文書の各段の記録を参照。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |

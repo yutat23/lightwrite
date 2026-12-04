@@ -1,1 +1,0 @@
-../LightWriteBench/main.swift

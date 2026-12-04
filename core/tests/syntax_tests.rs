@@ -1,6 +1,7 @@
-//! The Rust tokenizer against the Swift one: `core/tests/fixtures/syntax.json` holds the Swift
-//! app's states and tokens for `syntax-corpus.txt` under every built-in language
-//! (regenerate with `swift run -c release SyntaxFixtures core`).
+//! The Rust tokenizer against the former Swift one: `core/tests/fixtures/syntax.json` holds the
+//! Swift core's states and tokens for `syntax-corpus.txt` under every built-in language. The
+//! generator went with the Swift core (stage 3g); after a deliberate change of the highlighting,
+//! update the fixture from this test's output.
 
 use std::sync::Arc;
 use std::time::Duration;

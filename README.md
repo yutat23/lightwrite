@@ -33,10 +33,10 @@ ad-hoc 署名のため、初回起動時に確認が出た場合は右クリッ�
 ### テスト
 
 ```sh
+scripts/build-core.sh                                                        # Rust コアの静的ライブラリ（Swift のビルドの前に）
 swift build --product LightWriteTests && .build/debug/LightWriteTests      # コア（バッファ・文字コード・検索・Grep など）
 LIGHTWRITE_SELFTEST=1 build/LightWrite.app/Contents/MacOS/LightWrite        # アプリ内シナリオ（IME・矩形選択・置換・保存など）
 cargo test                                                                   # Rust コア(core/, ffi/)
-scripts/build-core.sh && swift build --product LightWriteFFICheck && .build/debug/LightWriteFFICheck  # Swift 版と Rust 版の読み込み結果を比較
 python3 scripts/make-bench-files.py /tmp/lw 100mb longline                   # ベンチマーク用ファイル生成
 LIGHTWRITE_SELFTEST=1 LIGHTWRITE_BENCH_FILE=/tmp/lw/bench-100mb.log build/LightWrite.app/Contents/MacOS/LightWrite
 ```
