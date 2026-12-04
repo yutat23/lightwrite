@@ -39,6 +39,8 @@ mod selftest;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod shell;
+#[cfg(windows)]
 mod statusbar;
 #[cfg(windows)]
 mod text;

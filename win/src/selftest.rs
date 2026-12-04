@@ -407,6 +407,7 @@ pub fn start() -> Result<()> {
     file_and_status_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
+    shell_checks(&mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
@@ -1194,4 +1195,46 @@ fn summary(times: &mut [f64]) -> String {
     let n = times.len();
     let avg = times.iter().sum::<f64>() / n as f64;
     format!("avg {avg:.2} ms, p50 {:.2}, p95 {:.2}, max {:.2}", times[n / 2], times[n * 95 / 100], times[n - 1])
+}
+
+/// `--register` / `--unregister` against a scratch key instead of the real file classes.
+fn shell_checks(c: &mut Checks) {
+    use crate::shell;
+    let root = format!(r"Software\LightWriteSelfTest{}", std::process::id());
+    let exe = std::path::PathBuf::from(r"\\?\C:\Tools\Light Write\lightwrite.exe");
+    c.check("parse --register", matches!(shell::parse_cli(&["--register".into()]), Some(shell::Cli::Register { quiet: false })));
+    c.check(
+        "parse --unregister --quiet",
+        matches!(shell::parse_cli(&["--unregister".into(), "--quiet".into()]), Some(shell::Cli::Unregister { quiet: true })),
+    );
+    c.check("parse --grep", matches!(shell::parse_cli(&["--grep".into(), r"C:\x".into()]), Some(shell::Cli::Grep(p)) if p == std::path::Path::new(r"C:\x")));
+    c.check("parse a file", shell::parse_cli(&[r"C:\a.txt".into()]).is_none());
+
+    c.check("register", shell::register(&root, &exe).is_ok());
+    let open = r#""C:\Tools\Light Write\lightwrite.exe" "%1""#;
+    c.eq("open with command", shell::read(&format!(r"{root}\Applications\lightwrite.exe\shell\open\command"), None), Some(open.to_string()));
+    c.eq("open with name", shell::read(&format!(r"{root}\Applications\lightwrite.exe"), Some("FriendlyAppName")), Some("LightWrite".to_string()));
+    c.check("open with list", shell::exists(&format!(r"{root}\*\OpenWithList\lightwrite.exe")));
+    c.eq("open verb", shell::read(&format!(r"{root}\*\shell\LightWrite.Open"), Some("MUIVerb")), Some("LightWriteで開く".to_string()));
+    c.eq("open verb command", shell::read(&format!(r"{root}\*\shell\LightWrite.Open\command"), None), Some(open.to_string()));
+    c.eq(
+        "grep verb command",
+        shell::read(&format!(r"{root}\Directory\shell\LightWrite.Grep\command"), None),
+        Some(r#""C:\Tools\Light Write\lightwrite.exe" --grep "%1""#.to_string()),
+    );
+    c.eq(
+        "grep background command",
+        shell::read(&format!(r"{root}\Directory\Background\shell\LightWrite.Grep\command"), None),
+        Some(r#""C:\Tools\Light Write\lightwrite.exe" --grep "%V""#.to_string()),
+    );
+    // A key that is not ours survives unregistering.
+    let _ = shell::register(&format!(r"{root}\Other"), &exe);
+    c.check("unregister", shell::unregister(&root, &exe).is_ok());
+    c.check("unregister twice", shell::unregister(&root, &exe).is_ok());
+    for key in [r"Applications\lightwrite.exe", r"*\OpenWithList\lightwrite.exe", r"*\shell\LightWrite.Open", r"Directory\shell\LightWrite.Grep", r"Directory\Background\shell\LightWrite.Grep"] {
+        c.check(&format!("unregistered {key}"), !shell::exists(&format!(r"{root}\{key}")));
+    }
+    c.check("other keys kept", shell::exists(&format!(r"{root}\Other\Applications\lightwrite.exe")));
+    shell::remove(&root);
+    c.check("scratch root removed", !shell::exists(&root));
 }

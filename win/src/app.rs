@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::commands;
 use crate::render::CellRenderer;
 use crate::util::log;
-use crate::{file, frame, grep, selftest, settings, statusbar, view};
+use crate::{file, frame, grep, selftest, settings, shell, statusbar, view};
 
 pub struct Shared {
     pub d2d: ID2D1Factory,
@@ -118,7 +118,13 @@ pub fn run() -> i32 {
 fn start() -> Result<i32> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        match shell::parse_cli(&args) {
+            Some(shell::Cli::Register { quiet }) => return Ok(shell::run_registration(true, quiet)),
+            Some(shell::Cli::Unregister { quiet }) => return Ok(shell::run_registration(false, quiet)),
+            _ => {}
+        }
+        let paths: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
         let Some(instance_mutex) = file::acquire_single_instance_or_forward(&paths) else {
             return Ok(0);
         };
