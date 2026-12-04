@@ -126,6 +126,10 @@ pub struct View {
     pub(crate) rect: Option<RectSelection>,
     /// Line comment of the document's language (set with syntax highlighting, 4g).
     pub(crate) comment_prefix: Option<String>,
+    /// Find match highlights (`findbar.rs`).
+    pub(crate) find_matches: Vec<std::ops::Range<usize>>,
+    pub(crate) find_generation: Option<u64>,
+    pub(crate) current_find_match: Option<std::ops::Range<usize>>,
     pub(crate) high_surrogate: Option<u16>,
     pub(crate) mouse: MouseState,
     pub(crate) measuring: bool,
@@ -133,6 +137,7 @@ pub struct View {
     pub(crate) title_changed: bool,
     pub(crate) status_changed: bool,
     pub(crate) scrollbars_changed: bool,
+    pub(crate) text_changed: bool,
     /// Time of each `render` up to `EndDraw` (the benchmark reads it).
     pub build_ms: Vec<f64>,
 }
@@ -443,11 +448,17 @@ pub fn with_view<R>(view: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
 
 /// Work that sends messages (title, status bar, scroll bars), done with the state released.
 fn finish(hwnd: HWND) {
-    let Some((title, status, bars)) = with_state(hwnd, |v: &mut View| {
-        let r = (v.title_changed, v.status_changed, v.scrollbars_changed.then(|| v.scroll_infos()));
+    let Some((title, status, bars, text_changed)) = with_state(hwnd, |v: &mut View| {
+        let r = (
+            v.title_changed,
+            v.status_changed,
+            v.scrollbars_changed.then(|| v.scroll_infos()),
+            v.text_changed,
+        );
         v.title_changed = false;
         v.status_changed = false;
         v.scrollbars_changed = false;
+        v.text_changed = false;
         r
     }) else {
         return;
@@ -457,13 +468,16 @@ fn finish(hwnd: HWND) {
             SetScrollInfo(hwnd, SB_VERT, &vert, true);
             SetScrollInfo(hwnd, SB_HORZ, &horz, true);
         }
-        if title || status {
+        if title || status || text_changed {
             if let Ok(parent) = GetParent(hwnd) {
                 if title {
                     frame::update_title(parent);
                 }
                 if status {
                     frame::update_status(parent);
+                }
+                if text_changed {
+                    frame::on_text_changed(parent);
                 }
             }
         }
@@ -545,12 +559,16 @@ impl View {
             comp: None,
             rect: None,
             comment_prefix: None,
+            find_matches: Vec::new(),
+            find_generation: None,
+            current_find_match: None,
             high_surrogate: None,
             mouse: MouseState::default(),
             measuring: false,
             title_changed: true,
             status_changed: true,
             scrollbars_changed: true,
+            text_changed: false,
             build_ms: Vec::new(),
         };
         if view.wrap {
@@ -594,6 +612,9 @@ impl View {
         // The old text's rectangle and drag do not apply to the new one.
         self.rect = None;
         self.mouse.cancel();
+        self.find_matches.clear();
+        self.find_generation = None;
+        self.current_find_match = None;
         self.model.reset(loaded.table);
         let state_id = self.model.state_id();
         self.doc.apply_loaded_metadata(
@@ -620,6 +641,7 @@ impl View {
         self.title_changed = true;
         self.status_changed = true;
         self.scrollbars_changed = true;
+        self.text_changed = true;
         self.invalidate();
         self.doc.load_warning_message(s.large_file_threshold_mb)
     }
@@ -913,6 +935,7 @@ impl View {
             self.forget_lines_from(change.first_line);
             self.layout.apply(change, self.model.table(), &self.widths);
             self.schedule_measure();
+            self.text_changed = true;
         }
         self.goal_x = None;
         self.title_changed = true;
@@ -966,6 +989,13 @@ impl View {
             | Command::Revert
             | Command::Duplicate
             | Command::RevealInExplorer
+            | Command::Find
+            | Command::Replace
+            | Command::FindNext
+            | Command::FindPrevious
+            | Command::UseSelectionForFind
+            | Command::Grep
+            | Command::GoToLine
             | Command::Close
             | Command::Exit => {}
             _ => {
@@ -1326,6 +1356,22 @@ impl View {
                         rt.FillRectangle(&rect(left, r.y, left + cw, r.y + lh), &t.misc);
                     }
                 }
+                // Find match highlights sit under the selection.
+                self.draw_find_matches(
+                    rt,
+                    &t.misc,
+                    r.line,
+                    r.sub,
+                    &r.entry,
+                    row_range.clone(),
+                    from,
+                    to,
+                    &walker,
+                    xs,
+                    r.y,
+                    lh,
+                    last_cell,
+                );
                 // Selections crossing this row.
                 let line_start = self.model.table().line_start(r.line);
                 let line_len = self.model.table().line_range(r.line).len();
@@ -1593,6 +1639,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 if with_state(hwnd, |v: &mut View| v.key(vk, ctrl, shift)) == Some(true) {
                     update_ime_windows(hwnd);
+                    return LRESULT(0);
+                }
+                if vk == VK_ESCAPE && crate::findbar::hide_if_visible_for_view(hwnd) {
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

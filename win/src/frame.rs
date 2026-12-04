@@ -17,12 +17,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::{self, Command, MenuHandles};
 use crate::util::{set_state, take_state, wide, with_state};
-use crate::{app, file, grep, settings, statusbar, view};
+use crate::{app, file, findbar, grep, settings, statusbar, view};
 
 const CLASS: PCWSTR = w!("LightWriteFrame");
 
 pub struct Frame {
     pub view: HWND,
+    pub findbar: HWND,
     pub statusbar: HWND,
     pub menus: MenuHandles,
 }
@@ -95,8 +96,9 @@ fn create_frame_window(
             Some((table, doc)) => view::create_with_doc(hwnd, doc_id, table, doc)?,
             None => view::create(hwnd, doc_id)?,
         };
+        let fb = findbar::create(hwnd, view)?;
         let sb = statusbar::create(hwnd)?;
-        set_state(hwnd, Frame { view, statusbar: sb, menus });
+        set_state(hwnd, Frame { view, findbar: fb, statusbar: sb, menus });
         app::window_opened(doc_id, hwnd);
         DragAcceptFiles(hwnd, true);
         let colors = settings::active_colors();
@@ -126,8 +128,22 @@ pub fn view_of(hwnd: HWND) -> Option<HWND> {
     with_state(hwnd, |f: &mut Frame| f.view)
 }
 
+pub fn findbar_of(hwnd: HWND) -> Option<HWND> {
+    with_state(hwnd, |f: &mut Frame| f.findbar)
+}
+
 pub fn statusbar_of(hwnd: HWND) -> Option<HWND> {
     with_state(hwnd, |f: &mut Frame| f.statusbar)
+}
+
+pub fn relayout(hwnd: HWND) {
+    layout_children(hwnd);
+}
+
+pub fn on_text_changed(hwnd: HWND) {
+    if let Some(fb) = findbar_of(hwnd) {
+        findbar::on_text_changed(fb);
+    }
 }
 
 pub fn update_title(hwnd: HWND) {
@@ -155,12 +171,15 @@ pub fn flash_status(hwnd: HWND, msg: &str) {
 }
 
 pub fn apply_theme(hwnd: HWND) {
-    let Some((view, sb)) = with_state(hwnd, |f: &mut Frame| (f.view, f.statusbar)) else {
+    let Some((view, fb, sb)) =
+        with_state(hwnd, |f: &mut Frame| (f.view, f.findbar, f.statusbar))
+    else {
         return;
     };
     let colors = settings::active_colors();
     settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
     view::set_colors(view, colors);
+    findbar::apply_theme(fb);
     statusbar::set_colors(sb, colors);
 }
 
@@ -193,9 +212,12 @@ pub fn force_close(hwnd: HWND) {
 }
 
 fn layout_children(hwnd: HWND) {
-    let Some((view, sb)) = with_state(hwnd, |f: &mut Frame| (f.view, f.statusbar)) else {
+    let Some((view, fb, sb)) =
+        with_state(hwnd, |f: &mut Frame| (f.view, f.findbar, f.statusbar))
+    else {
         return;
     };
+    let fb_h = findbar::height_px(fb);
     let show_sb = settings::current().show_status_bar;
     let sb_h = statusbar::height_px(hwnd, show_sb);
     unsafe {
@@ -203,11 +225,17 @@ fn layout_children(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut r);
         let w = (r.right - r.left).max(0);
         let h = (r.bottom - r.top).max(0);
-        let view_h = (h - sb_h).max(0);
-        let _ = MoveWindow(view, 0, 0, w, view_h, true);
+        if fb_h > 0 {
+            let _ = ShowWindow(fb, SW_SHOW);
+            let _ = MoveWindow(fb, 0, 0, w, fb_h, true);
+        } else {
+            let _ = ShowWindow(fb, SW_HIDE);
+        }
+        let view_h = (h - fb_h - sb_h).max(0);
+        let _ = MoveWindow(view, 0, fb_h, w, view_h, true);
         if show_sb && sb_h > 0 {
             let _ = ShowWindow(sb, SW_SHOW);
-            let _ = MoveWindow(sb, 0, view_h, w, sb_h, true);
+            let _ = MoveWindow(sb, 0, fb_h + view_h, w, sb_h, true);
         } else {
             let _ = ShowWindow(sb, SW_HIDE);
         }
@@ -244,7 +272,17 @@ fn command(hwnd: HWND, cmd: Command) {
         Command::ToggleMinimap => {
             settings::update(|s| s.show_minimap = !s.show_minimap);
         }
+        Command::Find => findbar::show_for_frame(hwnd, false),
+        Command::Replace => findbar::show_for_frame(hwnd, true),
+        Command::FindNext => {
+            let _ = findbar::find_next_for_frame(hwnd, false);
+        }
+        Command::FindPrevious => {
+            let _ = findbar::find_next_for_frame(hwnd, true);
+        }
+        Command::UseSelectionForFind => findbar::use_selection_for_frame(hwnd),
         Command::Grep => grep::open_for_frame(hwnd),
+        Command::GoToLine => findbar::open_goto(hwnd),
         Command::Close => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         },
@@ -298,6 +336,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let loading = view::is_loading(view);
                         let recent = file::recent_display_entries();
                         commands::update_file_menu(&menus, has_path, loading, &recent);
+                    }
+                    if popup == menus.search_menu {
+                        commands::update_search_menu(&menus, !findbar::shared_query().is_empty());
                     }
                     if popup == menus.view_menu
                         || popup == menus.lang_menu
@@ -375,6 +416,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                findbar::close_goto_for_frame(hwnd);
                 if let Some(view) = view_of(hwnd) {
                     view::mark_closing(view);
                 }

@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::commands;
 use crate::render::CellRenderer;
 use crate::util::log;
-use crate::{file, frame, grep, selftest, settings, shell, statusbar, view};
+use crate::{file, findbar, frame, grep, selftest, settings, shell, statusbar, view};
 
 pub struct Shared {
     pub d2d: ID2D1Factory,
@@ -161,6 +161,7 @@ fn start() -> Result<i32> {
         SHARED.with(|s| *s.borrow_mut() = Some(Shared { d2d, dw, dw2, renderer: CellRenderer.into() }));
         frame::register()?;
         view::register()?;
+        findbar::register()?;
         statusbar::register()?;
         grep::register()?;
         file::register_message_window()?;
@@ -194,6 +195,9 @@ fn start() -> Result<i32> {
                 continue;
             }
             if translate_accelerator(accel, &msg) {
+                continue;
+            }
+            if findbar::handle_dialog_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);

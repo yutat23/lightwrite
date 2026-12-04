@@ -412,6 +412,10 @@ fn open_menu(hwnd: HWND, item: Item, x: i32) {
     if view::is_loading(view_hwnd) {
         return;
     }
+    if item == Item::Position {
+        crate::findbar::open_goto(frame_hwnd);
+        return;
+    }
     let Some(f) = facts(view_hwnd) else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -483,7 +487,9 @@ pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
         return;
     }
     match item {
-        Item::Position => {}
+        Item::Position => {
+            crate::findbar::open_goto(frame_hwnd);
+        }
         Item::Language => {
             if let Some(lang) = commands::language_at(id) {
                 view::with_view(view_hwnd, |v| v.set_language(lang));

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection};
+use lightwrite_core::search::SearchOptions;
 use lightwrite_core::PieceTable;
 use lightwrite_editor::commands::ClipboardKind;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -32,7 +33,7 @@ use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
 use crate::util::{log, wide};
 use crate::view::View;
-use crate::{app, clipboard, file, frame, grep, statusbar, view};
+use crate::{app, clipboard, file, findbar, frame, grep, statusbar, view};
 
 struct Checks {
     failed: usize,
@@ -420,6 +421,7 @@ pub fn start() -> Result<()> {
     file_and_status_checks(hwnd, view, &mut c);
     file_review_fix_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
+    findbar_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
     dnd_checks(view, &mut c);
     shell_checks(&mut c);
@@ -1417,6 +1419,280 @@ fn pump_messages_once() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+fn wait_findbar_done(fb_hwnd: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while findbar::is_busy(fb_hwnd) && Instant::now() < deadline {
+        pump_messages_once();
+        findbar::drain_events(fb_hwnd);
+        if findbar::is_busy(fb_hwnd) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    findbar::drain_events(fb_hwnd);
+    !findbar::is_busy(fb_hwnd)
+}
+
+fn findbar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    let Some(fb) = frame::findbar_of(frame_hwnd) else {
+        c.check("findbar exists on frame", false);
+        return;
+    };
+
+    // 1. Visibility, replace mode expansion, layout height, and hiding.
+    c.check("findbar hidden initially", !findbar::is_visible(fb));
+    c.eq("hidden findbar height is 0", findbar::height_px(fb), 0);
+
+    view::with_view(view, |v| {
+        set_text(v, "Foo foo foobar FOO\nfoo\n");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state("", "", SearchOptions::default(), false);
+    findbar::show_for_frame(frame_hwnd, false);
+    c.check("findbar visible after show(false)", findbar::is_visible(fb));
+    c.check("replace row hidden in find mode", !findbar::shows_replace(fb));
+    let find_h = findbar::height_px(fb);
+    c.check("findbar height > 0 when visible", find_h > 0);
+    findbar::show_for_frame(frame_hwnd, true);
+    c.check("replace row visible after show(true)", findbar::shows_replace(fb));
+    let replace_h = findbar::height_px(fb);
+    c.check("replace bar taller than find bar", replace_h > find_h);
+
+    // 2. Literal search (case-insensitive), count, next/prev, and wrap-around.
+    findbar::set_shared_state("foo", "", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.eq("case-insensitive count", findbar::status_text(fb), "5 件".to_string());
+    view::with_view(view, |v| {
+        c.eq("find_matches collected", v.find_matches.len(), 5);
+        c.check("render with find highlights", v.render().is_ok());
+    });
+
+    c.check("find next 1", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("match 1 range", sel(v), vec![(0, 3)]));
+    c.eq("count after match 1", findbar::status_text(fb), "1 / 5".to_string());
+
+    c.check("find next 2", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("match 2 range", sel(v), vec![(4, 7)]));
+    c.eq("count after match 2", findbar::status_text(fb), "2 / 5".to_string());
+
+    c.check("find next 3", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("match 3 range", sel(v), vec![(8, 11)]));
+    c.check("find next 4", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("match 4 range", sel(v), vec![(15, 18)]));
+    c.check("find next 5", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("match 5 range", sel(v), vec![(19, 22)]));
+    c.eq("count after match 5", findbar::status_text(fb), "5 / 5".to_string());
+
+    // Forward wrap-around back to first match.
+    c.check("find next wraps around", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("wrapped forward range", sel(v), vec![(0, 3)]));
+    c.eq("count after forward wrap", findbar::status_text(fb), "1 / 5".to_string());
+
+    // Backward wrap-around to last match, then step back to 4th.
+    c.check("find prev wraps around", findbar::find_next_for_frame(frame_hwnd, true));
+    view::with_view(view, |v| c.eq("wrapped backward range", sel(v), vec![(19, 22)]));
+    c.eq("count after backward wrap", findbar::status_text(fb), "5 / 5".to_string());
+    c.check("find prev to 4th", findbar::find_next_for_frame(frame_hwnd, true));
+    view::with_view(view, |v| c.eq("prev 4th range", sel(v), vec![(15, 18)]));
+    c.eq("count after prev 4th", findbar::status_text(fb), "4 / 5".to_string());
+
+    // 3. Case-sensitive and whole-word options.
+    let opts_case = SearchOptions { regex: false, case_sensitive: true, whole_word: false };
+    findbar::set_shared_state("foo", "", opts_case, false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("case-sensitive find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.eq("case-sensitive count", findbar::status_text(fb), "3 件".to_string());
+
+    let opts_word = SearchOptions { regex: false, case_sensitive: false, whole_word: true };
+    findbar::set_shared_state("foo", "", opts_word, false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("whole-word find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    // Selection is still on "FOO" (15..18), which is match 3 of the 4 whole-word matches.
+    c.eq("whole-word count (skips foobar)", findbar::status_text(fb), "3 / 4".to_string());
+    view::with_view(view, |v| c.eq("whole-word matches count", v.find_matches.len(), 4));
+
+    let opts_both = SearchOptions { regex: false, case_sensitive: true, whole_word: true };
+    findbar::set_shared_state("foo", "", opts_both, false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("case+word find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.eq("case+word count", findbar::status_text(fb), "2 件".to_string());
+
+    // 4. Not found status.
+    findbar::set_shared_state("no_such_token", "", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("not-found find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.eq("not-found status", findbar::status_text(fb), "見つかりません".to_string());
+    c.check("find_next returns false when not found", !findbar::find_next_for_frame(frame_hwnd, false));
+
+    // 5. Regex error display.
+    let opts_regex = SearchOptions { regex: true, case_sensitive: false, whole_word: false };
+    findbar::set_shared_state("[unclosed", "", opts_regex, false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("regex error flagged", findbar::status_is_error(fb));
+    c.check("regex error starts with warning", findbar::status_text(fb).starts_with("⚠︎ "));
+    view::with_view(view, |v| c.check("regex error clears highlights", v.find_matches.is_empty()));
+
+    // 6. Single replace and undo.
+    view::with_view(view, |v| {
+        set_text(v, "cat dog cat");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state("cat", "fox", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("cat find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.check("select first cat", findbar::find_next_for_frame(frame_hwnd, false));
+    c.check("replace one cat", findbar::replace_one_for_frame(frame_hwnd));
+    view::with_view(view, |v| {
+        c.eq("text after replace one", text(v), "fox dog cat".to_string());
+        c.eq("replace one advances to next match", sel(v), vec![(8, 11)]);
+        v.command(Command::Undo);
+        c.eq("undo replace one", text(v), "cat dog cat".to_string());
+    });
+
+    // 7. Replace All with regex backreferences (numbered + named) and single-step undo.
+    view::with_view(view, |v| {
+        set_text(v, "2024-01-15 foo 2025-12-31 foo");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state(r"(?<y>\d{4})-(\d{2})-(\d{2})", "$3/$2/${y}", opts_regex, false);
+    c.check("start regex replace_all", findbar::replace_all_for_frame(frame_hwnd));
+    c.check("regex replace_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.eq("regex replace_all status", findbar::status_text(fb), "2 件置換しました".to_string());
+    view::with_view(view, |v| {
+        c.eq("regex replace_all text", text(v), "15/01/2024 foo 31/12/2025 foo".to_string());
+        v.command(Command::Undo);
+        c.eq("undo regex replace_all in one step", text(v), "2024-01-15 foo 2025-12-31 foo".to_string());
+    });
+
+    // 8. Escape sequences in regex replacement template (\t, \n, \$, \\).
+    view::with_view(view, |v| {
+        set_text(v, "a,b");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state(",", r"\t\n\$\\", opts_regex, false);
+    c.check("start escape replace_all", findbar::replace_all_for_frame(frame_hwnd));
+    c.check("escape replace_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq("escape replace_all text", text(v), "a\t\n$\\b".to_string());
+    });
+
+    // 9. Replace All within selection only.
+    view::with_view(view, |v| {
+        set_text(v, "aaa bbb aaa bbb aaa");
+        v.model.set_selections(vec![Selection::new(4, 15)]);
+    });
+    findbar::set_shared_state("aaa", "XXX", SearchOptions::default(), true);
+    c.check("start in-selection replace_all", findbar::replace_all_for_frame(frame_hwnd));
+    c.check("in-selection replace_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.eq("in-selection replace_all status", findbar::status_text(fb), "1 件置換しました".to_string());
+    view::with_view(view, |v| {
+        c.eq("in-selection replace_all text", text(v), "aaa bbb XXX bbb aaa".to_string());
+        v.command(Command::Undo);
+        c.eq("undo in-selection replace_all", text(v), "aaa bbb aaa bbb aaa".to_string());
+    });
+
+    // 10. Use Selection for Find (Ctrl+E), including regex escaping.
+    view::with_view(view, |v| {
+        set_text(v, "a+b(1) tail");
+        v.model.set_selections(vec![Selection::new(0, 6)]);
+    });
+    findbar::set_shared_state("", "", opts_regex, false);
+    findbar::use_selection_for_frame(frame_hwnd);
+    c.eq("use_selection escapes regex", findbar::shared_state().query, r"a\+b\(1\)".to_string());
+    findbar::set_shared_state("", "", SearchOptions::default(), false);
+    findbar::use_selection_for_frame(frame_hwnd);
+    c.eq("use_selection literal", findbar::shared_state().query, "a+b(1)".to_string());
+
+    // 11. Scrolling to an off-screen match.
+    view::with_view(view, |v| {
+        let mut doc = "line\n".repeat(180);
+        doc.push_str("NEEDLE_HERE\n");
+        doc.push_str(&"line\n".repeat(20));
+        set_text(v, &doc);
+        v.set_caret(0, false);
+        v.scroll_row = 0;
+        v.scroll_sub = 0.0;
+    });
+    findbar::set_shared_state("NEEDLE_HERE", "", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("scroll find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.check("find off-screen match", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| {
+        c.check("scrolled down to off-screen match", v.scroll_row > 50);
+        c.eq("selected off-screen match", v.selected_text(), "NEEDLE_HERE".to_string());
+    });
+
+    // 12. SharedFindState across two open windows.
+    if let Ok(frame2) = frame::open(None) {
+        if let (Some(view2), Some(fb2)) = (frame::view_of(frame2), frame::findbar_of(frame2)) {
+            view::with_view(view2, |v| {
+                set_text(v, "hello shared world");
+                v.set_caret(0, false);
+            });
+            findbar::set_find_edit_text(fb, "shared");
+            c.eq("edit box updates shared query", findbar::shared_state().query, "shared".to_string());
+            findbar::show_for_frame(frame2, false);
+            c.eq("second window syncs shared query", findbar::edit_texts(fb2).0, "shared".to_string());
+            c.check("second window find_next uses shared query", findbar::find_next_for_frame(frame2, false));
+            view::with_view(view2, |v| {
+                c.eq("second window selected shared match", sel(v), vec![(6, 12)]);
+            });
+            let _ = wait_findbar_done(fb2, Duration::from_secs(5));
+        } else {
+            c.check("second window has view and findbar", false);
+        }
+        frame::force_close(frame2);
+    } else {
+        c.check("open second frame for shared find check", false);
+    }
+
+    // Hide bar and confirm highlights are cleared and height returns to 0.
+    findbar::hide_for_frame(frame_hwnd);
+    c.check("findbar hidden after hide", !findbar::is_visible(fb));
+    c.eq("findbar height 0 after hide", findbar::height_px(fb), 0);
+    view::with_view(view, |v| c.check("hide clears find_matches", v.find_matches.is_empty()));
+
+    // 13. Go To Line (line, line:column with multibyte UTF-16 column, out-of-range, and dialog).
+    view::with_view(view, |v| {
+        // Line 1: "first" (0..5, LF at 5)
+        // Line 2: "あいうえお" (6..21, 3 bytes each, LF at 21)
+        // Line 3: "third line" (22..32, LF at 32)
+        // Line 4: "" (33..33)
+        set_text(v, "first\nあいうえお\nthird line\n");
+        v.set_caret(0, false);
+    });
+    c.check("goto 2:3", findbar::go_to_line_input(view, "2:3"));
+    view::with_view(view, |v| c.eq("goto 2:3 offset", v.head(), 12));
+
+    c.check("goto 3", findbar::go_to_line_input(view, "3"));
+    view::with_view(view, |v| c.eq("goto 3 offset", v.head(), 22));
+
+    c.check("goto out-of-range high clamps to end", findbar::go_to_line_input(view, "999"));
+    view::with_view(view, |v| c.eq("goto 999 offset", v.head(), 33));
+
+    c.check("goto out-of-range 0 clamps to start", findbar::go_to_line_input(view, "0"));
+    view::with_view(view, |v| c.eq("goto 0 offset", v.head(), 0));
+
+    c.check("goto negative clamps to start", findbar::go_to_line_input(view, "-5"));
+    view::with_view(view, |v| c.eq("goto -5 offset", v.head(), 0));
+
+    c.check("goto column past line end clamps", findbar::go_to_line_input(view, "1:999"));
+    view::with_view(view, |v| c.eq("goto 1:999 offset", v.head(), 5));
+
+    c.check("goto invalid input rejected", !findbar::go_to_line_input(view, "not-a-number"));
+    view::with_view(view, |v| c.eq("caret unchanged after invalid goto", v.head(), 5));
+
+    // Open Go To dialog via status bar Position item and submit "3:4".
+    statusbar::choose(frame_hwnd, statusbar::Item::Position, 0);
+    c.check("statusbar Position opens goto dialog", findbar::goto_hwnd().is_some());
+    c.check("goto dialog submits 3:4", findbar::submit_goto_text("3:4"));
+    c.check("goto dialog closed after submit", findbar::goto_hwnd().is_none());
+    view::with_view(view, |v| c.eq("goto dialog 3:4 offset", v.head(), 25));
+
+    // Reset shared state cleanly.
+    findbar::set_shared_state("", "", SearchOptions::default(), false);
 }
 
 fn wait_grep_done(grep_hwnd: HWND, timeout: Duration) -> bool {

@@ -4,6 +4,7 @@
 
 pub mod commands;
 pub mod document;
+pub mod find;
 pub mod goto;
 pub mod grep;
 pub mod layout;

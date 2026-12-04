@@ -25,6 +25,8 @@ mod edit;
 #[cfg(windows)]
 mod file;
 #[cfg(windows)]
+mod findbar;
+#[cfg(windows)]
 mod frame;
 #[cfg(windows)]
 mod grep;

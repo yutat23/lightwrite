@@ -55,7 +55,13 @@ pub enum Command {
     ToggleStatusBar,
     ToggleRuler,
     ToggleMinimap,
-    Grep = 400,
+    Find = 400,
+    Replace,
+    FindNext,
+    FindPrevious,
+    UseSelectionForFind,
+    Grep,
+    GoToLine,
 }
 
 impl Command {
@@ -161,7 +167,8 @@ pub struct Entry {
 }
 
 pub const MENUS: [&str; 4] = ["ファイル(&F)", "編集(&E)", "検索(&S)", "表示(&V)"];
-/// Index of the View menu in `MENUS`.
+/// Index of the Search and View menus in `MENUS`.
+const SEARCH_MENU: usize = 2;
 const VIEW_MENU: usize = 3;
 
 /// Commands shown in a submenu of their menu (the submenu goes where its first command is).
@@ -195,6 +202,8 @@ pub const SEPARATED: &[Command] = &[
     Command::DuplicateLine,
     Command::SortLines,
     Command::ToHalfWidth,
+    Command::Grep,
+    Command::GoToLine,
     Command::FontBigger,
 ];
 
@@ -274,10 +283,46 @@ pub const TABLE: &[Entry] = &[
         keys: &[Key { mods: C, vk: b'A' as u16, label: "Ctrl+A" }],
     },
     Entry {
-        menu: 2,
+        menu: SEARCH_MENU,
+        cmd: Command::Find,
+        title: "検索(&F)...",
+        keys: &[Key { mods: C, vk: b'F' as u16, label: "Ctrl+F" }],
+    },
+    Entry {
+        menu: SEARCH_MENU,
+        cmd: Command::Replace,
+        title: "置換(&R)...",
+        keys: &[Key { mods: C, vk: b'H' as u16, label: "Ctrl+H" }],
+    },
+    Entry {
+        menu: SEARCH_MENU,
+        cmd: Command::FindNext,
+        title: "次を検索(&N)",
+        keys: &[Key { mods: 0, vk: VK_F3.0, label: "F3" }],
+    },
+    Entry {
+        menu: SEARCH_MENU,
+        cmd: Command::FindPrevious,
+        title: "前を検索(&P)",
+        keys: &[Key { mods: S, vk: VK_F3.0, label: "Shift+F3" }],
+    },
+    Entry {
+        menu: SEARCH_MENU,
+        cmd: Command::UseSelectionForFind,
+        title: "選択文字列を検索に使う(&E)",
+        keys: &[Key { mods: C, vk: b'E' as u16, label: "Ctrl+E" }],
+    },
+    Entry {
+        menu: SEARCH_MENU,
         cmd: Command::Grep,
         title: "Grep(&G)...",
         keys: &[Key { mods: C | S, vk: b'F' as u16, label: "Ctrl+Shift+F" }],
+    },
+    Entry {
+        menu: SEARCH_MENU,
+        cmd: Command::GoToLine,
+        title: "指定行へ移動(&L)...",
+        keys: &[Key { mods: C, vk: b'G' as u16, label: "Ctrl+G" }],
     },
     Entry {
         menu: 3,
@@ -343,6 +388,7 @@ pub struct MenuHandles {
     pub file_menu: HMENU,
     pub recent_menu: HMENU,
     pub reopen_menu: HMENU,
+    pub search_menu: HMENU,
     pub view_menu: HMENU,
     pub lang_menu: HMENU,
     pub theme_menu: HMENU,
@@ -411,7 +457,8 @@ pub fn build_menu() -> Result<MenuHandles> {
         let file_label = wide(MENUS[0]);
         AppendMenuW(bar, MF_POPUP, file_menu.0 as usize, PCWSTR(file_label.as_ptr()))?;
 
-        // Edit and View menus from TABLE, with their submenus.
+        // Edit, Search and View menus from TABLE, with their submenus.
+        let mut search_menu = HMENU::default();
         let mut view_menu = HMENU::default();
         let lang_menu = CreatePopupMenu()?;
         let theme_menu = CreatePopupMenu()?;
@@ -438,6 +485,9 @@ pub fn build_menu() -> Result<MenuHandles> {
                     Some(_) => {}
                 }
             }
+            if i == SEARCH_MENU {
+                search_menu = popup;
+            }
             if i == VIEW_MENU {
                 // Syntax and Theme: filled when the menu opens (`update_view_menu`).
                 view_menu = popup;
@@ -451,7 +501,16 @@ pub fn build_menu() -> Result<MenuHandles> {
             AppendMenuW(bar, MF_POPUP, popup.0 as usize, PCWSTR(w.as_ptr()))?;
         }
 
-        Ok(MenuHandles { bar, file_menu, recent_menu, reopen_menu, view_menu, lang_menu, theme_menu })
+        Ok(MenuHandles {
+            bar,
+            file_menu,
+            recent_menu,
+            reopen_menu,
+            search_menu,
+            view_menu,
+            lang_menu,
+            theme_menu,
+        })
     }
 }
 
@@ -506,6 +565,15 @@ pub fn update_file_menu(handles: &MenuHandles, has_path: bool, loading: bool, re
             ID_RECENT_CLEAR as usize,
             PCWSTR(clear.as_ptr()),
         );
+    }
+}
+
+/// Enables or grays out Find Next / Find Previous depending on whether a search query is set.
+pub fn update_search_menu(handles: &MenuHandles, has_query: bool) {
+    let flag = MF_BYCOMMAND | if has_query { MF_ENABLED } else { MF_GRAYED };
+    unsafe {
+        let _ = EnableMenuItem(handles.search_menu, Command::FindNext as u32, flag);
+        let _ = EnableMenuItem(handles.search_menu, Command::FindPrevious as u32, flag);
     }
 }
 
