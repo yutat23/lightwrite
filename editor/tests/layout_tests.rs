@@ -91,10 +91,29 @@ fn overlay_is_drawn_in_its_line_only() {
     let m = model(&text());
     let w = Widths::new(false, None);
     let mut l = EditorLayout::new(LayoutParams::new(4, None, HALF), m.table(), &w);
-    l.set_overlay(Some(Overlay { line: 1, at: 1, bytes: "かな".as_bytes().to_vec() }));
+    l.set_overlay(Some(Overlay { line: 1, at: 1, bytes: "かな".as_bytes().to_vec() }), m.table(), &w);
     assert_eq!(l.entry(1, m.table(), &w).bytes, "bかなb".as_bytes());
-    l.set_overlay(None);
+    l.set_overlay(None, m.table(), &w);
     assert_eq!(l.entry(1, m.table(), &w).bytes, b"bb");
+}
+
+#[test]
+fn wrapped_rows_count_the_overlay() {
+    let m = model(&text());
+    let w = Widths::new(false, None);
+    let mut l = EditorLayout::new(wrap(40), m.table(), &w);
+    assert_eq!(l.total_rows(m.table()), 6);
+    // 39 columns of "b" push "bb" over the wrap width: line 1 takes 2 rows while it is shown.
+    l.set_overlay(Some(Overlay { line: 1, at: 1, bytes: vec![b'x'; 39] }), m.table(), &w);
+    assert_eq!(l.row_count(1), 2);
+    assert_eq!(l.total_rows(m.table()), 7);
+    assert_eq!(l.first_row(2), 5);
+    // Moving to another line gives the rows back.
+    l.set_overlay(Some(Overlay { line: 0, at: 0, bytes: vec![b'x'; 20] }), m.table(), &w);
+    assert_eq!(l.row_count(1), 1);
+    assert_eq!(l.row_count(0), 3);
+    l.set_overlay(None, m.table(), &w);
+    assert_eq!(l.total_rows(m.table()), 6);
 }
 
 #[test]

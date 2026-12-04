@@ -9,11 +9,14 @@ use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Input::Ime::{ATTR_INPUT, ATTR_TARGET_CONVERTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::Command;
 use crate::util::log;
+use crate::ime::CompUpdate;
+use crate::text::CELLS_PER_HALF;
 use crate::view::View;
 use crate::{app, clipboard, frame, view};
 
@@ -59,6 +62,63 @@ fn finish_measuring(v: &mut View) {
         }
         v.measure_tick();
     }
+}
+
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// Composition as the IME messages drive it (`ime::handle` reads them and calls these).
+fn ime_checks(v: &mut View, c: &mut Checks) {
+    v.command(Command::SelectAll);
+    v.insert_text("abc", EditKind::Other);
+    v.model.break_undo_coalescing();
+    // Starting over a selection deletes it as its own undo step.
+    v.model.set_selections(vec![Selection::new(1, 2)]);
+    v.composition(None, CompUpdate::Text(units("かな"), vec![ATTR_INPUT as u8; 2], 2));
+    c.eq("composition deletes the selection", text(v), "ac".to_string());
+    c.check("composition shown", v.comp.as_ref().is_some_and(|k| k.at == 1 && k.line == 0));
+    // The caret is drawn after the composition cursor ("a" and both characters, at the font's widths).
+    let kana = v.widths.cells('か' as u32) + v.widths.cells('な' as u32);
+    c.eq("caret in composition", v.visual_of(v.head()), (0, (CELLS_PER_HALF + kana) as f64));
+    // Cursor and clause changes alone keep the text.
+    v.composition(None, CompUpdate::Marks(Some(vec![ATTR_TARGET_CONVERTED as u8; 2]), Some(1)));
+    c.check("marks keep the text", v.comp.as_ref().is_some_and(|k| k.text == units("かな") && k.cursor == 1));
+    // Clicks inside the composition land at its start; after it, on the document's text.
+    c.eq("hit inside composition", v.offset_at(0, (2 * CELLS_PER_HALF) as f64), 1);
+    c.eq("hit after composition", v.offset_at(0, (CELLS_PER_HALF + kana) as f64), 1);
+    c.eq("hit past composition", v.offset_at(0, (2 * CELLS_PER_HALF + kana) as f64), 2);
+    c.check("render with composition", v.render().is_ok());
+    // Commit, then undo the commit and the deletion separately.
+    v.composition(Some(units("仮名")), CompUpdate::End);
+    c.eq("commit", text(v), "a仮名c".to_string());
+    c.check("composition ends with the commit", v.comp.is_none());
+    v.command(Command::Undo);
+    c.eq("undo the commit", text(v), "ac".to_string());
+    v.command(Command::Undo);
+    c.eq("undo the deletion", text(v), "abc".to_string());
+    // Canceling leaves the text alone.
+    v.set_caret(3, false);
+    v.composition(None, CompUpdate::Text(units("x"), Vec::new(), 1));
+    v.composition(None, CompUpdate::End);
+    c.check("cancel", v.comp.is_none() && text(v) == "abc");
+
+    // With wrapping, the composition's extra rows count everywhere.
+    v.command(Command::SelectAll);
+    v.insert_text(&format!("{}\nnext", "y".repeat(20)), EditKind::Other);
+    v.set_wrap(true);
+    finish_measuring(v);
+    let rows = v.total_rows();
+    let next_row = v.visual_of(21).0;
+    v.set_caret(20, false);
+    let cols = v.layout.params().wrap_columns.unwrap_or(0) / CELLS_PER_HALF;
+    v.composition(None, CompUpdate::Text(units(&"z".repeat(cols)), Vec::new(), cols));
+    c.eq("composition adds a row", v.total_rows(), rows + 1);
+    c.eq("next line moves down", v.visual_of(21).0, next_row + 1);
+    v.composition(None, CompUpdate::End);
+    c.eq("rows come back", v.total_rows(), rows);
+    v.set_wrap(false);
+    finish_measuring(v);
 }
 
 pub fn start() -> Result<()> {
@@ -164,6 +224,8 @@ pub fn start() -> Result<()> {
         v.insert_text("d", EditKind::Typing);
         v.command(Command::Undo);
         c.eq("undo after moving back", text(v), "abc".to_string());
+
+        ime_checks(v, &mut c);
 
         // Drawing (the window is shown) and scrolling far down.
         v.insert_text(&"line\n".repeat(5000), EditKind::Other);

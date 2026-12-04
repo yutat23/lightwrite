@@ -157,7 +157,8 @@ impl EditorLayout {
         }
         let layout = LineLayout::new(&bytes, self.params, |v| widths.cells(v));
         self.max_cells = self.max_cells.max(layout.total_cells());
-        if overlaid.is_none() && line < table.line_count() {
+        // The wrap index counts the rows as shown, the composition included.
+        if line < table.line_count() {
             if let Some(rows) = &mut self.rows {
                 if rows.row_count(line) != layout.row_count() {
                     rows.set_row_count(line, layout.row_count());
@@ -167,14 +168,20 @@ impl EditorLayout {
         Rc::new(LineEntry { layout, bytes })
     }
 
-    pub fn set_overlay(&mut self, overlay: Option<Overlay>) {
-        if let Some(o) = &self.overlay {
-            self.cache.remove(&o.line);
-        }
-        if let Some(o) = &overlay {
-            self.cache.remove(&o.line);
+    /// Shows `overlay` (IME text) in its line, or none. The wrap index follows: the line's rows
+    /// are counted with the overlay, and recounted without it when it goes.
+    pub fn set_overlay(&mut self, overlay: Option<Overlay>, table: &PieceTable, widths: &Widths) {
+        let old = self.overlay.take().map(|o| o.line);
+        let new = overlay.as_ref().map(|o| o.line);
+        for line in [old, new].into_iter().flatten() {
+            self.cache.remove(&line);
         }
         self.overlay = overlay;
+        for line in [old, new].into_iter().flatten() {
+            if line < table.line_count() {
+                let _ = self.entry(line, table, widths);
+            }
+        }
     }
 
     /// Updates the caches after a text change (`table` is the text after it).

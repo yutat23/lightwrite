@@ -396,7 +396,12 @@ impl View {
         let pos = self.layout.position(row, self.model.table());
         let e = self.entry(pos.line);
         let start = EditorLayout::row_start(&e, pos.sub);
-        let rel = self.layout.byte_at(&e, pos.sub, start.cell as f64 + x.max(0.0), &self.widths);
+        let mut rel = self.layout.byte_at(&e, pos.sub, start.cell as f64 + x.max(0.0), &self.widths);
+        // Bytes of the line as shown include the composition: map them back to the document.
+        if let Some(c) = self.comp.as_ref().filter(|c| c.line == pos.line) {
+            let len = utf8_len(&c.text);
+            rel = if rel <= c.at { rel } else if rel < c.at + len { c.at } else { rel - len };
+        }
         let table = self.model.table();
         table.line_start(pos.line) + rel.min(table.line_range(pos.line).len())
     }
@@ -885,6 +890,10 @@ impl View {
                     t.misc.SetColor(&color(SELECTION));
                     rt.FillRectangle(&rect(x0 + c0 as f32 * m.cell, r.y, x0 + c1 as f32 * m.cell + extra, r.y + lh), &t.misc);
                 }
+                let comp = self.comp.as_ref().filter(|c| c.line == r.line);
+                if let Some(c) = comp {
+                    self.draw_comp_marks(rt, &t.misc, r.entry.as_ref(), r.sub, c, x0, r.y, params, false);
+                }
                 // Text: only the visible cells of the row.
                 let (from, end) = if self.wrap {
                     (start, row_range.end)
@@ -910,10 +919,8 @@ impl View {
                     };
                     let _ = layout.Draw(Some(&ctx as *const DrawCtx as *const c_void), &sh.renderer, ctx.origin_x, r.y);
                 }
-                if let Some(c) = &self.comp {
-                    if c.line == r.line {
-                        self.draw_comp_marks(rt, &t.misc, r.entry.as_ref(), r.sub, c, x0, r.y, params);
-                    }
+                if let Some(c) = comp {
+                    self.draw_comp_marks(rt, &t.misc, r.entry.as_ref(), r.sub, c, x0, r.y, params, true);
                 }
             }
             // Caret.

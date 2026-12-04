@@ -29,38 +29,72 @@ pub(crate) struct Comp {
     pub(crate) at: usize,
 }
 
-impl View {
+/// What a `WM_IME_COMPOSITION` changes in the composition.
+pub(crate) enum CompUpdate {
+    /// New text (`GCS_COMPSTR`): text, clause attributes, cursor. Empty text ends the composition.
+    Text(Vec<u16>, Vec<u8>, usize),
+    /// Only the cursor or the clause attributes changed (the text stays).
+    Marks(Option<Vec<u8>>, Option<usize>),
+    /// The composition ended (committed or canceled).
+    End,
+}
 
-    pub(crate) fn composition(&mut self, result: Option<Vec<u16>>, comp: Option<(Vec<u16>, Vec<u8>, usize)>, has_comp: bool) {
+impl View {
+    /// Applies a composition notification: the committed result first, then the composition.
+    pub(crate) fn composition(&mut self, result: Option<Vec<u16>>, update: CompUpdate) {
         if let Some(r) = result {
             self.set_comp(None);
             if !r.is_empty() {
                 self.insert_text(&String::from_utf16_lossy(&r), EditKind::Typing);
             }
         }
-        if has_comp {
-            let comp = comp.filter(|(t, _, _)| !t.is_empty());
-            match comp {
-                Some((text, attrs, cursor)) => {
-                    let table = self.model.table();
-                    let head = self.head();
-                    let line = table.line_at(head);
-                    let at = head - table.line_start(line);
-                    self.set_comp(Some(Comp { cursor: cursor.min(text.len()), text, attrs, line, at }));
+        match update {
+            CompUpdate::Text(text, attrs, cursor) if !text.is_empty() => {
+                if self.comp.is_none() {
+                    self.start_composition();
                 }
-                None => self.set_comp(None),
+                let (line, at) = match &self.comp {
+                    Some(c) => (c.line, c.at),
+                    None => {
+                        let table = self.model.table();
+                        let head = self.head();
+                        let line = table.line_at(head);
+                        (line, head - table.line_start(line))
+                    }
+                };
+                self.set_comp(Some(Comp { cursor: cursor.min(text.len()), text, attrs, line, at }));
             }
-        } else if self.comp.is_some() && !has_comp {
-            self.set_comp(None);
+            CompUpdate::Text(..) | CompUpdate::End => self.set_comp(None),
+            CompUpdate::Marks(attrs, cursor) => {
+                if let Some(mut c) = self.comp.take() {
+                    if let Some(a) = attrs {
+                        c.attrs = a;
+                    }
+                    if let Some(k) = cursor {
+                        c.cursor = k.min(c.text.len());
+                    }
+                    self.set_comp(Some(c));
+                }
+            }
         }
         self.scroll_to_caret();
         self.invalidate();
     }
 
+    /// A composition starting over selected text deletes it first, as its own undo step (as on
+    /// the Mac), so undoing the committed text leaves the deletion.
+    fn start_composition(&mut self) {
+        if self.model.selections().iter().any(|s| !s.is_empty()) {
+            self.insert_text("", EditKind::Other);
+        }
+        self.model.break_undo_coalescing();
+    }
+
     pub(crate) fn set_comp(&mut self, comp: Option<Comp>) {
         let overlay = comp.as_ref().map(|c| Overlay { line: c.line, at: c.at, bytes: String::from_utf16_lossy(&c.text).into_bytes() });
-        self.layout.set_overlay(overlay);
+        self.layout.set_overlay(overlay, self.model.table(), &self.widths);
         self.comp = comp;
+        self.scrollbars_changed = true;
     }
 
     /// Caret (or `unit` of the composition) in client pixels: top-left and line height.
@@ -80,6 +114,10 @@ impl View {
         let s = self.scale();
         let y = TOP_INSET + (row as f64 - self.scroll_row as f64) as f32 * m.line_height - self.scroll_sub;
         let x = self.origin_x() + x as f32 * m.cell;
+        // A caret scrolled out of view keeps the IME windows at the nearest edge of the text.
+        let (w, h) = self.client_size();
+        let x = x.clamp(self.gutter_width(), w.max(self.gutter_width()));
+        let y = y.clamp(0.0, (h - m.line_height).max(0.0));
         (POINT { x: (x * s) as i32, y: (y * s) as i32 }, (m.line_height * s) as i32)
     }
 
@@ -92,9 +130,10 @@ impl View {
         (pt, RECT { left: pt.x, top: pt.y, right: pt.x + 1, bottom: pt.y + lh })
     }
 
-    /// Target-clause background and clause underlines of the composition (parts on row `sub`).
+    /// Composition marks on row `sub`: the target-clause background (drawn before the text) or the
+    /// clause underlines (`underlines`, drawn after it).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_comp_marks(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, e: &LineEntry, sub: usize, c: &Comp, x0: f32, y: f32, params: LayoutParams) {
+    pub(crate) fn draw_comp_marks(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, e: &LineEntry, sub: usize, c: &Comp, x0: f32, y: f32, params: LayoutParams, underlines: bool) {
         let m = self.m();
         let lh = m.line_height;
         let walker = CellWalker::with_params(&e.bytes, params, |v| self.widths.cells(v));
@@ -116,13 +155,16 @@ impl View {
                 let (x_a, x_b) = (x0 + c0 as f32 * m.cell, x0 + c1 as f32 * m.cell);
                 let target = a == ATTR_TARGET_CONVERTED as u8 || a == ATTR_TARGET_NOTCONVERTED as u8;
                 unsafe {
-                    if a == ATTR_TARGET_CONVERTED as u8 {
-                        brush.SetColor(&color(TARGET_CLAUSE));
-                        rt.FillRectangle(&rect(x_a, y + 1.0, x_b, y + lh - 1.0), brush);
+                    if !underlines {
+                        if a == ATTR_TARGET_CONVERTED as u8 {
+                            brush.SetColor(&color(TARGET_CLAUSE));
+                            rt.FillRectangle(&rect(x_a, y + 1.0, x_b, y + lh - 1.0), brush);
+                        }
+                    } else {
+                        brush.SetColor(&color(FG));
+                        let th = if target { 2.0 } else { 1.0 };
+                        rt.FillRectangle(&rect(x_a + 1.0, y + lh - th - 1.0, x_b - 1.0, y + lh - 1.0), brush);
                     }
-                    brush.SetColor(&color(FG));
-                    let th = if target { 2.0 } else { 1.0 };
-                    rt.FillRectangle(&rect(x_a + 1.0, y + lh - th - 1.0, x_b - 1.0, y + lh - 1.0), brush);
                 }
             }
             k = end;
@@ -171,14 +213,25 @@ pub(crate) fn update_ime_windows(hwnd: HWND) {
 }
 
 /// Commits the composition (it arrives as a result through WM_IME_COMPOSITION, synchronously).
+/// If the IME does not commit, the composition is canceled, so nothing stays overlaid on the text
+/// (a click is hit-tested afterwards).
 pub fn complete_composition(hwnd: HWND) {
     unsafe {
         let himc = ImmGetContext(hwnd);
         if !himc.is_invalid() {
             let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            if has_comp(hwnd) {
+                let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            }
             let _ = ImmReleaseContext(hwnd, himc);
         }
     }
+    with_state(hwnd, |v: &mut View| {
+        if v.comp.is_some() {
+            v.set_comp(None);
+            v.invalidate();
+        }
+    });
 }
 
 pub(crate) fn has_comp(hwnd: HWND) -> bool {
@@ -204,28 +257,32 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let flags = lparam.0 as u32;
             let himc = ImmGetContext(hwnd);
             let result = (flags & GCS_RESULTSTR.0 != 0).then(|| read_comp_string(himc, GCS_RESULTSTR));
-            let has = flags & GCS_COMPSTR.0 != 0;
-            let comp = has.then(|| {
+            let attrs = (flags & GCS_COMPATTR.0 != 0).then(|| read_comp_attrs(himc));
+            let cursor =
+                (flags & GCS_CURSORPOS.0 != 0).then(|| ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0).max(0) as usize);
+            let update = if flags & GCS_COMPSTR.0 != 0 {
                 let text = read_comp_string(himc, GCS_COMPSTR);
-                let attrs = if flags & GCS_COMPATTR.0 != 0 { read_comp_attrs(himc) } else { Vec::new() };
-                let cursor = if flags & GCS_CURSORPOS.0 != 0 {
-                    ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0).max(0) as usize
-                } else {
-                    text.len()
-                };
-                (text, attrs, cursor)
-            });
+                let cursor = cursor.unwrap_or(text.len());
+                CompUpdate::Text(text, attrs.unwrap_or_default(), cursor)
+            } else if result.is_none() && (attrs.is_some() || cursor.is_some()) {
+                CompUpdate::Marks(attrs, cursor)
+            } else {
+                // A result without new text, or no flags at all (canceled).
+                CompUpdate::End
+            };
             let _ = ImmReleaseContext(hwnd, himc);
             // A notification can carry the result and the next composition: the result comes first.
-            with_state(hwnd, |v: &mut View| v.composition(result, comp, has));
+            with_state(hwnd, |v: &mut View| v.composition(result, update));
             update_ime_windows(hwnd);
             LRESULT(0)
         }
         WM_IME_ENDCOMPOSITION => {
             app::set_composing(false);
             with_state(hwnd, |v: &mut View| {
-                v.set_comp(None);
-                v.invalidate();
+                if v.comp.is_some() {
+                    v.set_comp(None);
+                    v.invalidate();
+                }
             });
             LRESULT(0)
         }
