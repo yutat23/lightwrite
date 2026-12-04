@@ -72,6 +72,8 @@ pub struct View {
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) load_req_id: u64,
     pub(crate) loading: bool,
+    /// Where dragged text would be dropped (drawn as a caret while a drag is over the window).
+    pub(crate) drop_caret: Option<usize>,
     pub model: TextModel,
     pub path: Option<PathBuf>,
     pub doc: DocumentState,
@@ -182,6 +184,7 @@ fn create_inner(
         )?;
         let view = View::new(hwnd, doc_id, initial)?;
         set_state(hwnd, view);
+        crate::dnd::register(hwnd);
         finish(hwnd);
         Ok(hwnd)
     }
@@ -441,6 +444,7 @@ impl View {
             alive: Arc::new(AtomicBool::new(true)),
             load_req_id: 0,
             loading: false,
+            drop_caret: None,
             model,
             path: None,
             doc,
@@ -1161,6 +1165,7 @@ impl View {
         }
         let (first_line, last_line) = (rows.first().map_or(0, |r| r.line), rows.last().map_or(0, |r| r.line));
         let carets = self.visible_carets(first_line, last_line);
+        let drop_caret = self.drop_caret.map(|o| self.visual_of(o.min(self.model.table().len())));
         let disp = self.display;
         // Tokens of each visible line (once per line, not per wrapped row).
         let mut token_lines: Vec<(usize, Rc<LineEntry>)> = Vec::new();
@@ -1349,6 +1354,14 @@ impl View {
                         rt.FillRectangle(&rect(left, cy, left + cw, cy + lh), &t.misc);
                     }
                 }
+            }
+            // Where a drag would drop its text: always shown, at least 2 DIPs wide.
+            if let Some((row, x)) = drop_caret {
+                t.misc.SetColor(&colors.caret);
+                let cw = disp.caret_width.max(2.0);
+                let cy = top_inset + (row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
+                let left = (((origin_x + x * cellw) as f32) - cw / 2.0).round();
+                rt.FillRectangle(&rect(left, cy, left + cw, cy + lh), &t.misc);
             }
             rt.PopAxisAlignedClip();
 
@@ -1557,6 +1570,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 ime::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
             }
             WM_NCDESTROY => {
+                crate::dnd::revoke(hwnd);
                 let _ = take_state::<View>(hwnd);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }

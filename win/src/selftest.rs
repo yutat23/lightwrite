@@ -415,6 +415,7 @@ pub fn start() -> Result<()> {
     file_and_status_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
+    dnd_checks(view, &mut c);
     shell_checks(&mut c);
     manifest_checks(&mut c);
 
@@ -1263,4 +1264,81 @@ fn manifest_checks(c: &mut Checks) {
     };
     c.check(&format!("common controls 6 ({path})"), path.to_ascii_lowercase().contains("winsxs"));
     c.check("app icon", !crate::util::app_icon().is_invalid());
+}
+
+/// Text drag and drop: the editor's side directly, and a drop through the OLE drop target.
+fn dnd_checks(view: HWND, c: &mut Checks) {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+
+    // A click on the selection without dragging puts the caret there.
+    let pt = view::with_view(view, |v| {
+        set_text(v, "alpha beta\ngamma");
+        v.scroll_row = 0;
+        v.scroll_x = 0.0;
+        v.set_selections(vec![Selection::new(6, 10)]);
+        point_of(v, 7)
+    })
+    .unwrap();
+    send_mouse(view, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, pt);
+    send_mouse(view, WM_LBUTTONUP, 0, pt);
+    view::with_view(view, |v| c.eq("click on the selection", sel(v), vec![(7, 7)]));
+
+    view::with_view(view, |v| {
+        // Moving within the document is one edit, and the moved text stays selected.
+        set_text(v, "alpha beta\ngamma");
+        let end = point_of(v, 16);
+        c.check("move the text", v.move_ranges(std::slice::from_ref(&(0..6)), "alpha ", end.0 + 50, end.1));
+        c.eq("moved text", text(v), "beta\ngammaalpha ".to_string());
+        c.eq("moved text selected", sel(v), vec![(10, 16)]);
+        v.command(Command::Undo);
+        c.eq("undo the move", text(v), "alpha beta\ngamma".to_string());
+        // Backwards, from two selections.
+        let start = point_of(v, 0);
+        c.check("move two ranges back", v.move_ranges(&[6..10, 11..16], "beta\ngamma", start.0 - 5, start.1));
+        c.eq("moved back", text(v), "beta\ngammaalpha \n".to_string());
+        c.eq("moved back selected", sel(v), vec![(0, 10)]);
+        // Onto itself: nothing happens.
+        set_text(v, "alpha beta");
+        let inside = point_of(v, 2);
+        c.check("drop on itself", !v.move_ranges(std::slice::from_ref(&(0..5)), "alpha", inside.0, inside.1));
+        c.eq("drop on itself keeps the text", text(v), "alpha beta".to_string());
+        // What a move to another place leaves behind.
+        v.delete_ranges(&[6..10, 0..1]);
+        c.eq("moved away", text(v), "lpha ".to_string());
+    });
+
+    // Through OLE: text from another program goes in where it is dropped, with LF line breaks.
+    let mut pt = view::with_view(view, |v| {
+        set_text(v, "one two");
+        let p = point_of(v, 4);
+        POINT { x: p.0, y: p.1 }
+    })
+    .unwrap();
+    unsafe {
+        let _ = ClientToScreen(view, &mut pt);
+    }
+    let pt = POINTL { x: pt.x, y: pt.y };
+    let data = crate::dnd::data_object("x\ny ");
+    c.check("drag data", data.is_some());
+    if let Some(data) = data {
+        let target = crate::dnd::target(view);
+        let mut effect: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        unsafe {
+            let _ = target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect);
+        }
+        c.eq("drag enter moves", effect, DROPEFFECT_MOVE);
+        view::with_view(view, |v| c.eq("drop caret", v.drop_caret, Some(4)));
+        let mut effect: DROPEFFECT = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        unsafe {
+            let _ = target.Drop(&data, MODIFIERKEYS_FLAGS(MK_CONTROL.0), pt, &mut effect);
+        }
+        c.eq("ctrl+drop copies", effect, DROPEFFECT_COPY);
+        view::with_view(view, |v| {
+            c.eq("dropped text", text(v), "one x\ny two".to_string());
+            c.eq("dropped text selected", sel(v), vec![(4, 8)]);
+            c.eq("no drop caret after the drop", v.drop_caret, None);
+        });
+    }
 }

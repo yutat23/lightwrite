@@ -19,6 +19,8 @@ mod commands;
 #[cfg(windows)]
 mod decor;
 #[cfg(windows)]
+mod dnd;
+#[cfg(windows)]
 mod edit;
 #[cfg(windows)]
 mod file;

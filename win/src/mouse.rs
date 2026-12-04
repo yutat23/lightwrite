@@ -92,7 +92,7 @@ impl View {
         (pos.line, (start.cell as f64 + cells).max(0.0))
     }
 
-    fn mouse_down(&mut self, px: i32, py: i32, flags: usize, clicks: u8) {
+    pub(crate) fn mouse_down(&mut self, px: i32, py: i32, flags: usize, clicks: u8) {
         let shift = flags & MK_SHIFT.0 as usize != 0;
         let ctrl = flags & MK_CONTROL.0 as usize != 0;
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
@@ -266,7 +266,7 @@ impl View {
         true
     }
 
-    fn mouse_up(&mut self) {
+    pub(crate) fn mouse_up(&mut self) {
         self.mouse.cancel();
         self.mouse.timer_on = false;
     }
@@ -308,6 +308,11 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                     complete_composition(hwnd);
                 }
                 let clicks = click_count(hwnd, msg, wparam.0, px, py);
+                // A press on the selection may start dragging it.
+                if clicks == 1 && crate::dnd::press(hwnd, px, py, wparam.0) {
+                    update_ime_windows(hwnd);
+                    return Some(LRESULT(0));
+                }
                 with_state(hwnd, |v: &mut View| v.mouse_down(px, py, wparam.0, clicks));
                 SetCapture(hwnd);
                 update_ime_windows(hwnd);

@@ -8,7 +8,7 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::Com::*;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -129,7 +129,8 @@ fn start() -> Result<i32> {
             return Ok(0);
         };
 
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // OLE (not just COM): drag and drop needs it.
+        OleInitialize(None)?;
         if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
             // The checks change settings and recent files: keep them away from the user's own.
             let dir =
@@ -180,7 +181,7 @@ fn start() -> Result<i32> {
         // after Direct2D and DirectWrite may have been unloaded.
         SHARED.with(|s| s.borrow_mut().take());
         log("exit");
-        CoUninitialize();
+        OleUninitialize();
         if !instance_mutex.is_invalid() {
             let _ = CloseHandle(instance_mutex);
         }
