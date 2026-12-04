@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::Command;
-use crate::file::{LoadedDocument, MutexAcquire, COPYDATA_OPEN_FILES};
+use crate::file::{LoadedDocument, MutexAcquire, COPYDATA_GREP_FOLDER, COPYDATA_OPEN_FILES};
 use crate::grep::{TestFormValues, TestResultRow};
 use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
@@ -424,6 +424,7 @@ pub fn start() -> Result<()> {
     dnd_checks(view, &mut c);
     shell_checks(&mut c);
     manifest_checks(&mut c);
+    grep_request_checks(&mut c);
     let final_frame = last_window_copydata_check(hwnd, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
@@ -1903,4 +1904,26 @@ fn dnd_checks(view: HWND, c: &mut Checks) {
             c.eq("no drop caret after the drop", v.drop_caret, None);
         });
     }
+}
+
+/// `--grep <folder>` handed over by a second instance opens the Grep window on that folder.
+fn grep_request_checks(c: &mut Checks) {
+    let send = |paths: &[PathBuf]| {
+        let payload = file::encode_paths_payload(paths).unwrap_or_default();
+        let cds = COPYDATASTRUCT { dwData: COPYDATA_GREP_FOLDER, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
+        unsafe { SendMessageW(file::message_window(), WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&cds as *const _ as isize))).0 }
+    };
+    let dir = file::resolve_absolute_path(&std::env::temp_dir().join(format!("lw-selftest-grepreq-{}", std::process::id())));
+    let _ = fs::create_dir_all(&dir);
+    c.eq("grep request with two folders refused", send(&[dir.clone(), dir.clone()]), 0);
+    c.eq("grep request acknowledged", send(std::slice::from_ref(&dir)), 1);
+    pump_messages_once();
+    c.check("grep request opens the Grep window", grep::is_open());
+    if let Ok(hwnd) = grep::open_window(None, None) {
+        let folder = grep::get_form_values(hwnd).map(|v| v.folder).unwrap_or_default();
+        c.eq("grep request folder", PathBuf::from(&folder), PathBuf::from(file::display_path(&dir)));
+    }
+    grep::shutdown();
+    c.check("grep window closed", !grep::is_open());
+    let _ = fs::remove_dir_all(&dir);
 }

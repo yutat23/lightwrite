@@ -83,7 +83,8 @@ pub fn window_closed(hwnd: HWND) {
 
 pub fn quit_if_no_windows() {
     let left = FRAMES.with(|f| f.borrow().len());
-    if left == 0 && !file::has_pending_open_requests() {
+    // The Grep window keeps the program running by itself (it may have been opened from Explorer).
+    if left == 0 && !grep::is_open() && !file::has_pending_open_requests() && !is_shutting_down() {
         SHUTTING_DOWN.with(|s| s.set(true));
         grep::shutdown();
         unsafe { PostQuitMessage(EXIT_CODE.with(|c| c.get())) };
@@ -131,13 +132,13 @@ fn start() -> Result<i32> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        match shell::parse_cli(&args) {
+        let request = match shell::parse_cli(&args) {
             Some(shell::Cli::Register { quiet }) => return Ok(shell::run_registration(true, quiet)),
             Some(shell::Cli::Unregister { quiet }) => return Ok(shell::run_registration(false, quiet)),
-            _ => {}
-        }
-        let paths = file::resolve_cli_paths(args);
-        let Some(mut instance_guard) = file::acquire_single_instance_or_forward(&paths) else {
+            Some(shell::Cli::Grep(folder)) => file::Request::Grep(file::resolve_absolute_path(&folder)),
+            None => file::Request::Open(file::resolve_cli_paths(args)),
+        };
+        let Some(mut instance_guard) = file::acquire_single_instance_or_forward(&request) else {
             return Ok(0);
         };
 
@@ -169,11 +170,20 @@ fn start() -> Result<i32> {
             selftest::start()?;
         } else if let Ok(path) = std::env::var("LIGHTWRITE_BENCH_FILE") {
             selftest::start_bench(file::resolve_absolute_path(&PathBuf::from(path)))?;
-        } else if paths.is_empty() {
-            frame::open(None)?;
         } else {
-            for p in paths {
-                file::open_path_in_app(None, p)?;
+            match request {
+                // 「LightWriteでGrep」 from Explorer: only the Grep window.
+                file::Request::Grep(folder) => {
+                    grep::open_window(Some(folder), None)?;
+                }
+                file::Request::Open(paths) if paths.is_empty() => {
+                    frame::open(None)?;
+                }
+                file::Request::Open(paths) => {
+                    for p in paths {
+                        file::open_path_in_app(None, p)?;
+                    }
+                }
             }
         }
 

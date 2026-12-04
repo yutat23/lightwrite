@@ -39,6 +39,17 @@ use crate::{app, frame, settings, view};
 pub const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 pub const WM_APP_OPEN_PATHS: u32 = WM_APP + 2;
 pub const COPYDATA_OPEN_FILES: usize = 0x4C57_4F50; // "LWOP"
+/// `--grep <folder>` handed to the running instance: the payload holds the one folder.
+pub const COPYDATA_GREP_FOLDER: usize = 0x4C57_4752; // "LWGR"
+
+/// What a second instance hands to the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Open these files (none: bring a window to the front, or open an empty one).
+    Open(Vec<PathBuf>),
+    /// Open the Grep window on this folder.
+    Grep(PathBuf),
+}
 
 /// Upper bound on `WM_COPYDATA` payload bytes (4 MiB) to reject malformed or abusive payloads.
 const MAX_COPYDATA_BYTES: usize = 4 * 1024 * 1024;
@@ -88,7 +99,7 @@ static QUEUED_LOAD_RESULTS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static RECENT: RefCell<RecentFiles> = RefCell::new(RecentFiles::new());
     /// Each entry is one `WM_COPYDATA` open request (empty `Vec` means activate / open a window).
-    static QUEUED_OPEN_REQUESTS: RefCell<Vec<Vec<PathBuf>>> = const { RefCell::new(Vec::new()) };
+    static QUEUED_OPEN_REQUESTS: RefCell<Vec<Request>> = const { RefCell::new(Vec::new()) };
 }
 
 fn load_channel() -> &'static LoadChannel {
@@ -1157,8 +1168,12 @@ fn find_primary_message_window() -> Option<HWND> {
     }
 }
 
-fn forward_paths_to_window(target: HWND, paths: &[PathBuf]) -> bool {
-    let Some(payload) = encode_paths_payload(paths) else {
+fn forward_paths_to_window(target: HWND, request: &Request) -> bool {
+    let (kind, payload) = match request {
+        Request::Open(paths) => (COPYDATA_OPEN_FILES, encode_paths_payload(paths)),
+        Request::Grep(folder) => (COPYDATA_GREP_FOLDER, encode_paths_payload(std::slice::from_ref(folder))),
+    };
+    let Some(payload) = payload else {
         log("WM_COPYDATA handoff skipped: paths payload could not be encoded");
         return false;
     };
@@ -1169,7 +1184,7 @@ fn forward_paths_to_window(target: HWND, paths: &[PathBuf]) -> bool {
             let _ = AllowSetForegroundWindow(pid);
         }
         let cds = COPYDATASTRUCT {
-            dwData: COPYDATA_OPEN_FILES,
+            dwData: kind,
             cbData: payload.len() as u32,
             lpData: if payload.is_empty() {
                 std::ptr::null_mut()
@@ -1198,7 +1213,7 @@ fn forward_paths_to_window(target: HWND, paths: &[PathBuf]) -> bool {
 /// Checks if another LightWrite instance owns the single-instance mutex. If so, forwards `paths`
 /// via `WM_COPYDATA` to its `HWND_MESSAGE` window and returns `None` (caller should exit 0).
 /// If handoff fails (timeout or access denied), opens in this process as a fallback.
-pub fn acquire_single_instance_or_forward(paths: &[PathBuf]) -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance_or_forward(request: &Request) -> Option<SingleInstanceGuard> {
     if is_automated_run() {
         return Some(SingleInstanceGuard::unowned());
     }
@@ -1220,7 +1235,7 @@ pub fn acquire_single_instance_or_forward(paths: &[PathBuf]) -> Option<SingleIns
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             if let Some(hwnd) = target {
-                if forward_paths_to_window(hwnd, paths) {
+                if forward_paths_to_window(hwnd, request) {
                     unsafe {
                         let _ = CloseHandle(mutex);
                     }
@@ -1243,7 +1258,7 @@ pub fn acquire_single_instance_or_forward(paths: &[PathBuf]) -> Option<SingleIns
         MutexAcquire::Failed(err) => {
             log(&format!("single-instance mutex failed: {err}"));
             if let Some(hwnd) = find_primary_message_window() {
-                if forward_paths_to_window(hwnd, paths) {
+                if forward_paths_to_window(hwnd, request) {
                     return None;
                 }
             }
@@ -1335,14 +1350,16 @@ pub fn receive_copydata(msg_hwnd: HWND, lparam: LPARAM) -> bool {
         return false;
     }
     let cds = unsafe { &*ptr };
-    if cds.dwData != COPYDATA_OPEN_FILES {
-        return false;
-    }
     let Some(paths) = decode_paths_payload(cds.cbData, cds.lpData) else {
         log("WM_COPYDATA rejected: malformed payload");
         return false;
     };
-    QUEUED_OPEN_REQUESTS.with(|q| q.borrow_mut().push(paths));
+    let request = match cds.dwData {
+        COPYDATA_OPEN_FILES => Request::Open(paths),
+        COPYDATA_GREP_FOLDER if paths.len() == 1 => Request::Grep(paths.into_iter().next().unwrap()),
+        _ => return false,
+    };
+    QUEUED_OPEN_REQUESTS.with(|q| q.borrow_mut().push(request));
     let posted = unsafe { PostMessageW(Some(msg_hwnd), WM_APP_OPEN_PATHS, WPARAM(0), LPARAM(0)) };
     if let Err(e) = posted {
         QUEUED_OPEN_REQUESTS.with(|q| {
@@ -1356,7 +1373,14 @@ pub fn receive_copydata(msg_hwnd: HWND, lparam: LPARAM) -> bool {
 
 pub fn process_queued_open_requests() {
     let requests = QUEUED_OPEN_REQUESTS.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    for paths in requests {
+    for request in requests {
+        let paths = match request {
+            Request::Open(paths) => paths,
+            Request::Grep(folder) => {
+                let _ = crate::grep::open_window(Some(folder), None);
+                continue;
+            }
+        };
         if paths.is_empty() {
             if let Some(target) = app::open_frames().last().copied() {
                 bring_frame_to_front(target);

@@ -460,6 +460,12 @@ pub fn open_window(folder: Option<PathBuf>, pattern: Option<String>) -> Result<H
     Ok(hwnd)
 }
 
+/// Whether the Grep window is open.
+pub fn is_open() -> bool {
+    let hwnd = GREP_HWND.with(|h| h.get());
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
 /// Cancels any active search and destroys the Grep window if open (called on app exit).
 pub fn shutdown() {
     PENDING_JUMPS.with(|m| m.borrow_mut().clear());
@@ -1777,7 +1783,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_NCDESTROY => {
                 let _ = take_state::<GrepWindow>(hwnd);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                let r = DefWindowProcW(hwnd, msg, wparam, lparam);
+                // The last window: quit (the editor windows may all be closed already).
+                app::quit_if_no_windows();
+                r
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
