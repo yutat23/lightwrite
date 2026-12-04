@@ -49,6 +49,12 @@
 // A cancellation flag (opaque, shareable). Free with `lw_cancel_free`.
 typedef struct LWCancel LWCancel;
 
+// Per-document line-state cache and tokenizer. Use from one thread at a time.
+typedef struct LWHighlighter LWHighlighter;
+
+// A compiled language (shared, immutable).
+typedef struct LWLanguage LWLanguage;
+
 // Matching state for one thread (opaque). Free with `lw_matcher_free`.
 typedef struct LWMatcher LWMatcher;
 
@@ -145,6 +151,17 @@ typedef void (*LWRangesCallback)(void *ctx, const struct LWRange *ranges, size_t
 
 // Receives the fraction of the work done (0…1).
 typedef void (*LWProgressCallback)(void *ctx, double fraction);
+
+// A token of one line: byte offsets from the line start, and the index of its type in
+// `TokenType` declaration order (Swift `TokenType.allCases`).
+typedef struct LWToken {
+  size_t start;
+  size_t end;
+  uint8_t token_type;
+} LWToken;
+
+// Receives all tokens of one line, lent for the duration of the call.
+typedef void (*LWTokensCallback)(void *ctx, const struct LWToken *tokens, size_t count);
 
 // Sizes of a table.
 typedef struct LWTableInfo {
@@ -506,6 +523,100 @@ LWStatus lw_replace_all(const struct LWRegex *r,
                         LWProgressCallback progress,
                         struct LWTable **out,
                         size_t *count);
+
+// Adds user definitions (a JSON array of definitions), replacing any with the same name.
+// Languages and highlighters made before keep working with the old definitions.
+//
+// # Safety
+// `(json, len)` must be readable UTF-8 bytes or `(NULL, 0)`.
+LWStatus lw_languages_register_json(const uint8_t *json, size_t len);
+
+// Calls `cb` once with all definitions (built-in, then user) as a JSON array.
+//
+// # Safety
+// `cb` must not keep the bytes.
+LWStatus lw_languages_json(void *ctx, LWBytesCallback cb);
+
+// The language with this name, or NULL.
+//
+// # Safety
+// `(name, len)` must be readable or `(NULL, 0)`.
+struct LWLanguage *lw_language_named(const uint8_t *name, size_t len);
+
+// Picks a language by file name, extension, shebang or XML declaration, or NULL.
+//
+// # Safety
+// Both strings must be readable or `(NULL, 0)`.
+struct LWLanguage *lw_language_detect(const uint8_t *filename,
+                                      size_t filename_len,
+                                      const uint8_t *first_line,
+                                      size_t first_line_len);
+
+// # Safety
+// `l` must come from this library and not be used afterwards (NULL is allowed).
+void lw_language_free(struct LWLanguage *l);
+
+// Calls `cb` once with the language's definition as a JSON object.
+//
+// # Safety
+// `l` must be a live language; `cb` must not keep the bytes.
+LWStatus lw_language_definition_json(const struct LWLanguage *l, void *ctx, LWBytesCallback cb);
+
+// A highlighter for one document; NULL if `l` is NULL.
+//
+// # Safety
+// `l` must be a live language or NULL.
+struct LWHighlighter *lw_highlighter_new(const struct LWLanguage *l);
+
+// # Safety
+// `h` must come from this library and not be used afterwards (NULL is allowed).
+void lw_highlighter_free(struct LWHighlighter *h);
+
+// Number of lines whose start state is known.
+//
+// # Safety
+// `h` must be a live highlighter.
+size_t lw_highlighter_valid_lines(const struct LWHighlighter *h);
+
+// Forgets the states after `first_line`, the first line an edit touched.
+//
+// # Safety
+// `h` must be a live highlighter not used elsewhere during the call.
+void lw_highlighter_invalidate(struct LWHighlighter *h, size_t first_line);
+
+// Forgets every state.
+//
+// # Safety
+// `h` must be a live highlighter not used elsewhere during the call.
+void lw_highlighter_reset(struct LWHighlighter *h);
+
+// Advances the state cache towards `line`, spending at most `budget_seconds`. True if reached.
+//
+// # Safety
+// `h` must be a live highlighter not used elsewhere during the call; `t` a live table.
+bool lw_highlighter_advance(struct LWHighlighter *h,
+                            const struct LWTable *t,
+                            size_t line,
+                            double budget_seconds);
+
+// Writes the start state of `line` to `out` and returns true if it is known.
+//
+// # Safety
+// `h` must be a live highlighter; `out` NULL or writable.
+bool lw_highlighter_state_at_line(const struct LWHighlighter *h, size_t line, uint8_t *out);
+
+// Tokenizes `line` (its bytes without the LF) from its cached start state (0 if unknown) and
+// calls `cb` once with the tokens. Lines over 64 KiB get none.
+//
+// # Safety
+// `h` must be a live highlighter not used elsewhere during the call; `(bytes, len)` readable or
+// `(NULL, 0)`; `cb` must not keep the pointer.
+LWStatus lw_highlighter_tokens(struct LWHighlighter *h,
+                               const uint8_t *bytes,
+                               size_t len,
+                               size_t line,
+                               void *ctx,
+                               LWTokensCallback cb);
 
 // An empty table.
 struct LWTable *lw_table_new_empty(void);

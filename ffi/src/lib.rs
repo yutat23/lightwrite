@@ -19,11 +19,13 @@ use std::ptr;
 mod io;
 mod model;
 mod search;
+mod syntax;
 mod table;
 
 pub use io::*;
 pub use model::*;
 pub use search::*;
+pub use syntax::*;
 pub use table::*;
 
 pub type LWStatus = i32;

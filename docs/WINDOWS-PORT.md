@@ -512,6 +512,26 @@ PCRE2 は Rust 側のものを使う。構文ハイライトと Grep が使う S
 
 ベンチ(Swift → Rust、負荷のある状態で交互に 3 回の最良): 編集後のスナップショット 26.8 → 19.9 ms(3b1 の後退は解消)、
 全件検索 192 → 184 ms、次を検索 ×1000 2.3 → 2.4 ms、全置換 240 → 241 ms。
+アプリ(95MB、編集後): スナップショット 19.8 → 15 ms、正規表現の全件検索(疎)5.3 → 8.5 ms、`e` の全件検索(密)270 → 145 ms。
+疎な検索の差は、スナップショットの書き出しが速くなった分を検索中のページフォールトで払っている形で、両方の合計は同等以上
+(`MADV_SEQUENTIAL` を付けても変わらなかった)。
+
+### 3d: 構文ハイライト(2026-12-04)
+
+`Language` / `SyntaxHighlighter` / `LanguageRegistry` を Rust(`ffi/src/syntax.rs`)の包みにした。言語の登録表は FFI 側に 1 つ
+(プロセス全体の `RwLock<LanguageRegistry>`)。
+
+- 定義の型(`LanguageDefinition` など、`Codable`)は Swift に残す。登録は JSON の配列で渡し(`lw_languages_register_json`)、
+  一覧(メニュー用)と各言語の定義(コメント切り替え用)は JSON で受け取る。Swift の `BuiltinLanguages.swift` は削除
+  (組み込み定義は `core/data/languages.json`)。
+- トークンは 1 行分を 1 回のコールバックで渡す(`LWToken`: 行頭からのバイト位置と `TokenType` の宣言順の番号)。
+  コールバックの前にハイライターの借用を終えるので、コールバックから同じハンドルを使っても安全。
+- `SyntaxHighlighter.apply` は変更の最初の行だけを渡す(`lw_highlighter_invalidate`)。
+- `LightWriteDiffTests` に構文を足した: 各シードで全言語から選んだ言語の、コードらしい部品を並べた文書について、行ごとの状態と
+  トークンを Swift と比べる。モデルで 4 回編集し、`onChange` から無効化してからも比べる。言語名の一覧、コメント記号、判定
+  (`a.SWIFT` `Makefile` シバン `<?xml` `.bashrc` など)も比べる。2000 × 300 で一致。
+
+ベンチ(Swift → Rust、交互に 3 回の最良): 構文(状態 + 全行のトークン)917 → 606 ms。
 
 ## レビューの要点(2026-12-03)
 

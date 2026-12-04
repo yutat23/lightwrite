@@ -1075,6 +1075,79 @@ func runSearchChecks(
     }
 }
 
+// MARK: - Syntax highlighting
+
+let codeTokens = [
+    "/*", "*/", "//", "#", "--", ";", "\"", "'", "`", "\"\"\"", "\\", "<!--", "-->", "<", ">", "</", "{", "}", "(", ")",
+    "=", "$", "@", "%", "- ", "* ", "**", "[", "](", "<?php", "?>", "#!", "{{", "}}", "r\"", "0x1F", "1.5e3", "42",
+    "let", "func", "def", "class", "if", "else", "return", "true", "nil", "None", "Int", "String", "SELECT", "select",
+    "import", "#include", "fn", "var", "const", "end", "begin", "x", "foo-bar", "$var", "日本語", "😀", "é",
+    " ", " ", "\t", "\n", "\n", "\n", "\r\n",
+]
+
+func makeCode(_ rng: inout SplitMix64, tokens: Int) -> String {
+    (0..<tokens).map { _ in rng.pick(codeTokens) }.joined()
+}
+
+func syntaxSnapshot(_ t: NewTable, _ h: LightWriteCore.SyntaxHighlighter) -> [String] {
+    _ = h.advance(t, to: t.lineFeeds, budget: 60)
+    return (0...t.lineFeeds).map { line in
+        let bytes = t.bytes(in: t.lineStart(line)..<t.lineEnd(line))
+        let toks = bytes.withUnsafeBufferPointer { h.tokens($0, line: line) }
+        return "\(h.state(atLine: line).map(String.init) ?? "-") " + toks.map { "\($0.range):\($0.type.rawValue)" }.joined(separator: " ")
+    }
+}
+
+func syntaxSnapshot(_ t: RefTable, _ h: LightWriteCoreSwift.SyntaxHighlighter) -> [String] {
+    _ = h.advance(t, to: t.lineFeeds, budget: 60)
+    return (0...t.lineFeeds).map { line in
+        let bytes = t.bytes(in: t.lineStart(line)..<t.lineEnd(line))
+        let toks = bytes.withUnsafeBufferPointer { h.tokens($0, line: line) }
+        return "\(h.state(atLine: line).map(String.init) ?? "-") " + toks.map { "\($0.range):\($0.type.rawValue)" }.joined(separator: " ")
+    }
+}
+
+func runSyntaxChecks(seed: UInt64) {
+    var rng = SplitMix64(seed: seed ^ 0x5EED_5717_A8)
+    let names = LightWriteCoreSwift.LanguageRegistry.definitions.map(\.name)
+    assertMatch(LightWriteCore.LanguageRegistry.definitions.map(\.name), names, seed: seed, step: 0, op: "syntax", check: "language names")
+    for doc in 0..<3 {
+        let name = rng.pick(names)
+        let op = "syntax doc \(doc) \(name)"
+        guard let nl = LightWriteCore.LanguageRegistry.language(named: name),
+              let rl = LightWriteCoreSwift.LanguageRegistry.language(named: name) else {
+            fail(seed: seed, step: 0, op: op, check: "language(named:)", newVal: "nil?", refVal: "nil?")
+        }
+        assertMatch(nl.definition.commentPrefix, rl.definition.commentPrefix, seed: seed, step: 0, op: op, check: "commentPrefix")
+        let text = makeCode(&rng, tokens: rng.nextInt(300))
+        let nh = LightWriteCore.SyntaxHighlighter(language: nl)
+        let rh = LightWriteCoreSwift.SyntaxHighlighter(language: rl)
+        let nm = NewModel(table: NewTable(string: text))
+        let rm = RefModel(table: RefTable(string: text))
+        nm.onChange = { nh.apply($0) }
+        rm.onChange = { rh.apply($0) }
+        for edit in 0..<5 {
+            let a = syntaxSnapshot(nm.table, nh), b = syntaxSnapshot(rm.table, rh)
+            if a != b {
+                let i = zip(a, b).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? min(a.count, b.count)
+                fail(seed: seed, step: edit, op: op, check: "line \(i) of \(String(reflecting: rm.table.string))",
+                     newVal: i < a.count ? a[i] : "<none>", refVal: i < b.count ? b[i] : "<none>")
+            }
+            // Replace a random range with more code; the highlighters follow through onChange.
+            let x = randomScalarBoundary(rm.table, &rng), y = randomScalarBoundary(rm.table, &rng)
+            let insert = makeCode(&rng, tokens: rng.nextInt(12))
+            _ = nm.apply([NewEdit(min(x, y)..<max(x, y), insert)])
+            _ = rm.apply([RefEdit(min(x, y)..<max(x, y), insert)])
+        }
+    }
+    for (file, first) in [("a.SWIFT", ""), ("Makefile", ""), ("x", "#!/usr/bin/env ruby"), ("y", "<?xml version"), (".bashrc", ""),
+                          ("a.b.py", ""), ("Dockerfile", ""), ("z.unknown", "#!/bin/sh"), ("q.h", "")] {
+        assertMatch(LightWriteCore.LanguageRegistry.detect(filename: file, firstLine: first)?.name,
+                    LightWriteCoreSwift.LanguageRegistry.detect(filename: file, firstLine: first)?.name,
+                    seed: seed, step: 0, op: "syntax", check: "detect(\(file), \(first))")
+    }
+}
+
 // MARK: - CLI Entrypoint
 
 struct Config {
@@ -1140,6 +1213,7 @@ runStaticChecks()
 
 for offset in 0..<config.seedCount {
     runSeed(seed: config.startSeed &+ UInt64(offset), steps: config.steps)
+    runSyntaxChecks(seed: config.startSeed &+ UInt64(offset))
 }
 
 print("\(config.seedCount) seeds, \(config.steps) steps, ALL MATCH")

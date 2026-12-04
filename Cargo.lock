@@ -121,6 +121,7 @@ name = "lightwrite-ffi"
 version = "0.0.0"
 dependencies = [
  "lightwrite-core",
+ "serde_json",
 ]
 
 [[package]]
