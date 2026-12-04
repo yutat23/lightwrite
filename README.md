@@ -84,8 +84,10 @@ UTF-8（BOM 有無）、UTF-16 LE/BE、Shift_JIS（CP932）、EUC-JP（eucJP-ms�
 ## 構成
 
 ```
-Sources/CPCRE2/         PCRE2 10.49（同梱・静的ビルド）
-Sources/LightWriteCore/ UI 非依存のエンジン（バッファ、文字コード、レイアウト、検索、シンタックス、Grep）
+core/                   Rust コア（バッファ、文字コード、レイアウト、検索、シンタックス、Grep）
+core/pcre2/             PCRE2 10.49（同梱・Rust コアに静的ビルド）
+ffi/                    Rust コアの C ABI（Mac アプリが静的ライブラリとしてリンク）
+Sources/LightWriteCore/ Rust コアの Swift ラッパー
 Sources/LightWrite/     AppKit アプリ（エディタビュー、ウインドウ、検索バー、Grep、設定）
 Tests/                  自前のテストランナーとベンチマーク
 docs/DESIGN.md          設計方針

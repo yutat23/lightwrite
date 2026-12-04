@@ -637,6 +637,15 @@ Swift では `RowIndex`)に置き換えた。
 `LightWriteTests`(Swift のラッパー)、アプリの SelfTest、`LightWriteBench`。組み込みの言語定義は
 `core/data/languages.json` を直接編集する。Swift 版との性能比較の数値は、この文書の各段の記録を参照。
 
+### 3h: PCRE2 を Rust 側だけに(2026-12-04)
+
+PCRE2 の C ソースを `Sources/CPCRE2` から `core/pcre2` に移し、Rust コアが常に組み込む(`bundled-pcre2` 機能は廃止)。
+SwiftPM の `CPCRE2` ターゲットを外し、アプリは FFI の静的ライブラリ経由でだけ PCRE2 を持つ(アプリのバイナリで
+`pcre2_compile_8` は 1 つ)。`scripts/build-core.sh` は `MACOSX_DEPLOYMENT_TARGET=14.0` を設定する(cc は既定でこの Mac の
+OS 版向けに C をビルドし、macOS 14 向けのリンクで警告が出たため)。検索・置換・Grep・構文ハイライトのベンチは変化なし。
+
+これで段階 3 を完了とする: SelfTest 全通過、性能は同等以上、Swift コアは削除済み。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |

@@ -1,15 +1,11 @@
-//! Builds PCRE2 from the sources the Swift app already uses (Sources/CPCRE2), with the same
-//! settings, when the `bundled-pcre2` feature is on. The macOS app links the Rust core next to
-//! SwiftPM's CPCRE2, so the FFI crate turns the feature off and uses those symbols instead.
+//! Builds PCRE2 (`core/pcre2`, a pinned copy of the C sources) into the crate. The Rust core is
+//! the app's only copy of PCRE2: the macOS app gets it through the FFI static library.
 
 use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    if env::var_os("CARGO_FEATURE_BUNDLED_PCRE2").is_none() {
-        return;
-    }
-    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../Sources/CPCRE2");
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("pcre2");
     println!("cargo:rerun-if-changed={}", root.display());
 
     println!("cargo:rerun-if-env-changed=LIGHTWRITE_SKIP_PCRE2");
