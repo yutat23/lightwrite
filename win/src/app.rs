@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::commands;
 use crate::render::CellRenderer;
 use crate::util::log;
-use crate::{file, frame, selftest, settings, statusbar, view};
+use crate::{file, frame, grep, selftest, settings, statusbar, view};
 
 pub struct Shared {
     pub d2d: ID2D1Factory,
@@ -63,12 +63,17 @@ pub fn window_opened(doc_id: u64, hwnd: HWND) {
 
 /// Quits after the last window closes.
 pub fn window_closed(hwnd: HWND) {
-    let left = FRAMES.with(|f| {
+    let (removed_id, left) = FRAMES.with(|f| {
         let mut list = f.borrow_mut();
+        let id = list.iter().find(|&&(_, h)| h == hwnd).map(|&(id, _)| id);
         list.retain(|&(_, h)| h != hwnd);
-        list.len()
+        (id, list.len())
     });
+    if let Some(doc_id) = removed_id {
+        grep::clear_pending_jump(doc_id);
+    }
     if left == 0 {
+        grep::shutdown();
         unsafe { PostQuitMessage(EXIT_CODE.with(|c| c.get())) };
     }
 }
@@ -92,6 +97,7 @@ pub fn refresh_theme_all_frames() {
     for hwnd in open_frames() {
         frame::apply_theme(hwnd);
     }
+    grep::apply_theme();
 }
 
 /// Exit code for the process (self-test failures).
@@ -136,6 +142,7 @@ fn start() -> Result<i32> {
         frame::register()?;
         view::register()?;
         statusbar::register()?;
+        grep::register()?;
 
         if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
             selftest::start()?;
@@ -152,12 +159,16 @@ fn start() -> Result<i32> {
         let accel = commands::build_accelerators()?;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if grep::handle_dialog_message(&msg) {
+                continue;
+            }
             if translate_accelerator(accel, &msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        grep::shutdown();
         let _ = DestroyAcceleratorTable(accel);
         // Release the COM objects now: thread-local destructors would run during process exit,
         // after Direct2D and DirectWrite may have been unloaded.

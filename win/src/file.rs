@@ -224,8 +224,10 @@ pub fn drain_load_results() {
                 if let Some(msg) = warning {
                     frame::flash_status(frame_hwnd, &msg);
                 }
+                crate::grep::on_document_loaded(item.doc_id, frame_hwnd, view_hwnd);
             }
             Err(err) => {
+                crate::grep::clear_pending_jump(item.doc_id);
                 view::cancel_load(view_hwnd);
                 log(&format!("load failed: {err}"));
                 if !is_automated_run() {

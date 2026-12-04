@@ -25,6 +25,8 @@ mod file;
 #[cfg(windows)]
 mod frame;
 #[cfg(windows)]
+mod grep;
+#[cfg(windows)]
 mod ime;
 #[cfg(windows)]
 mod mouse;

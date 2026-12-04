@@ -55,6 +55,7 @@ pub enum Command {
     ToggleStatusBar,
     ToggleRuler,
     ToggleMinimap,
+    Grep = 400,
 }
 
 impl Command {
@@ -159,7 +160,9 @@ pub struct Entry {
     pub keys: &'static [Key],
 }
 
-pub const MENUS: [&str; 3] = ["ファイル(&F)", "編集(&E)", "表示(&V)"];
+pub const MENUS: [&str; 4] = ["ファイル(&F)", "編集(&E)", "検索(&S)", "表示(&V)"];
+/// Index of the View menu in `MENUS`.
+const VIEW_MENU: usize = 3;
 
 /// Commands shown in a submenu of their menu (the submenu goes where its first command is).
 pub const SUBMENUS: &[(&str, &[Command])] = &[
@@ -272,15 +275,21 @@ pub const TABLE: &[Entry] = &[
     },
     Entry {
         menu: 2,
+        cmd: Command::Grep,
+        title: "Grep(&G)...",
+        keys: &[Key { mods: C | S, vk: b'F' as u16, label: "Ctrl+Shift+F" }],
+    },
+    Entry {
+        menu: 3,
         cmd: Command::ToggleWrap,
         title: "折り返し(&W)",
         keys: &[Key { mods: A, vk: b'Z' as u16, label: "Alt+Z" }],
     },
-    Entry { menu: 2, cmd: Command::ToggleLineNumbers, title: "行番号(&L)", keys: &[] },
-    Entry { menu: 2, cmd: Command::ToggleRuler, title: "ルーラー(&R)", keys: &[] },
-    Entry { menu: 2, cmd: Command::ToggleInvisibles, title: "不可視文字(&I)", keys: &[] },
-    Entry { menu: 2, cmd: Command::ToggleStatusBar, title: "ステータスバー(&S)", keys: &[] },
-    Entry { menu: 2, cmd: Command::ToggleMinimap, title: "ミニマップ(&M)", keys: &[] },
+    Entry { menu: VIEW_MENU, cmd: Command::ToggleLineNumbers, title: "行番号(&L)", keys: &[] },
+    Entry { menu: VIEW_MENU, cmd: Command::ToggleRuler, title: "ルーラー(&R)", keys: &[] },
+    Entry { menu: VIEW_MENU, cmd: Command::ToggleInvisibles, title: "不可視文字(&I)", keys: &[] },
+    Entry { menu: VIEW_MENU, cmd: Command::ToggleStatusBar, title: "ステータスバー(&S)", keys: &[] },
+    Entry { menu: VIEW_MENU, cmd: Command::ToggleMinimap, title: "ミニマップ(&M)", keys: &[] },
     Entry { menu: 1, cmd: Command::Delete, title: "削除(&L)", keys: &[] },
     Entry { menu: 1, cmd: Command::SelectLine, title: "行を選択", keys: &[Key { mods: C, vk: b'L' as u16, label: "Ctrl+L" }] },
     Entry { menu: 1, cmd: Command::SelectWord, title: "単語を選択", keys: &[] },
@@ -301,7 +310,7 @@ pub const TABLE: &[Entry] = &[
     Entry { menu: 1, cmd: Command::ToHalfWidth, title: "全角 → 半角", keys: &[] },
     Entry { menu: 1, cmd: Command::ToFullWidth, title: "半角 → 全角", keys: &[] },
     Entry {
-        menu: 2,
+        menu: 3,
         cmd: Command::FontBigger,
         title: "文字を大きく",
         keys: &[
@@ -311,7 +320,7 @@ pub const TABLE: &[Entry] = &[
         ],
     },
     Entry {
-        menu: 2,
+        menu: 3,
         cmd: Command::FontSmaller,
         title: "文字を小さく",
         keys: &[
@@ -320,7 +329,7 @@ pub const TABLE: &[Entry] = &[
         ],
     },
     Entry {
-        menu: 2,
+        menu: 3,
         cmd: Command::FontReset,
         title: "標準の文字サイズ",
         keys: &[Key { mods: C, vk: b'0' as u16, label: "Ctrl+0" }],
@@ -429,7 +438,7 @@ pub fn build_menu() -> Result<MenuHandles> {
                     Some(_) => {}
                 }
             }
-            if i == 2 {
+            if i == VIEW_MENU {
                 // Syntax and Theme: filled when the menu opens (`update_view_menu`).
                 view_menu = popup;
                 AppendMenuW(popup, MF_SEPARATOR, 0, None)?;

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection};
@@ -22,11 +22,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::Command;
+use crate::grep::{TestFormValues, TestResultRow};
 use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
 use crate::util::log;
 use crate::view::View;
-use crate::{app, clipboard, file, frame, statusbar, view};
+use crate::{app, clipboard, file, frame, grep, statusbar, view};
 
 struct Checks {
     failed: usize,
@@ -405,6 +406,7 @@ pub fn start() -> Result<()> {
     edit_checks(view, &mut c);
     file_and_status_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
+    grep_checks(hwnd, view, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
@@ -807,6 +809,296 @@ fn file_and_status_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.check("statusbar exists", false);
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn pump_messages_once() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn wait_grep_done(grep_hwnd: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while grep::is_searching(grep_hwnd) && Instant::now() < deadline {
+        pump_messages_once();
+        grep::drain_events(grep_hwnd);
+        if grep::is_searching(grep_hwnd) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    grep::drain_events(grep_hwnd);
+    !grep::is_searching(grep_hwnd)
+}
+
+fn wait_view_loaded(view_hwnd: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while view::is_loading(view_hwnd) && Instant::now() < deadline {
+        pump_messages_once();
+        file::drain_load_results();
+        if view::is_loading(view_hwnd) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    file::drain_load_results();
+    !view::is_loading(view_hwnd)
+}
+
+fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    let dir = std::env::temp_dir().join(format!("lw-selftest-4f-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let work = dir.join("work");
+    let sub = work.join("sub");
+    let hidden_dir = work.join(".hidden_dir");
+    let node_mods = work.join("node_modules");
+    let _ = fs::create_dir_all(&sub);
+    let _ = fs::create_dir_all(&hidden_dir);
+    let _ = fs::create_dir_all(&node_mods);
+
+    let a_path = work.join("a.txt");
+    let b_path = sub.join("b.rs");
+    let skip_path = sub.join("skip.log");
+    let hidden_path = hidden_dir.join("secret.txt");
+    let excluded_path = node_mods.join("pkg.txt");
+
+    // Multi-byte Japanese + non-BMP emoji (😀 = 4 UTF-8 bytes, 2 UTF-16 units) before target.
+    let a_content = "先頭行\nあ😀い目標語う\n  \t目標語 2回目\n";
+    let b_content = "fn main() {\n    let s = \"絵文字🚀と目標語\";\n}\n";
+    let _ = fs::write(&a_path, a_content);
+    let _ = fs::write(&b_path, b_content);
+    let _ = fs::write(&skip_path, "目標語 ignored by file pattern\n");
+    let _ = fs::write(&hidden_path, "目標語 hidden\n");
+    let _ = fs::write(&excluded_path, "目標語 excluded\n");
+
+    let prefs_path = dir.join("grep.json");
+    grep::set_prefs_path_override(Some(prefs_path.clone()));
+
+    // 1. Seed handoff from current document: folder + single-line selection, singleton reuse.
+    c.check("grep load a.txt", file::load_view_sync(view, &a_path, None).is_ok());
+    view::with_view(view, |v| {
+        // Select "目標語" on line 2: "先頭行\n" (10 bytes) + "あ😀い" (10 bytes) = 20..29.
+        v.model.set_selections(vec![Selection::new(20, 29)]);
+    });
+    grep::open_for_frame(frame_hwnd);
+    let grep_hwnd = match grep::open_window(None, None) {
+        Ok(h) => h,
+        Err(_) => {
+            c.check("grep window opens", false);
+            grep::set_prefs_path_override(None);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+    };
+    if let Some(vals) = grep::get_form_values(grep_hwnd) {
+        c.eq("grep seeded pattern", vals.pattern, "目標語".to_string());
+        c.check("grep seeded folder", vals.folder.eq_ignore_ascii_case(&work.to_string_lossy()));
+        c.eq("grep default files", vals.files, "*".to_string());
+        c.check("grep default recursive", vals.recursive);
+        c.check("grep default hidden off", !vals.hidden);
+    } else {
+        c.check("grep form values readable", false);
+    }
+
+    // Second invocation reuses singleton window and ignores multi-line selection.
+    view::with_view(view, |v| {
+        v.model.set_selections(vec![Selection::new(0, 15)]);
+    });
+    grep::open_for_frame(frame_hwnd);
+    if let Some(vals) = grep::get_form_values(grep_hwnd) {
+        c.eq("grep keeps pattern on multi-line selection", vals.pattern, "目標語".to_string());
+    }
+
+    // 2. Search execution, file pattern & exclude filtering, and virtual ListView rows.
+    let mut search_vals = grep::get_form_values(grep_hwnd).unwrap();
+    search_vals.files = "*.txt; *.rs".to_string();
+    search_vals.recursive = true;
+    search_vals.hidden = false;
+    grep::set_form_values(grep_hwnd, &search_vals);
+
+    c.check("grep search starts", grep::start_search(grep_hwnd));
+    c.check("grep search finishes", wait_grep_done(grep_hwnd, Duration::from_secs(10)));
+
+    let rows = grep::snapshot_rows(grep_hwnd);
+    c.eq("grep virtual list item count matches rows", grep::list_item_count(grep_hwnd), rows.len());
+    c.eq("grep row count (2 headers + 3 hits)", rows.len(), 5);
+    if rows.len() == 5 {
+        c.eq(
+            "grep row 0 header a.txt",
+            rows[0].clone(),
+            TestResultRow::Header { relative_path: "a.txt".to_string(), hit_count: 2 },
+        );
+        c.eq(
+            "grep row 1 hit a.txt line 2",
+            rows[1].clone(),
+            TestResultRow::Hit {
+                relative_path: "a.txt".to_string(),
+                line: 2,
+                column: 5, // 'あ'(1) + '😀'(2) + 'い'(1) -> 1-based UTF-16 col 5
+                text: "あ😀い目標語う".to_string(),
+                matches: std::iter::once(4..7).collect(),
+            },
+        );
+        match &rows[2] {
+            TestResultRow::Hit { relative_path, line, text, .. } => {
+                c.eq("grep row 2 path", relative_path.as_str(), "a.txt");
+                c.eq("grep row 2 line", *line, 3);
+                c.check("grep row 2 text", text.contains("目標語 2回目"));
+            }
+            _ => c.check("grep row 2 is hit", false),
+        }
+        c.eq(
+            "grep row 3 header sub\\b.rs",
+            rows[3].clone(),
+            TestResultRow::Header { relative_path: r"sub\b.rs".to_string(), hit_count: 1 },
+        );
+        match &rows[4] {
+            TestResultRow::Hit { relative_path, line, column, .. } => {
+                c.eq("grep row 4 path", relative_path.as_str(), r"sub\b.rs");
+                c.eq("grep row 4 line", *line, 2);
+                // "    let s = \"" (13) + "絵文字"(3) + "🚀"(2) + "と"(1) = 19 -> 1-based col 20
+                c.eq("grep row 4 utf16 column", *column, 20);
+            }
+            _ => c.check("grep row 4 is hit", false),
+        }
+    }
+    if let Some(summary) = grep::last_summary(grep_hwnd) {
+        c.eq("grep summary hits", summary.hits, 3);
+        c.eq("grep summary files_matched", summary.files_matched, 2);
+        c.check("grep summary not cancelled", !summary.cancelled);
+    } else {
+        c.check("grep summary available", false);
+    }
+
+    // 3. Opening a hit in an already-open document selects the exact UTF-8 match range.
+    view::with_view(view, |v| v.set_caret(0, false));
+    let jumped_existing = grep::activate_row(grep_hwnd, 1);
+    c.eq("grep activate hit reuses open frame", jumped_existing, Some(frame_hwnd));
+    view::with_view(view, |v| {
+        let sels = v.model.selections();
+        c.eq("grep existing single selection", sels.len(), 1);
+        let sel = sels[0];
+        c.eq("grep existing utf8 byte range", (sel.anchor, sel.head), (20, 29));
+        let full = text(v);
+        c.check(
+            "grep existing selection on utf8 char boundaries",
+            full.is_char_boundary(sel.anchor) && full.is_char_boundary(sel.head),
+        );
+        c.eq("grep existing selected text", v.selected_text(), "目標語".to_string());
+    });
+
+    // 4. Opening a hit in an unopened file opens a new frame asynchronously and jumps after load.
+    let opened_frame = grep::activate_row(grep_hwnd, 4);
+    c.check("grep activate unopened hit opens new frame", opened_frame.is_some_and(|h| h != frame_hwnd));
+    if let Some(new_frame) = opened_frame {
+        if let Some(new_view) = frame::view_of(new_frame) {
+            c.check("grep new frame async load finishes", wait_view_loaded(new_view, Duration::from_secs(10)));
+            view::with_view(new_view, |v| {
+                let sels = v.model.selections();
+                c.eq("grep new frame single selection", sels.len(), 1);
+                let sel = sels[0];
+                let full = text(v);
+                c.check(
+                    "grep new frame utf8 char boundaries",
+                    full.is_char_boundary(sel.anchor) && full.is_char_boundary(sel.head),
+                );
+                c.eq("grep new frame selected text", v.selected_text(), "目標語".to_string());
+                c.eq("grep new frame line index", v.model.table().line_at(sel.anchor), 1);
+            });
+
+            // 5. Activating a file header opens/focuses the file without altering its selection.
+            view::with_view(new_view, |v| v.set_caret(0, false));
+            let header_target = grep::activate_row(grep_hwnd, 3);
+            c.eq("grep activate header focuses open frame", header_target, Some(new_frame));
+            view::with_view(new_view, |v| {
+                c.eq("grep activate header keeps caret", v.head(), 0);
+            });
+        } else {
+            c.check("grep new frame has view", false);
+        }
+        frame::force_close(new_frame);
+    }
+
+    // 6. Persistence: grep.json saved on search start and restored on reopen.
+    c.check("grep.json written", prefs_path.is_file());
+    let custom_vals = TestFormValues {
+        pattern: "目標語".to_string(),
+        folder: work.to_string_lossy().into_owned(),
+        files: "*.rs".to_string(),
+        exclude: ".git; custom_skip".to_string(),
+        encoding: None,
+        regex: true,
+        case_sensitive: true,
+        whole_word: true,
+        recursive: false,
+        hidden: true,
+    };
+    grep::set_form_values(grep_hwnd, &custom_vals);
+    c.check("grep custom search starts", grep::start_search(grep_hwnd));
+    c.check("grep custom search finishes", wait_grep_done(grep_hwnd, Duration::from_secs(10)));
+    grep::shutdown();
+
+    // Reopen without folder/pattern args: all persisted conditions must be restored.
+    if let Ok(reopened) = grep::open_window(None, None) {
+        if let Some(restored) = grep::get_form_values(reopened) {
+            c.check("grep restored folder", restored.folder.eq_ignore_ascii_case(&custom_vals.folder));
+            c.eq("grep restored files", restored.files.as_str(), custom_vals.files.as_str());
+            c.eq("grep restored exclude", restored.exclude.as_str(), custom_vals.exclude.as_str());
+            c.eq("grep restored regex", restored.regex, true);
+            c.eq("grep restored case", restored.case_sensitive, true);
+            c.eq("grep restored word", restored.whole_word, true);
+            c.eq("grep restored recursive", restored.recursive, false);
+            c.eq("grep restored hidden", restored.hidden, true);
+        } else {
+            c.check("grep restored form values", false);
+        }
+
+        // 7. Invalid regex reports error without starting search.
+        let mut bad_regex = custom_vals.clone();
+        bad_regex.pattern = "[unclosed".to_string();
+        bad_regex.regex = true;
+        grep::set_form_values(reopened, &bad_regex);
+        c.check("grep invalid regex rejected", !grep::start_search(reopened));
+        c.check("grep invalid regex status has warning", grep::last_status(reopened).starts_with("⚠︎"));
+
+        // 8. Cancel search test: many files so cancelling stops the search and marks cancelled.
+        let cancel_dir = dir.join("cancel_work");
+        let _ = fs::create_dir_all(&cancel_dir);
+        let payload = "alpha beta gamma delta\n".repeat(4096);
+        for i in 0..80 {
+            let _ = fs::write(cancel_dir.join(format!("f_{i:03}.txt")), &payload);
+        }
+        let cancel_vals = TestFormValues {
+            pattern: "delta".to_string(),
+            folder: cancel_dir.to_string_lossy().into_owned(),
+            files: "*.txt".to_string(),
+            exclude: String::new(),
+            encoding: None,
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            recursive: true,
+            hidden: false,
+        };
+        grep::set_form_values(reopened, &cancel_vals);
+        c.check("grep cancel search starts", grep::start_search(reopened));
+        grep::stop_search(reopened);
+        c.check("grep cancel search finishes", wait_grep_done(reopened, Duration::from_secs(10)));
+        if let Some(summary) = grep::last_summary(reopened) {
+            c.check("grep cancelled flag set", summary.cancelled);
+            c.check("grep status mentions cancel", grep::last_status(reopened).contains("中止"));
+        } else {
+            c.check("grep cancel summary available", false);
+        }
+    } else {
+        c.check("grep window reopens", false);
+    }
+
+    grep::shutdown();
+    grep::set_prefs_path_override(None);
     let _ = fs::remove_dir_all(&dir);
 }
 

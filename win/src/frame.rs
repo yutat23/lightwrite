@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::{self, Command, MenuHandles};
 use crate::util::{set_state, take_state, wide, with_state};
-use crate::{app, file, settings, statusbar, view};
+use crate::{app, file, grep, settings, statusbar, view};
 
 const CLASS: PCWSTR = w!("LightWriteFrame");
 
@@ -243,6 +243,7 @@ fn command(hwnd: HWND, cmd: Command) {
         Command::ToggleMinimap => {
             settings::update(|s| s.show_minimap = !s.show_minimap);
         }
+        Command::Grep => grep::open_for_frame(hwnd),
         Command::Close => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         },
