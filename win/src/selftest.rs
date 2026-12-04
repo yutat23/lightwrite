@@ -235,6 +235,14 @@ fn edit_checks(view: HWND, c: &mut Checks) {
         v.extend_rect(0, 1);
         v.paste_payload("X", ClipboardKind::Normal);
         c.eq("plain paste into a rectangle", text(v), "aXcd\neXgh\nijkl".to_string());
+        // A rectangle past the longest line still scrolls to its moving corner.
+        set_text(v, "ab\ncd");
+        v.set_caret(0, false);
+        v.extend_rect(1, 0);
+        v.extend_rect(0, 400);
+        c.check("rectangle scrolls past the longest line", v.scroll_x > 0.0 && v.scroll_x <= v.max_scroll_x());
+        v.escape();
+        v.scroll_x = 0.0;
 
         // Copy without a selection takes the line.
         set_text(v, "one\ntwo\n");

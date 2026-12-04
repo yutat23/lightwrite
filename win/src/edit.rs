@@ -138,7 +138,7 @@ impl View {
     pub(crate) fn after_rect_edit(&mut self, res: rect::RectEditResult) {
         self.after_change(res.apply.change);
         self.rect = Some(res.rect);
-        self.invalidate();
+        self.scroll_to_caret();
     }
 
     pub(crate) fn newline(&mut self) {

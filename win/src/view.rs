@@ -709,13 +709,16 @@ impl View {
         self.invalidate();
     }
 
-    /// Widest scroll: the widest line seen so far, past the right edge by a few characters.
+    /// Widest scroll: the widest line seen so far, or the rectangle's right edge when it is past
+    /// that, plus a few characters past the right edge.
     pub(crate) fn max_scroll_x(&self) -> f64 {
         if self.wrap {
             return 0.0;
         }
         let m = self.m();
-        (self.layout.max_cells() as f64 * m.cell as f64 + m.half as f64 * 8.0 - self.text_width() as f64).max(0.0)
+        let rect_cells = self.rect.map_or(0.0, |r| r.anchor_cell.max(r.head_cell));
+        let cells = (self.layout.max_cells() as f64).max(rect_cells);
+        (cells * m.cell as f64 + m.half as f64 * 8.0 - self.text_width() as f64).max(0.0)
     }
 
     pub(crate) fn scroll_x_by(&mut self, dx: f64) {
@@ -736,6 +739,8 @@ impl View {
         }
         if !self.wrap {
             let m = self.m();
+            // A rectangle's moving corner can be past the end of its line.
+            let x = self.rect.map_or(x, |r| r.head_cell);
             let px = x * m.cell as f64;
             let w = self.text_width() as f64;
             let margin = m.half as f64 * 8.0;
