@@ -394,6 +394,7 @@ pub fn register() -> Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: crate::util::app_icon(),
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
             lpszClassName: CLASS,
             ..Default::default()

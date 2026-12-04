@@ -1254,4 +1254,5 @@ fn manifest_checks(c: &mut Checks) {
         }
     };
     c.check(&format!("common controls 6 ({path})"), path.to_ascii_lowercase().contains("winsxs"));
+    c.check("app icon", !crate::util::app_icon().is_invalid());
 }

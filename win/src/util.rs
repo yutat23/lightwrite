@@ -29,6 +29,14 @@ pub fn log(s: &str) {
     }
 }
 
+/// The program's icon (resource 1, linked in by build.rs), or none.
+pub fn app_icon() -> HICON {
+    unsafe {
+        let Ok(module) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else { return HICON::default() };
+        LoadIconW(Some(module.into()), windows::core::PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default()
+    }
+}
+
 pub fn env_flag(name: &str) -> bool {
     std::env::var(name).map(|v| !v.is_empty() && v != "0").unwrap_or(false)
 }
