@@ -95,6 +95,10 @@ fn ime_checks(v: &mut View, c: &mut Checks) {
     v.composition(Some(units("仮名")), CompUpdate::End);
     c.eq("commit", text(v), "a仮名c".to_string());
     c.check("composition ends with the commit", v.comp.is_none());
+    // Typing right after the commit is a separate undo step.
+    v.type_text("x");
+    v.command(Command::Undo);
+    c.eq("typing after a commit undoes alone", text(v), "a仮名c".to_string());
     v.command(Command::Undo);
     c.eq("undo the commit", text(v), "ac".to_string());
     v.command(Command::Undo);

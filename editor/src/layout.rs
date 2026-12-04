@@ -204,6 +204,7 @@ impl EditorLayout {
             let revision = Some(widths.revision());
             rows.apply_change_with_revision(change, table, self.params, revision, |v| widths.cells(v));
         }
+        self.recount_overlay(table, widths);
     }
 
     // MARK: Rows
@@ -240,6 +241,7 @@ impl EditorLayout {
             index.measure_chunk_with_revision(table, self.params, Some(widths.revision()), |v| widths.cells(v), usize::MAX, None);
         }
         self.rows = Some(index);
+        self.recount_overlay(table, widths);
     }
 
     /// Measures wrapped rows for about `budget`. Returns true if more remain.
@@ -247,7 +249,19 @@ impl EditorLayout {
         let Some(rows) = &mut self.rows else { return false };
         let revision = Some(widths.revision());
         rows.measure_chunk_with_revision(table, self.params, revision, |v| widths.cells(v), usize::MAX, Some(budget));
-        rows.measured_up_to() < table.line_count()
+        let more = rows.measured_up_to() < table.line_count();
+        // Measuring counts the document's text: the line under the overlay is counted as shown.
+        self.recount_overlay(table, widths);
+        more
+    }
+
+    fn recount_overlay(&mut self, table: &PieceTable, widths: &Widths) {
+        if let Some(line) = self.overlay.as_ref().map(|o| o.line) {
+            if line < table.line_count() {
+                self.cache.remove(&line);
+                let _ = self.entry(line, table, widths);
+            }
+        }
     }
 
     // MARK: Geometry

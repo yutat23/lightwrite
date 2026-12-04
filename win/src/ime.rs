@@ -45,7 +45,10 @@ impl View {
         if let Some(r) = result {
             self.set_comp(None);
             if !r.is_empty() {
+                // A commit is its own undo step, apart from typing before and after it.
+                self.model.break_undo_coalescing();
                 self.type_text(&String::from_utf16_lossy(&r));
+                self.model.break_undo_coalescing();
             }
         }
         match update {
@@ -257,18 +260,17 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let flags = lparam.0 as u32;
             let himc = ImmGetContext(hwnd);
             let result = (flags & GCS_RESULTSTR.0 != 0).then(|| read_comp_string(himc, GCS_RESULTSTR));
-            let attrs = (flags & GCS_COMPATTR.0 != 0).then(|| read_comp_attrs(himc));
-            let cursor =
-                (flags & GCS_CURSORPOS.0 != 0).then(|| ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0).max(0) as usize);
-            let update = if flags & GCS_COMPSTR.0 != 0 {
-                let text = read_comp_string(himc, GCS_COMPSTR);
-                let cursor = cursor.unwrap_or(text.len());
-                CompUpdate::Text(text, attrs.unwrap_or_default(), cursor)
-            } else if result.is_none() && (attrs.is_some() || cursor.is_some()) {
-                CompUpdate::Marks(attrs, cursor)
-            } else {
-                // A result without new text, or no flags at all (canceled).
+            let update = if flags == 0 || (result.is_some() && flags & GCS_COMPSTR.0 == 0) {
+                // Canceled, or committed with nothing left.
                 CompUpdate::End
+            } else {
+                // Any other change (text, cursor, clauses, or only some of them): read the whole
+                // composition again, so nothing the flags left out is lost. Empty text ends it.
+                let text = read_comp_string(himc, GCS_COMPSTR);
+                let attrs = read_comp_attrs(himc);
+                let cursor = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
+                let cursor = if cursor < 0 { text.len() } else { cursor as usize };
+                CompUpdate::Text(text, attrs, cursor)
             };
             let _ = ImmReleaseContext(hwnd, himc);
             // A notification can carry the result and the next composition: the result comes first.

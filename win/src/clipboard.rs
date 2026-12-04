@@ -49,19 +49,24 @@ pub fn set_text(hwnd: HWND, text: &str) -> bool {
 fn set_text_marked(hwnd: HWND, text: &str, marker: Option<u32>) -> bool {
     let units: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
+        // The text is ready before the clipboard is emptied: a failure keeps what was there.
+        let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else { return false };
+        let p = GlobalLock(mem) as *mut u16;
+        if p.is_null() {
+            let _ = GlobalFree(Some(mem));
             return false;
         }
-        let _ = EmptyClipboard();
+        std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+        let _ = GlobalUnlock(mem);
+        if OpenClipboard(Some(hwnd)).is_err() {
+            let _ = GlobalFree(Some(mem));
+            return false;
+        }
         let ok = (|| {
-            let mem = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).ok()?;
-            let p = GlobalLock(mem) as *mut u16;
-            if p.is_null() {
+            if EmptyClipboard().is_err() {
                 let _ = GlobalFree(Some(mem));
                 return None;
             }
-            std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
-            let _ = GlobalUnlock(mem);
             // The clipboard owns the memory once this succeeds.
             if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_err() {
                 let _ = GlobalFree(Some(mem));

@@ -170,6 +170,10 @@ pub fn title_info(view: HWND) -> Option<(String, bool)> {
 }
 
 pub fn command(view: HWND, cmd: Command) {
+    // An edit must not move the text under a composition: commit it first (with the state released).
+    if has_comp(view) {
+        complete_composition(view);
+    }
     match cmd {
         // The clipboard can send messages (delayed rendering by its owner): the state is not
         // borrowed while it is open, and the selection is checked again afterwards.
@@ -179,8 +183,8 @@ pub fn command(view: HWND, cmd: Command) {
             }) else {
                 return;
             };
-            // CF_UNICODETEXT ends at a NUL: cutting such text would lose the rest.
-            if payload.text.is_empty() || (cmd == Command::Cut && payload.text.contains('\0')) {
+            // CF_UNICODETEXT ends at a NUL: the rest would be lost on the way back.
+            if payload.text.is_empty() || payload.text.contains('\0') {
                 beep();
                 return;
             }
@@ -193,8 +197,17 @@ pub fn command(view: HWND, cmd: Command) {
             }
         }
         Command::Paste => {
+            let Some(before) = with_state(view, |v: &mut View| (v.model.state_id(), v.model.selections().to_vec(), v.rect))
+            else {
+                return;
+            };
             if let Some((text, kind)) = clipboard::get_payload(view) {
-                with_state(view, |v: &mut View| v.paste_payload(&text, kind));
+                with_state(view, |v: &mut View| {
+                    // The clipboard owner may have sent us messages while rendering its data.
+                    if (v.model.state_id(), v.model.selections().to_vec(), v.rect) == before {
+                        v.paste_payload(&text, kind);
+                    }
+                });
             }
         }
         _ => {
@@ -1110,6 +1123,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             WM_TIMER => mouse::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
             WM_KEYDOWN => {
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
+                // A key the IME did not take (it would be VK_PROCESSKEY) ends the composition first.
+                if vk != VK_PROCESSKEY && has_comp(hwnd) {
+                    complete_composition(hwnd);
+                }
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 if with_state(hwnd, |v: &mut View| v.key(vk, ctrl, shift)) == Some(true) {
@@ -1137,6 +1154,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CHAR => {
+                if has_comp(hwnd) {
+                    complete_composition(hwnd);
+                }
                 with_state(hwnd, |v: &mut View| v.char_input(wparam.0 as u16));
                 LRESULT(0)
             }
