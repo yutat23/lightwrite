@@ -1521,6 +1521,13 @@ fn width_revision_changes_only_when_a_used_width_changes() {
     let mut c = t.clone();
     c.register('♫' as u32, 12);
     assert_ne!(c.revision(), r3);
+    // Copies that then diverge never share a revision (each starts with its own).
+    let fresh = CellWidthTable::new(false);
+    let (mut a, mut b) = (fresh.clone(), fresh.clone());
+    a.register('β' as u32, 3);
+    b.register('β' as u32, 12);
+    assert_ne!(a.revision(), b.revision());
+    assert_ne!(a.revision(), fresh.revision());
 
     // A RowIndex keeps its measurements when new scalars are registered before use.
     let table = PieceTable::from_string("abc\n漢字かな\nxyz");

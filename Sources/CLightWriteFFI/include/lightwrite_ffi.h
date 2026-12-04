@@ -70,7 +70,9 @@ typedef struct LWModel LWModel;
 // A compiled pattern (opaque, shareable). Free with `lw_regex_free`.
 typedef struct LWRegex LWRegex;
 
-// Row counts per line and a Fenwick tree over them. Use from one thread at a time.
+// Row counts per line and a Fenwick tree over them. Use from one thread at a time. While
+// `lw_rows_apply_change` or `lw_rows_measure` runs, other calls on the index (from its width
+// callback) are refused and freeing it waits for that call.
 typedef struct LWRowIndex LWRowIndex;
 
 // A contiguous, immutable copy of (or view on) one text (opaque, shareable). Free with `lw_snapshot_free`.
@@ -79,7 +81,8 @@ typedef struct LWSnapshot LWSnapshot;
 // An immutable text (opaque). Free with `lw_table_free`.
 typedef struct LWTable LWTable;
 
-// Per-scalar cell widths (Rust `CellWidthTable`). Use from one thread at a time.
+// Per-scalar cell widths (Rust `CellWidthTable`). Use from one thread at a time. While a call
+// measures through it, other calls on the table are refused and freeing it waits for that call.
 typedef struct LWWidths LWWidths;
 
 typedef int32_t LWStatus;
@@ -186,7 +189,8 @@ typedef struct LWSaveOptions {
 typedef size_t (*LWMeasureCallback)(void *ctx, uint32_t scalar);
 
 // Where widths come from. `widths` may be NULL (then `measure` gives every non-ASCII width);
-// at least one of the two must be set.
+// at least one of the two must be set. A call taking a source refuses it (invalid argument) when
+// its table is already in use by an outer call, for example from inside `measure`.
 typedef struct LWWidthSource {
   struct LWWidths *widths;
   void *ctx;
@@ -422,20 +426,23 @@ size_t lw_unencodable_count(const struct LWTable *table, uint8_t encoding);
 
 struct LWWidths *lw_widths_new(bool full_width_grid);
 
+// Inside a measure callback of a call using `w`, the table is freed when that call ends.
+//
 // # Safety
 // `w` must come from this library and not be used afterwards (NULL is allowed).
 void lw_widths_free(struct LWWidths *w);
 
 // Changes when a width that layouts may have used changes (see `CellWidthTable::revision`).
+// 0 while a call is measuring through `w`.
 //
 // # Safety
 // `w` must be a live table.
 uint64_t lw_widths_revision(const struct LWWidths *w);
 
-// Forgets every measured width.
+// Forgets every measured width (not while a call is measuring through `w`).
 //
 // # Safety
-// `w` must be a live table not used elsewhere during the call.
+// `w` must be a live table not used by another thread during the call.
 void lw_widths_clear_measured(struct LWWidths *w);
 
 // Width of `scalar` in cells from `src` (measuring it if needed).
@@ -763,13 +770,23 @@ void lw_rows_set_row_count(struct LWRowIndex *r, size_t line, size_t count);
 // `r` must be a live index not used elsewhere during the call.
 void lw_rows_reset(struct LWRowIndex *r, size_t line_count);
 
+// Sets the layout parameters and width revision the counts are for, so counts set before the first
+// measuring (`lw_rows_set_row_count`) are kept. Forgets every count if they differ from before.
+// Returns true if they did.
+//
+// # Safety
+// `r` a live index and `src` (see `LWWidthSource`) used by no other thread during the call; `p` readable.
+bool lw_rows_configure(struct LWRowIndex *r,
+                       const struct LWLayoutParams *p,
+                       const struct LWWidthSource *src);
+
 // Follows an edit of `t` (the text after it): the changed lines are measured now (up to 20,000),
 // or left to `lw_rows_measure` beyond that. A change of layout parameters or width revision
 // starts over.
 //
 // # Safety
-// `r` a live index and `src` (see `LWWidthSource`) not used elsewhere during the call; `t` a live
-// table; `p` readable.
+// `r` a live index and `src` (see `LWWidthSource`) used by no other thread during the call; `t` a
+// live table; `p` readable.
 LWStatus lw_rows_apply_change(struct LWRowIndex *r,
                               size_t first_line,
                               size_t old_last_line,
@@ -779,7 +796,8 @@ LWStatus lw_rows_apply_change(struct LWRowIndex *r,
                               const struct LWWidthSource *src);
 
 // Measures lines from `lw_rows_measured_up_to`, at most `max_lines` and for about `budget_seconds`
-// (negative: no limit). Returns the number of lines measured.
+// (negative: no limit). Returns the number of lines measured (0 if the widths changed during the
+// call, which starts the measuring over).
 //
 // # Safety
 // As `lw_rows_apply_change`.

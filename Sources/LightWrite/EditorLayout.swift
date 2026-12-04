@@ -201,6 +201,8 @@ final class EditorLayout {
             return
         }
         let index = RowIndex(lineCount: model.table.lineCount)
+        // Configured before use, so counts that drawing sets before the first measuring are kept.
+        index.configure(params: params, widths: widths.table)
         rows = index
         if model.table.length < 4 << 20 {
             index.measure(table: model.table, params: params, widths: widths.table)

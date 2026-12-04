@@ -15,6 +15,7 @@ use std::ffi::{c_char, CString};
 use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod grep;
 mod io;
@@ -141,6 +142,88 @@ pub(crate) unsafe fn free_handle<T>(p: *mut T) {
     if !p.is_null() {
         // SAFETY: the caller's contract.
         let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(p) })));
+    }
+}
+
+/// Marks a handle that a call is using while it runs a callback, so the callback cannot reach the
+/// same handle again: other calls on it are refused, and freeing it waits for the outer call to end.
+#[derive(Default)]
+pub(crate) struct InUse {
+    busy: AtomicBool,
+    free_pending: AtomicBool,
+}
+
+/// A handle with an [`InUse`] mark.
+pub(crate) trait Marked: Sized {
+    /// # Safety
+    /// `this` must be a live handle; the result must not create a reference to the rest of it.
+    unsafe fn in_use<'a>(this: *const Self) -> &'a InUse;
+}
+
+/// The mark held by one call; dropping it ends the use (and frees the handle if that was asked meanwhile).
+pub(crate) struct Busy<T: Marked> {
+    handle: *mut T,
+}
+
+impl<T: Marked> Busy<T> {
+    /// Marks `handle` in use; None (with the error set) if it is NULL or already in use.
+    ///
+    /// # Safety
+    /// `handle` must be NULL or a live handle from [`into_handle`].
+    pub(crate) unsafe fn acquire(handle: *mut T) -> Option<Self> {
+        if handle.is_null() {
+            set_error("null argument");
+            return None;
+        }
+        if unsafe { T::in_use(handle) }.busy.swap(true, Ordering::Acquire) {
+            set_error("handle in use by a callback of an outer call");
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    pub(crate) fn handle(&self) -> *mut T {
+        self.handle
+    }
+}
+
+impl<T: Marked> Drop for Busy<T> {
+    fn drop(&mut self) {
+        // SAFETY: the handle stays live while marked (a free waits for us).
+        let u = unsafe { T::in_use(self.handle) };
+        u.busy.store(false, Ordering::Release);
+        if u.free_pending.load(Ordering::Acquire) {
+            // SAFETY: the free was asked for while we held the mark; nothing uses the handle now.
+            unsafe { free_handle(self.handle) };
+        }
+    }
+}
+
+/// True (with the error set) if `handle` is marked in use, so it must not be touched now.
+///
+/// # Safety
+/// `handle` must be NULL or a live handle.
+pub(crate) unsafe fn is_busy<T: Marked>(handle: *const T) -> bool {
+    let busy = !handle.is_null() && unsafe { T::in_use(handle) }.busy.load(Ordering::Acquire);
+    if busy {
+        set_error("handle in use by a callback of an outer call");
+    }
+    busy
+}
+
+/// Frees a marked handle, or, if a call is using it, has that call free it when it ends.
+///
+/// # Safety
+/// As [`free_handle`].
+pub(crate) unsafe fn free_marked<T: Marked>(handle: *mut T) {
+    if handle.is_null() {
+        return;
+    }
+    let u = unsafe { T::in_use(handle) };
+    if u.busy.load(Ordering::Acquire) {
+        u.free_pending.store(true, Ordering::Release);
+    } else {
+        unsafe { free_handle(handle) };
     }
 }
 

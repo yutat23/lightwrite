@@ -421,10 +421,12 @@ extension EditorView: NSMenuItemValidation {
         max(0, (cells + cellsPerHalf - 1) / cellsPerHalf)
     }
 
+    /// Width of `s` in cells laid out from cell 0 (tab stops from there), walked by the core in one call.
     private func textCells(_ s: String) -> Int {
-        var c = 0
-        for u in s.unicodeScalars { let tab = layout.params.tabWidth * cellsPerHalf; c += u.value == 9 ? tab - c % tab : layout.widths.cells(u.value) }
-        return c
+        var s = s
+        return s.withUTF8 { p in
+            CellWalker(bytes: p, params: layout.params, widths: layout.widths.table).cell(atByte: p.count, from: LineLayout.Mark(byte: 0, cell: 0))
+        }
     }
 
     /// Replaces the box contents on every line with `text` (lines distributed if counts match).

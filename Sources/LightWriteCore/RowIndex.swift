@@ -33,6 +33,13 @@ public final class RowIndex {
     /// `lineCount` lines of one row, nothing measured.
     public func reset(lineCount: Int) { lw_rows_reset(raw, cSize(lineCount)) }
 
+    /// Sets the layout parameters and widths the counts are for, so counts set before the first
+    /// `measure` are kept. Forgets every count if they differ from before.
+    public func configure(params: LayoutParams, widths: WidthTable) {
+        var p = params.c
+        _ = WidthProvider.table(widths).withSource { lw_rows_configure(raw, &p, $0) }
+    }
+
     /// Follows an edit (`table` is the text after it): changed lines are measured now, up to
     /// 20,000; beyond that they are left to `measure`.
     public func apply(_ change: TextChange, table: PieceTable, params: LayoutParams, widths: WidthTable) {

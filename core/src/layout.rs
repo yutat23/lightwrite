@@ -768,7 +768,8 @@ impl Clone for CellWidthTable {
     fn clone(&self) -> Self {
         Self {
             full_width_grid: self.full_width_grid,
-            revision: self.revision,
+            // A copy can change apart from the original, so it must not share its revisions.
+            revision: next_width_revision(),
             table: self.table.clone(),
             estimated: self.estimated.iter().map(|w| AtomicU64::new(w.load(Ordering::Relaxed))).collect(),
         }

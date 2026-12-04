@@ -59,13 +59,23 @@ pub struct LWCellStep {
 /// Returns the width in cells of `scalar`.
 pub type LWMeasureCallback = Option<unsafe extern "C" fn(ctx: *mut c_void, scalar: u32) -> usize>;
 
-/// Per-scalar cell widths (Rust `CellWidthTable`). Use from one thread at a time.
+/// Per-scalar cell widths (Rust `CellWidthTable`). Use from one thread at a time. While a call
+/// measures through it, other calls on the table are refused and freeing it waits for that call.
 pub struct LWWidths {
     table: CellWidthTable,
+    in_use: InUse,
+}
+
+impl Marked for LWWidths {
+    unsafe fn in_use<'a>(this: *const Self) -> &'a InUse {
+        // SAFETY: the caller's contract; only the mark is borrowed.
+        unsafe { &*std::ptr::addr_of!((*this).in_use) }
+    }
 }
 
 /// Where widths come from. `widths` may be NULL (then `measure` gives every non-ASCII width);
-/// at least one of the two must be set.
+/// at least one of the two must be set. A call taking a source refuses it (invalid argument) when
+/// its table is already in use by an outer call, for example from inside `measure`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct LWWidthSource {
@@ -79,6 +89,8 @@ pub(crate) struct Widths<'a> {
     table: Option<RefCell<&'a mut CellWidthTable>>,
     ctx: *mut c_void,
     measure: Option<unsafe extern "C" fn(*mut c_void, u32) -> usize>,
+    // Dropped after `table`: the table's mark, held for the whole call.
+    _busy: Option<Busy<LWWidths>>,
 }
 
 impl Widths<'_> {
@@ -87,14 +99,18 @@ impl Widths<'_> {
         self.table.as_ref().map(|t| t.borrow().revision())
     }
 
+    /// None if the source has neither table nor callback, or its table is in use by an outer call.
+    ///
     /// # Safety
-    /// `src.widths` must be a live table or NULL, used by nothing else during the borrow.
+    /// `src.widths` must be a live table or NULL, used by no other thread during the borrow.
     unsafe fn new(src: &LWWidthSource) -> Option<Self> {
-        let table = unsafe { src.widths.as_mut() }.map(|w| RefCell::new(&mut w.table));
-        if table.is_none() && src.measure.is_none() {
+        if src.widths.is_null() && src.measure.is_none() {
             return None;
         }
-        Some(Self { table, ctx: src.ctx, measure: src.measure })
+        let busy = if src.widths.is_null() { None } else { Some(unsafe { Busy::acquire(src.widths) }?) };
+        // SAFETY: marked, so no other call borrows the table until `busy` drops (after `table`).
+        let table = busy.as_ref().map(|b| RefCell::new(unsafe { &mut *std::ptr::addr_of_mut!((*b.handle()).table) }));
+        Some(Self { table, ctx: src.ctx, measure: src.measure, _busy: busy })
     }
 
     pub(crate) fn cells(&self, v: u32) -> usize {
@@ -131,34 +147,43 @@ pub(crate) fn params(p: *const LWLayoutParams) -> Option<LayoutParams> {
 
 #[no_mangle]
 pub extern "C" fn lw_widths_new(full_width_grid: bool) -> *mut LWWidths {
-    guard_value(std::ptr::null_mut(), || into_handle(LWWidths { table: CellWidthTable::new(full_width_grid) }))
+    guard_value(std::ptr::null_mut(), || into_handle(LWWidths { table: CellWidthTable::new(full_width_grid), in_use: InUse::default() }))
 }
 
+/// Inside a measure callback of a call using `w`, the table is freed when that call ends.
+///
 /// # Safety
 /// `w` must come from this library and not be used afterwards (NULL is allowed).
 #[no_mangle]
 pub unsafe extern "C" fn lw_widths_free(w: *mut LWWidths) {
-    unsafe { free_handle(w) }
+    unsafe { free_marked(w) }
 }
 
 /// Changes when a width that layouts may have used changes (see `CellWidthTable::revision`).
+/// 0 while a call is measuring through `w`.
 ///
 /// # Safety
 /// `w` must be a live table.
 #[no_mangle]
 pub unsafe extern "C" fn lw_widths_revision(w: *const LWWidths) -> u64 {
-    guard_value(0, || unsafe { w.as_ref() }.map_or(0, |w| w.table.revision()))
+    guard_value(0, || {
+        if unsafe { is_busy(w) } {
+            return 0;
+        }
+        unsafe { w.as_ref() }.map_or(0, |w| w.table.revision())
+    })
 }
 
-/// Forgets every measured width.
+/// Forgets every measured width (not while a call is measuring through `w`).
 ///
 /// # Safety
-/// `w` must be a live table not used elsewhere during the call.
+/// `w` must be a live table not used by another thread during the call.
 #[no_mangle]
 pub unsafe extern "C" fn lw_widths_clear_measured(w: *mut LWWidths) {
     guard_value((), || {
-        if let Some(w) = unsafe { w.as_mut() } {
-            w.table.clear_measured();
+        if let Some(b) = unsafe { Busy::acquire(w) } {
+            // SAFETY: marked for this call.
+            unsafe { &mut *std::ptr::addr_of_mut!((*b.handle()).table) }.clear_measured();
         }
     })
 }

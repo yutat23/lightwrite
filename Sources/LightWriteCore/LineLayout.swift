@@ -299,18 +299,26 @@ public struct CellWalker {
         return (m.byte, m.cell)
     }
 
-    /// Calls `body` with every character from `mark` up to byte `end`, walked in one call.
+    /// Calls `body` with every character from `mark` up to byte `end`, walked a batch at a time
+    /// (so a long run of narrow characters does not need one step per byte at once).
     public func forEachStep(from mark: LineLayout.Mark, to end: Int,
                             _ body: (_ scalar: UInt32, _ len: Int, _ width: Int, _ cell: Int) -> Void) {
-        let capacity = max(0, min(end, bytes.count) - mark.byte)
-        guard capacity > 0 else { return }
-        let steps = [LWCellStep](unsafeUninitializedCapacity: capacity) { buf, n in
-            n = call { lw_walk_row($0, $1, $2, $3, mark.c, cSize(end), buf.baseAddress, buf.count) }
-        }
-        var cell = mark.cell
-        for s in steps {
-            body(s.scalar, Int(s.len), s.width, cell)
-            cell += s.width
+        let end = min(end, bytes.count)
+        guard end > mark.byte else { return }
+        let capacity = min(end - mark.byte, 4096)
+        var steps = [LWCellStep](repeating: LWCellStep(), count: capacity)
+        var (byte, cell) = (mark.byte, mark.cell)
+        while byte < end {
+            let from = LineLayout.Mark(byte: byte, cell: cell)
+            let n = steps.withUnsafeMutableBufferPointer { buf in
+                call { lw_walk_row($0, $1, $2, $3, from.c, cSize(end), buf.baseAddress, buf.count) }
+            }
+            if n == 0 { return }
+            for s in steps[..<n] {
+                body(s.scalar, Int(s.len), s.width, cell)
+                cell += s.width
+                byte += Int(s.len)
+            }
         }
     }
 }
