@@ -68,7 +68,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "LightWriteFFICheck",
-            dependencies: ["LightWriteCoreSwift", "CLightWriteFFI"],
+            dependencies: ["LightWriteCore", "LightWriteCoreSwift"],
             path: "Tests/LightWriteFFICheck"
         ),
         .executableTarget(

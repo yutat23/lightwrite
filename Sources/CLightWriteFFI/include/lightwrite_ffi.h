@@ -7,6 +7,29 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define LW_ENCODING_UTF8 0
+
+#define LW_ENCODING_UTF16LE 1
+
+#define LW_ENCODING_UTF16BE 2
+
+#define LW_ENCODING_SHIFT_JIS 3
+
+#define LW_ENCODING_EUC_JP 4
+
+#define LW_ENCODING_ISO2022JP 5
+
+#define LW_ENCODING_WINDOWS1252 6
+
+// No forced encoding: detect it.
+#define LW_ENCODING_DETECT 255
+
+#define LW_LINE_ENDING_LF 0
+
+#define LW_LINE_ENDING_CRLF 1
+
+#define LW_LINE_ENDING_CR 2
+
 #define LW_EDIT_TYPING 0
 
 #define LW_EDIT_DELETE_BACKWARD 1
@@ -14,9 +37,6 @@
 #define LW_EDIT_DELETE_FORWARD 2
 
 #define LW_EDIT_OTHER 3
-
-// Loaded document text (read-only for now).
-typedef struct LWDocument LWDocument;
 
 // Document text plus selections and undo history (opaque). Free with `lw_model_free`.
 typedef struct LWModel LWModel;
@@ -26,18 +46,31 @@ typedef struct LWTable LWTable;
 
 typedef int32_t LWStatus;
 
-// Facts about a loaded file. Enum values match the order of the Swift `TextEncoding` / `LineEnding` cases.
+// Facts about a loaded file. Codes follow the order of the Swift `TextEncoding` / `LineEnding` cases.
 typedef struct LWLoadInfo {
-  // 0 UTF-8, 1 UTF-16 LE, 2 UTF-16 BE, 3 Shift_JIS, 4 EUC-JP, 5 ISO-2022-JP, 6 Windows-1252
+  // `LW_ENCODING_*`
   uint8_t encoding;
   bool has_bom;
-  // 0 LF, 1 CRLF, 2 CR
+  // `LW_LINE_ENDING_*`
   uint8_t line_ending;
   bool mixed_line_endings;
+  // Byte sequences replaced with U+FFFD while decoding.
   uint64_t invalid_sequences;
 } LWLoadInfo;
 
-// Receives a borrowed byte view; `bytes` is valid only during the call.
+// How to encode a table.
+typedef struct LWSaveOptions {
+  // `LW_ENCODING_*`
+  uint8_t encoding;
+  // Write a byte order mark (ignored for encodings without one).
+  bool bom;
+  // `LW_LINE_ENDING_*`
+  uint8_t line_ending;
+  // Save even when some characters become `?`.
+  bool allow_lossy;
+} LWSaveOptions;
+
+// Receives a borrowed byte view, valid only during the call.
 typedef void (*LWBytesCallback)(void *ctx, const uint8_t *bytes, size_t len);
 
 // Counters and history flags of a model.
@@ -93,6 +126,12 @@ typedef bool (*LWSpanCallback)(void *ctx, const uint8_t *bytes, size_t len);
 
 #define LW_STATUS_INVALID_ARGUMENT 4
 
+// Some characters cannot be represented in the chosen encoding.
+#define LW_STATUS_UNENCODABLE 5
+
+// A save failed after the original file started to change.
+#define LW_STATUS_INTERRUPTED 6
+
 #define LW_STATUS_PANIC 99
 
 #ifdef __cplusplus
@@ -103,42 +142,59 @@ extern "C" {
 // Valid until the next failing call on the same thread.
 const char *lw_last_error_message(void);
 
-// Loads a file. `path` is UTF-8 (not NUL-terminated) of `path_len` bytes.
+// OS error code (`errno`, or the Win32 error on Windows) of the last failed call on this thread, or 0.
+int32_t lw_last_error_os_code(void);
+
+// Loads a file into a new table (decoded to UTF-8, line endings normalised to LF, BOM removed).
+// `path` is `path_len` bytes, not NUL-terminated (UTF-8 on Windows). `encoding` is `LW_ENCODING_DETECT` or a forced encoding.
 //
 // # Safety
-// `path` must point to `path_len` readable bytes; `out` must be a valid pointer.
-LWStatus lw_document_load_file(const uint8_t *path, size_t path_len, struct LWDocument **out);
+// `path` must point to `path_len` bytes; `out` and `info` must be writable.
+LWStatus lw_load_file(const uint8_t *path,
+                      size_t path_len,
+                      uint8_t encoding,
+                      struct LWTable **out,
+                      struct LWLoadInfo *info);
 
-// Frees a document (NULL is allowed).
+// Decodes bytes in memory into a new table (as `lw_load_file`).
 //
 // # Safety
-// `doc` must come from `lw_document_load_file` and not be used afterwards.
-void lw_document_free(struct LWDocument *doc);
+// `bytes` must point to `len` bytes (NULL when 0); `out` and `info` must be writable.
+LWStatus lw_load_bytes(const uint8_t *bytes,
+                       size_t len,
+                       uint8_t encoding,
+                       struct LWTable **out,
+                       struct LWLoadInfo *info);
 
-// # Safety
-// `doc` must be a live document.
-struct LWLoadInfo lw_document_info(const struct LWDocument *doc);
-
-// Text length in bytes (UTF-8, newlines normalized to LF, BOM excluded).
+// Saves `table` to `path` (replacing the file safely; links are followed). Characters that do not
+// fit the encoding fail with `LW_STATUS_UNENCODABLE` and their count in `*unencodable`, writing
+// nothing, unless `allow_lossy` is set. `LW_STATUS_INTERRUPTED`: the original may be changed; the
+// message names where the new contents (and the original) are.
 //
 // # Safety
-// `doc` must be a live document.
-size_t lw_document_length(const struct LWDocument *doc);
+// `table` must be a live table; `path` must point to `path_len` bytes; `options` readable; `unencodable` writable (or NULL).
+LWStatus lw_save_file(const struct LWTable *table,
+                      const uint8_t *path,
+                      size_t path_len,
+                      const struct LWSaveOptions *options,
+                      size_t *unencodable);
 
-// Number of lines (line feeds + 1).
+// Encodes `table` as `options` says, passing the bytes to `cb` in chunks of about 1 MiB.
+// `*unencodable` gets the number of characters written as `?` (`allow_lossy` is ignored).
 //
 // # Safety
-// `doc` must be a live document.
-size_t lw_document_line_count(const struct LWDocument *doc);
+// `table` must be a live table; `options` readable; `cb` must not keep the pointers; `unencodable` writable (or NULL).
+LWStatus lw_encode(const struct LWTable *table,
+                   const struct LWSaveOptions *options,
+                   void *ctx,
+                   LWBytesCallback cb,
+                   size_t *unencodable);
 
-// Calls `cb` once with the bytes of 0-based `line` (without its LF).
+// Number of characters of `table` that cannot be represented in `encoding` (0 for UTF-8 / UTF-16).
 //
 // # Safety
-// `doc` must be a live document; `cb` must not keep the pointer after returning.
-LWStatus lw_document_with_line(const struct LWDocument *doc,
-                               size_t line,
-                               void *ctx,
-                               LWBytesCallback cb);
+// `table` must be a live table.
+size_t lw_unencodable_count(const struct LWTable *table, uint8_t encoding);
 
 // A model over a copy of `table` (shares its pieces), with one caret at 0 and no history.
 //

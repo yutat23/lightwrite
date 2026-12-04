@@ -470,6 +470,25 @@ Windows のクラウド専用ファイル、長い行での二乗時間、ハイ
 アプリ: スクロール・cold スクロールは同等。入力 + 描画は 95MB ASCII で 1.24 → 1.31 ms、折り返しあり 10.1 → 11.5 ms、日本語 1.42 → 1.69 ms
 (3f2 の後にまとめて見直す)。メモリは上記のコピー分増える。
 
+### 3b2: 読み込み・保存・文字コード(2026-12-04)
+
+`TextLoader` / `TextWriter` を Rust(`ffi/src/io.rs`: `lw_load_file` / `lw_load_bytes` / `lw_save_file` / `lw_encode` / `lw_unencodable_count`)にした。
+読み込んだ本文は Rust の表になり、3b1 の仮のコピーは無くなった。
+
+- `TextIOError` に `modifiedDuringLoad`(読み込み中の変更)と `interrupted`(元のファイルが変わり始めた後の保存失敗。新しい内容と元の
+  ファイルの場所を文面に含む)を足した。保存の入出力エラーは `errno` を `POSIXError` で返す(`lw_last_error_os_code`)。
+  読み込みの入出力エラーは今どおり `cannotOpen(path)`。
+- 保存は段階 2f の方式(一時ファイル → 置き換え、`fsync` あり)。アプリでは NSDocument が一時フォルダの新しいファイルに書かせるので、
+  そこへの新規作成になる。
+- Swift の `EncodingDetector` と iconv は、まだ Swift の Grep が使うので 3e まで残す。
+- `LightWriteFFICheck` は `LightWriteCore`(Rust)と `LightWriteCoreSwift` の `TextLoader` を比べ、さらに全文字コード × 改行 × BOM で
+  `TextWriter.data` と `unencodableCount` を比べる。既知の差(2c): ISO-2022-JP で変換できない文字の `?` を Rust は ASCII に戻してから書く
+  (iconv は 2 バイトの並びの中に書いてしまう)ので、その場合だけバイト比較を外す。
+
+ベンチ(Swift → Rust): 読み込み 95MB LF 81 → 95 ms、CRLF 216 → 102 ms、24MB Shift_JIS 527 → 87 ms。
+保存 95MB UTF-8 LF 28 → 92 ms、CRLF 61 → 140 ms(`fsync` の分。2f で決めた耐久性のため)、Shift_JIS 179 → 91 ms。
+メモリ(`footprint` で日本語 23MB を開いた状態): Swift 181 MB、Rust 180 MB。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |

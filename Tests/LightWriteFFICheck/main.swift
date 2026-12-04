@@ -1,8 +1,9 @@
-import CLightWriteFFI
 import Foundation
+import LightWriteCore
 import LightWriteCoreSwift
 
-// Loads files with both the Swift core and the Rust core (through the C ABI) and compares the results.
+// Loads files with the Swift core (LightWriteCoreSwift) and the Rust core (LightWriteCore) and compares
+// the results, then encodes them back with every encoding / line ending / BOM and compares the bytes.
 // With no arguments it checks a set of generated edge-case files; with paths it checks those files
 // (all lines up to 2M lines, otherwise a sample) and prints load times.
 // Build the Rust library first: scripts/build-core.sh
@@ -14,64 +15,72 @@ func fail(_ msg: String) {
     print("  ✗ \(msg)")
 }
 
-final class Collector {
-    var bytes: [UInt8] = []
-}
-
-func rustLine(_ doc: OpaquePointer, _ line: Int) -> [UInt8] {
-    let c = Collector()
-    let ctx = Unmanaged.passUnretained(c).toOpaque()
-    let status = lw_document_with_line(doc, line, ctx) { ctx, p, n in
-        let c = Unmanaged<Collector>.fromOpaque(ctx!).takeUnretainedValue()
-        if let p { c.bytes = Array(UnsafeBufferPointer(start: p, count: n)) }
-    }
-    if status != LW_STATUS_OK { fail("line \(line): status \(status)") }
-    return c.bytes
-}
-
 func check(_ path: String) {
     let url = URL(fileURLWithPath: path)
     print(path)
     let t0 = Date()
-    let swiftResult = Result { try TextLoader.load(url: url) }
+    let swiftResult = Result { try LightWriteCoreSwift.TextLoader.load(url: url) }
     let tSwift = Date().timeIntervalSince(t0)
-    var doc: OpaquePointer?
     let t1 = Date()
-    let status = Array(path.utf8).withUnsafeBufferPointer { lw_document_load_file($0.baseAddress, $0.count, &doc) }
+    let rustResult = Result { try LightWriteCore.TextLoader.load(url: url) }
     let tRust = Date().timeIntervalSince(t1)
-    defer { lw_document_free(doc) }
 
     guard case .success(let loaded) = swiftResult else {
-        if status == LW_STATUS_OK { fail("Swift failed but Rust loaded it") } else { print("  both failed (ok)") }
+        if case .success = rustResult { fail("Swift failed but Rust loaded it") } else { print("  both failed (ok)") }
         return
     }
-    guard status == LW_STATUS_OK, let doc else {
-        let message = lw_last_error_message().map { String(cString: $0) } ?? ""
-        fail("Rust failed (\(status)): \(message); Swift loaded it as \(loaded.encoding)")
+    let r: LightWriteCore.LoadedText
+    switch rustResult {
+    case .success(let v): r = v
+    case .failure(let e):
+        fail("Rust failed: \(e.localizedDescription); Swift loaded it as \(loaded.encoding)")
         return
     }
     print(String(format: "  load: Swift %.3f s, Rust %.3f s", tSwift, tRust))
-    let info = lw_document_info(doc)
     let t = loaded.table
-    let expectedEncoding = TextEncoding.allCases.firstIndex(of: loaded.encoding)!
-    let expectedEnding = LineEnding.allCases.firstIndex(of: loaded.lineEnding)!
-    if Int(info.encoding) != expectedEncoding { fail("encoding \(info.encoding) vs \(loaded.encoding)") }
-    if info.has_bom != loaded.hasBOM { fail("BOM \(info.has_bom) vs \(loaded.hasBOM)") }
-    if Int(info.line_ending) != expectedEnding { fail("line ending \(info.line_ending) vs \(loaded.lineEnding)") }
-    if info.mixed_line_endings != loaded.mixedLineEndings { fail("mixed \(info.mixed_line_endings) vs \(loaded.mixedLineEndings)") }
-    if Int(info.invalid_sequences) != loaded.invalidSequences { fail("invalid \(info.invalid_sequences) vs \(loaded.invalidSequences)") }
-    if lw_document_length(doc) != t.length { fail("length \(lw_document_length(doc)) vs \(t.length)") }
-    let lines = lw_document_line_count(doc)
+    if r.encoding.rawValue != loaded.encoding.rawValue { fail("encoding \(r.encoding) vs \(loaded.encoding)") }
+    if r.hasBOM != loaded.hasBOM { fail("BOM \(r.hasBOM) vs \(loaded.hasBOM)") }
+    if r.lineEnding.rawValue != loaded.lineEnding.rawValue { fail("line ending \(r.lineEnding) vs \(loaded.lineEnding)") }
+    if r.mixedLineEndings != loaded.mixedLineEndings { fail("mixed \(r.mixedLineEndings) vs \(loaded.mixedLineEndings)") }
+    if r.invalidSequences != loaded.invalidSequences { fail("invalid \(r.invalidSequences) vs \(loaded.invalidSequences)") }
+    if r.table.length != t.length { fail("length \(r.table.length) vs \(t.length)") }
+    if r.table.utf16Length != t.utf16Length { fail("UTF-16 length \(r.table.utf16Length) vs \(t.utf16Length)") }
+    let lines = r.table.lineCount
     if lines != t.lineCount { fail("lines \(lines) vs \(t.lineCount)"); return }
     var rng = SystemRandomNumberGenerator()
     let sample: [Int] = lines <= 2_000_000 ? Array(0..<lines) : (0..<100_000).map { _ in Int.random(in: 0..<lines, using: &rng) } + [0, lines - 1]
     var mismatched = 0
-    for line in sample where rustLine(doc, line) != t.bytes(in: t.lineRange(line)) {
+    for line in sample where r.table.bytes(in: r.table.lineRange(line)) != t.bytes(in: t.lineRange(line)) {
         mismatched += 1
         if mismatched <= 3 { fail("line \(line) differs") }
     }
     if mismatched > 3 { fail("\(mismatched) lines differ in total") }
     if mismatched == 0 { print("  ✓ \(lines) lines (\(sample.count) compared), \(loaded.encoding), \(loaded.lineEnding)") }
+
+    // Encoding back: every encoding, BOM and line ending (small files only).
+    guard t.length <= 1 << 20 else { return }
+    for enc in LightWriteCoreSwift.TextEncoding.allCases {
+        let renc = LightWriteCore.TextEncoding(rawValue: enc.rawValue)!
+        // Known difference (docs/WINDOWS-PORT.md 2c): for ISO-2022-JP the Rust core writes the `?` of an
+        // unencodable character in ASCII, where iconv leaves it inside a two-byte run.
+        let lossyJIS = enc == .iso2022JP && LightWriteCoreSwift.TextWriter.unencodableCount(t, encoding: enc) > 0
+        for le in LightWriteCoreSwift.LineEnding.allCases {
+            let rle = LightWriteCore.LineEnding(rawValue: le.rawValue)!
+            for bom in enc.supportsBOM ? [false, true] : [false] {
+                let a = try? LightWriteCoreSwift.TextWriter.data(t, encoding: enc, bom: bom, lineEnding: le)
+                let b = try? LightWriteCore.TextWriter.data(r.table, encoding: renc, bom: bom, lineEnding: rle)
+                if a != b && !lossyJIS {
+                    let x = a ?? [], y = b ?? []
+                    let i = zip(x, y).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? min(x.count, y.count)
+                    func hex(_ v: [UInt8]) -> String { v[max(0, i - 8)..<min(v.count, i + 12)].map { String(format: "%02x", $0) }.joined(separator: " ") }
+                    fail("encoded \(enc) \(le) bom=\(bom) differs at \(i) (\(x.count) vs \(y.count) bytes)\n      Swift: \(hex(x))\n      Rust:  \(hex(y))")
+                }
+            }
+        }
+        let ua = LightWriteCoreSwift.TextWriter.unencodableCount(t, encoding: enc)
+        let ub = LightWriteCore.TextWriter.unencodableCount(r.table, encoding: renc)
+        if ua != ub { fail("unencodable \(enc): \(ub) vs \(ua)") }
+    }
 }
 
 func generatedCases() -> [String] {
