@@ -2,8 +2,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::core::*;
+use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::System::Com::*;
@@ -14,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::commands;
 use crate::render::CellRenderer;
 use crate::util::log;
-use crate::{frame, selftest, view};
+use crate::{file, frame, selftest, settings, statusbar, view};
 
 pub struct Shared {
     pub d2d: ID2D1Factory,
@@ -23,12 +25,18 @@ pub struct Shared {
     pub renderer: IDWriteTextRenderer,
 }
 
+static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
-    static WINDOWS: Cell<usize> = const { Cell::new(0) };
+    static FRAMES: RefCell<Vec<(u64, HWND)>> = const { RefCell::new(Vec::new()) };
     /// An IME composition is in progress in some editor (accelerators must not take its keys).
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
     static EXIT_CODE: Cell<i32> = const { Cell::new(0) };
+}
+
+pub fn next_doc_id() -> u64 {
+    NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The shared objects (cheap COM clones).
@@ -36,7 +44,12 @@ pub fn shared() -> Shared {
     SHARED.with(|s| {
         let s = s.borrow();
         let s = s.as_ref().expect("app not started");
-        Shared { d2d: s.d2d.clone(), dw: s.dw.clone(), dw2: s.dw2.clone(), renderer: s.renderer.clone() }
+        Shared {
+            d2d: s.d2d.clone(),
+            dw: s.dw.clone(),
+            dw2: s.dw2.clone(),
+            renderer: s.renderer.clone(),
+        }
     })
 }
 
@@ -44,18 +57,33 @@ pub fn set_composing(on: bool) {
     COMPOSING.with(|c| c.set(on));
 }
 
-pub fn window_opened() {
-    WINDOWS.with(|w| w.set(w.get() + 1));
+pub fn window_opened(doc_id: u64, hwnd: HWND) {
+    FRAMES.with(|f| f.borrow_mut().push((doc_id, hwnd)));
 }
 
 /// Quits after the last window closes.
-pub fn window_closed() {
-    let left = WINDOWS.with(|w| {
-        w.set(w.get().saturating_sub(1));
-        w.get()
+pub fn window_closed(hwnd: HWND) {
+    let left = FRAMES.with(|f| {
+        let mut list = f.borrow_mut();
+        list.retain(|&(_, h)| h != hwnd);
+        list.len()
     });
     if left == 0 {
         unsafe { PostQuitMessage(EXIT_CODE.with(|c| c.get())) };
+    }
+}
+
+pub fn open_frames() -> Vec<HWND> {
+    FRAMES.with(|f| f.borrow().iter().map(|&(_, h)| h).collect())
+}
+
+pub fn frame_by_doc_id(doc_id: u64) -> Option<HWND> {
+    FRAMES.with(|f| f.borrow().iter().find(|&&(id, _)| id == doc_id).map(|&(_, h)| h))
+}
+
+pub fn refresh_theme_all_frames() {
+    for hwnd in open_frames() {
+        frame::apply_theme(hwnd);
     }
 }
 
@@ -77,15 +105,23 @@ pub fn run() -> i32 {
 fn start() -> Result<i32> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        let Some(instance_mutex) = file::acquire_single_instance_or_forward(&paths) else {
+            return Ok(0);
+        };
+
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        settings::init();
+        file::init_recent();
+
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let dw2 = dw.cast::<IDWriteFactory2>().ok();
         SHARED.with(|s| *s.borrow_mut() = Some(Shared { d2d, dw, dw2, renderer: CellRenderer.into() }));
         frame::register()?;
         view::register()?;
+        statusbar::register()?;
 
-        let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
             selftest::start()?;
         } else if let Ok(path) = std::env::var("LIGHTWRITE_BENCH_FILE") {
@@ -113,6 +149,9 @@ fn start() -> Result<i32> {
         SHARED.with(|s| s.borrow_mut().take());
         log("exit");
         CoUninitialize();
+        if !instance_mutex.is_invalid() {
+            let _ = CloseHandle(instance_mutex);
+        }
         Ok(msg.wParam.0 as i32)
     }
 }

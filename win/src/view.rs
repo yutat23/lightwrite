@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,9 @@ use lightwrite_core::layout::{CellWalker, LayoutParams, Mark};
 use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection, TextChange, TextEdit, TextModel};
 use lightwrite_core::nav::TextNavigation;
+use lightwrite_core::save::SaveOptions;
 use lightwrite_core::PieceTable;
+use lightwrite_editor::document::{format_status_bar_with_caret, DocumentState, StatusBarInfo};
 use lightwrite_editor::layout::{EditorLayout, LineEntry, Widths};
 use lightwrite_editor::rect::RectSelection;
 use windows::core::*;
@@ -35,32 +38,19 @@ use crate::app;
 use crate::clipboard;
 use crate::commands::Command;
 use crate::edit::beep;
+use crate::file::LoadedDocument;
 use crate::frame;
 use crate::mouse::{self, MouseState};
 use crate::ime::{self, complete_composition, has_comp, update_ime_windows, Comp};
 use crate::render::{DrawCtx, RowText};
+use crate::settings::{self, ThemeColors};
 use crate::text::{self, Fonts, Metrics, CELLS_PER_HALF};
-use crate::util::{color, log, rect, set_state, take_state, with_state};
+use crate::util::{log, rect, set_state, take_state, with_state};
 
 const CLASS: PCWSTR = w!("LightWriteView");
 pub(crate) const TOP_INSET: f32 = 4.0;
 const TEXT_INSET: f32 = 8.0;
-pub(crate) const TAB_WIDTH: usize = 4;
 const TIMER_MEASURE: usize = 2;
-const DEFAULT_FONT_SIZE: f32 = 15.0;
-
-// "Paper" theme until themes arrive (stage 4c/4g).
-const BG: u32 = 0xFCFCFB;
-pub(crate) const FG: u32 = 0x24292F;
-const CURRENT_LINE: u32 = 0xF2F4F7;
-const SELECTION: u32 = 0xCFE3FF;
-const CARET: u32 = 0x1F6FEB;
-const GUTTER_BG: u32 = 0xF7F7F5;
-const GUTTER_FG: u32 = 0xA0A6AD;
-const GUTTER_CURRENT: u32 = 0x3B4148;
-const GUTTER_BORDER: u32 = 0xECECEA;
-pub(crate) const TARGET_CLAUSE: u32 = 0xB4D7FF;
-
 
 pub(crate) struct Target {
     rt: ID2D1HwndRenderTarget,
@@ -70,19 +60,18 @@ pub(crate) struct Target {
     size: (u32, u32),
 }
 
-/// What a loaded document came with (kept for saving, stage 4c).
-pub struct FileInfo {
-    pub encoding: TextEncoding,
-    pub has_bom: bool,
-    pub line_ending: LineEnding,
-}
-
 pub struct View {
     pub(crate) hwnd: HWND,
+    pub(crate) doc_id: u64,
+    pub(crate) alive: Arc<AtomicBool>,
+    pub(crate) load_req_id: u64,
+    pub(crate) loading: bool,
     pub model: TextModel,
     pub path: Option<PathBuf>,
-    pub file: FileInfo,
-    pub(crate) saved_state: u64,
+    pub doc: DocumentState,
+    pub(crate) tab_width: usize,
+    pub(crate) soft_tabs: bool,
+    pub(crate) colors: ThemeColors,
     pub(crate) layout: EditorLayout,
     pub(crate) widths: Widths,
     pub(crate) fonts: Fonts,
@@ -108,6 +97,7 @@ pub struct View {
     pub(crate) measuring: bool,
     // Work left for after the state is released (it sends messages).
     pub(crate) title_changed: bool,
+    pub(crate) status_changed: bool,
     pub(crate) scrollbars_changed: bool,
     /// Time of each `render` up to `EndDraw` (the benchmark reads it).
     pub build_ms: Vec<f64>,
@@ -137,7 +127,24 @@ pub fn is_view(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&name[..n]) == "LightWriteView"
 }
 
-pub fn create(parent: HWND, path: Option<PathBuf>) -> Result<HWND> {
+pub fn create(parent: HWND, doc_id: u64) -> Result<HWND> {
+    create_inner(parent, doc_id, None)
+}
+
+pub fn create_with_doc(
+    parent: HWND,
+    doc_id: u64,
+    table: PieceTable,
+    doc: DocumentState,
+) -> Result<HWND> {
+    create_inner(parent, doc_id, Some((table, doc)))
+}
+
+fn create_inner(
+    parent: HWND,
+    doc_id: u64,
+    initial: Option<(PieceTable, DocumentState)>,
+) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let hwnd = CreateWindowExW(
@@ -154,7 +161,7 @@ pub fn create(parent: HWND, path: Option<PathBuf>) -> Result<HWND> {
             Some(instance.into()),
             None,
         )?;
-        let view = View::new(hwnd, path)?;
+        let view = View::new(hwnd, doc_id, initial)?;
         set_state(hwnd, view);
         finish(hwnd);
         Ok(hwnd)
@@ -167,6 +174,123 @@ pub fn title_info(view: HWND) -> Option<(String, bool)> {
         let name = v.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         (name.unwrap_or_else(|| "名称未設定".into()), v.is_dirty())
     })
+}
+
+/// Formatted status bar fields and whether a background load is in progress.
+pub fn status_info(view: HWND) -> Option<(StatusBarInfo, bool)> {
+    with_state(view, |v: &mut View| (v.status_bar_info(), v.loading))
+}
+
+pub fn is_dirty(view: HWND) -> bool {
+    with_state(view, |v: &mut View| v.is_dirty()) == Some(true)
+}
+
+pub fn path_of(view: HWND) -> Option<PathBuf> {
+    with_state(view, |v: &mut View| v.path.clone()).flatten()
+}
+
+pub fn is_loading(view: HWND) -> bool {
+    with_state(view, |v: &mut View| v.loading) == Some(true)
+}
+
+/// True if this view is an untouched, empty, untitled document that can host a newly opened file.
+pub fn is_reusable_empty(view: HWND) -> bool {
+    with_state(view, |v: &mut View| {
+        v.path.is_none() && !v.loading && v.model.table().is_empty() && !v.is_dirty()
+    }) == Some(true)
+}
+
+pub fn begin_load(view: HWND, path: PathBuf) -> Option<(u64, u64, Arc<AtomicBool>)> {
+    let ids = with_state(view, |v: &mut View| {
+        v.load_req_id = v.load_req_id.wrapping_add(1);
+        v.loading = true;
+        if v.path.is_none() {
+            v.path = Some(path);
+        }
+        v.title_changed = true;
+        v.status_changed = true;
+        (v.doc_id, v.load_req_id, Arc::clone(&v.alive))
+    });
+    finish(view);
+    ids
+}
+
+pub fn mark_closing(view: HWND) {
+    with_state(view, |v: &mut View| {
+        v.alive.store(false, Ordering::Release);
+    });
+}
+
+pub fn matches_load_req(view: HWND, req_id: u64) -> bool {
+    with_state(view, |v: &mut View| v.loading && v.load_req_id == req_id) == Some(true)
+}
+
+pub fn cancel_load(view: HWND) {
+    with_state(view, |v: &mut View| {
+        v.loading = false;
+        if v.model.table().is_empty() && !v.is_dirty() {
+            v.path = None;
+        }
+        v.title_changed = true;
+        v.status_changed = true;
+    });
+    finish(view);
+}
+
+/// Applies a completed load to the view and returns any load warning message to flash.
+pub fn apply_loaded_doc(view: HWND, path: PathBuf, loaded: LoadedDocument) -> Option<String> {
+    let warning = with_state(view, |v: &mut View| v.apply_loaded(path, loaded)).flatten();
+    finish(view);
+    warning
+}
+
+pub fn save_target(view: HWND) -> Option<(Option<PathBuf>, SaveOptions)> {
+    with_state(view, |v: &mut View| (v.path.clone(), v.doc.save_options()))
+}
+
+pub fn snapshot_for_save(view: HWND) -> Option<(PieceTable, u64)> {
+    with_state(view, |v: &mut View| (v.model.table().clone(), v.model.state_id()))
+}
+
+pub fn mark_saved(
+    view: HWND,
+    path: PathBuf,
+    encoding: TextEncoding,
+    has_bom: bool,
+    line_ending: LineEnding,
+    state_id: u64,
+    detected_lang: Option<String>,
+) {
+    with_state(view, |v: &mut View| {
+        v.path = Some(path);
+        v.doc.apply_saved(encoding, has_bom, line_ending, state_id);
+        if v.doc.language_name.is_none() && detected_lang.is_some() {
+            v.doc.language_name = detected_lang;
+            let s = settings::current();
+            v.tab_width = s.tab_width_for(v.doc.language_name.as_deref());
+            v.soft_tabs = s.soft_tabs_for(v.doc.language_name.as_deref());
+            v.reconfigure(false);
+        }
+        v.title_changed = true;
+        v.status_changed = true;
+        v.invalidate();
+    });
+    finish(view);
+}
+
+pub fn snapshot_for_duplicate(view: HWND) -> Option<(PieceTable, DocumentState)> {
+    with_state(view, |v: &mut View| {
+        let table = v.model.table().clone();
+        let doc = v.doc.duplicated(0);
+        (table, doc)
+    })
+}
+
+pub fn set_colors(view: HWND, colors: ThemeColors) {
+    with_state(view, |v: &mut View| {
+        v.colors = colors;
+        v.invalidate();
+    });
 }
 
 pub fn command(view: HWND, cmd: Command) {
@@ -224,11 +348,12 @@ pub fn with_view<R>(view: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
     r
 }
 
-/// Work that sends messages (title, scroll bars), done with the state released.
+/// Work that sends messages (title, status bar, scroll bars), done with the state released.
 fn finish(hwnd: HWND) {
-    let Some((title, bars)) = with_state(hwnd, |v: &mut View| {
-        let r = (v.title_changed, v.scrollbars_changed.then(|| v.scroll_infos()));
+    let Some((title, status, bars)) = with_state(hwnd, |v: &mut View| {
+        let r = (v.title_changed, v.status_changed, v.scrollbars_changed.then(|| v.scroll_infos()));
         v.title_changed = false;
+        v.status_changed = false;
         v.scrollbars_changed = false;
         r
     }) else {
@@ -239,9 +364,14 @@ fn finish(hwnd: HWND) {
             SetScrollInfo(hwnd, SB_VERT, &vert, true);
             SetScrollInfo(hwnd, SB_HORZ, &horz, true);
         }
-        if title {
+        if title || status {
             if let Ok(parent) = GetParent(hwnd) {
-                frame::update_title(parent);
+                if title {
+                    frame::update_title(parent);
+                }
+                if status {
+                    frame::update_status(parent);
+                }
             }
         }
     }
@@ -252,41 +382,50 @@ pub(crate) fn utf8_len(units: &[u16]) -> usize {
 }
 
 impl View {
-    pub(crate) fn new(hwnd: HWND, path: Option<PathBuf>) -> Result<View> {
-        let (table, file) = match &path {
-            Some(p) => match lightwrite_core::load::load_file(p) {
-                Ok(t) => {
-                    let file = FileInfo { encoding: t.encoding, has_bom: t.has_bom, line_ending: t.line_ending };
-                    let table =
-                        if t.buffer.is_empty() { PieceTable::new() } else { PieceTable::from_buffer(Arc::new(t.buffer)) };
-                    (table, file)
-                }
-                Err(e) => {
-                    // Stage 4c reports this in a dialog.
-                    log(&format!("cannot open {}: {e}", p.display()));
-                    (PieceTable::new(), FileInfo::default())
-                }
-            },
-            None => (PieceTable::new(), FileInfo::default()),
+    pub(crate) fn new(
+        hwnd: HWND,
+        doc_id: u64,
+        initial: Option<(PieceTable, DocumentState)>,
+    ) -> Result<View> {
+        let s = settings::current();
+        let (table, mut doc) = match initial {
+            Some((t, d)) => (t, d),
+            None => (PieceTable::new(), DocumentState::new(&s)),
         };
         let model = TextModel::new(table);
+        doc.mark_saved(model.state_id());
+        let tab_width = s.tab_width_for(doc.language_name.as_deref());
+        let soft_tabs = s.soft_tabs_for(doc.language_name.as_deref());
+        let font_size = (s.font_size as f32).clamp(6.0, 72.0);
         let sh = app::shared();
-        let fonts = Fonts::new(&sh.dw, "Consolas", DEFAULT_FONT_SIZE, "BIZ UDGothic,MS Gothic", 1.3)?;
-        let widths = make_widths(&sh.dw, &fonts, false);
-        let params = LayoutParams::new(TAB_WIDTH, None, CELLS_PER_HALF);
+        let fonts = Fonts::new(
+            &sh.dw,
+            settings::font_family(&s),
+            font_size,
+            "BIZ UDGothic,MS Gothic",
+            s.line_spacing as f32,
+        )?;
+        let widths = make_widths(&sh.dw, &fonts, s.full_width_grid);
+        let params = LayoutParams::new(tab_width, None, CELLS_PER_HALF);
         let layout = EditorLayout::new(params, model.table(), &widths);
-        let saved_state = model.state_id();
-        Ok(View {
+        let wrap = doc.initial_wrap_enabled(&s);
+        let mut view = View {
             hwnd,
+            doc_id,
+            alive: Arc::new(AtomicBool::new(true)),
+            load_req_id: 0,
+            loading: false,
             model,
-            path,
-            file,
-            saved_state,
+            path: None,
+            doc,
+            tab_width,
+            soft_tabs,
+            colors: settings::active_colors(),
             layout,
             widths,
             fonts,
-            font_size: DEFAULT_FONT_SIZE,
-            wrap: false,
+            font_size,
+            wrap,
             target: None,
             lost_targets: 0,
             dpi: unsafe { GetDpiForWindow(hwnd) } as f32,
@@ -301,13 +440,72 @@ impl View {
             mouse: MouseState::default(),
             measuring: false,
             title_changed: true,
+            status_changed: true,
             scrollbars_changed: true,
             build_ms: Vec::new(),
-        })
+        };
+        if view.wrap {
+            view.reconfigure(false);
+        }
+        Ok(view)
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.model.state_id() != self.saved_state
+        self.doc.is_dirty(&self.model)
+    }
+
+    pub fn status_bar_info(&mut self) -> StatusBarInfo {
+        let head = self.head();
+        let table_len = self.model.table().len();
+        let caret_line = self.model.table().line_at(head.min(table_len));
+        let rel = head.min(table_len) - self.model.table().line_start(caret_line);
+        let e = self.entry(caret_line);
+        let (caret_cell, _) = self.layout.cell_and_row(&e, rel, &self.widths);
+        format_status_bar_with_caret(
+            self.model.table(),
+            self.model.selections(),
+            caret_line,
+            caret_cell,
+            CELLS_PER_HALF,
+            None,
+            &self.doc,
+            self.tab_width,
+            self.soft_tabs,
+        )
+    }
+
+    /// Replaces the document contents and metadata after a load completes, returning any warning.
+    pub(crate) fn apply_loaded(&mut self, path: PathBuf, loaded: LoadedDocument) -> Option<String> {
+        let s = settings::current();
+        self.loading = false;
+        self.comp = None;
+        self.model.reset(loaded.table);
+        let state_id = self.model.state_id();
+        self.doc.apply_loaded_metadata(
+            loaded.encoding,
+            loaded.has_bom,
+            loaded.line_ending,
+            loaded.mixed_line_endings,
+            loaded.invalid_sequences,
+            loaded.file_size,
+            loaded.language_name,
+            state_id,
+        );
+        self.path = Some(path);
+        self.tab_width = s.tab_width_for(self.doc.language_name.as_deref());
+        self.soft_tabs = s.soft_tabs_for(self.doc.language_name.as_deref());
+        self.wrap = self.doc.initial_wrap_enabled(&s);
+        self.scroll_row = 0;
+        self.scroll_sub = 0.0;
+        self.scroll_x = 0.0;
+        self.goal_x = None;
+        self.layout = EditorLayout::new(self.params(), self.model.table(), &self.widths);
+        self.schedule_measure();
+        self.title_changed = true;
+        self.status_changed = true;
+        self.scrollbars_changed = true;
+        self.invalidate();
+        self.doc.load_warning_message(s.large_file_threshold_mb)
     }
 
     pub(crate) fn m(&self) -> Metrics {
@@ -349,7 +547,7 @@ impl View {
 
     pub(crate) fn params(&self) -> LayoutParams {
         let wrap = self.wrap.then(|| ((self.text_width() / self.m().cell).floor() as usize).max(CELLS_PER_HALF * 8));
-        LayoutParams::new(TAB_WIDTH, wrap, CELLS_PER_HALF)
+        LayoutParams::new(self.tab_width, wrap, CELLS_PER_HALF)
     }
 
     pub(crate) fn total_rows(&self) -> usize {
@@ -583,6 +781,7 @@ impl View {
         }
         self.goal_x = None;
         self.title_changed = true;
+        self.status_changed = true;
         self.scroll_to_caret();
     }
 
@@ -617,14 +816,23 @@ impl View {
             Command::SelectAll => {
                 let len = self.model.table().len();
                 self.set_selections(vec![Selection::new(0, len)]);
+                self.status_changed = true;
             }
             Command::ToggleWrap => self.set_wrap(!self.wrap),
             Command::FontBigger => self.set_font_size(self.font_size + 1.0),
             Command::FontSmaller => self.set_font_size(self.font_size - 1.0),
-            Command::FontReset => self.set_font_size(DEFAULT_FONT_SIZE),
+            Command::FontReset => self.set_font_size(settings::current().font_size as f32),
             // The clipboard is used with the state released (`view::command`).
             Command::Copy | Command::Cut | Command::Paste => {}
-            Command::NewWindow | Command::Close | Command::Exit => {}
+            Command::NewWindow
+            | Command::Open
+            | Command::Save
+            | Command::SaveAs
+            | Command::Revert
+            | Command::Duplicate
+            | Command::RevealInExplorer
+            | Command::Close
+            | Command::Exit => {}
             _ => {
                 self.edit_command(cmd);
             }
@@ -647,8 +855,17 @@ impl View {
 
     pub(crate) fn set_font_size(&mut self, size: f32) {
         let size = size.clamp(6.0, 72.0);
+        let s = settings::current();
         let sh = app::shared();
-        let Ok(fonts) = Fonts::new(&sh.dw, "Consolas", size, "BIZ UDGothic,MS Gothic", 1.3) else { return };
+        let Ok(fonts) = Fonts::new(
+            &sh.dw,
+            settings::font_family(&s),
+            size,
+            "BIZ UDGothic,MS Gothic",
+            s.line_spacing as f32,
+        ) else {
+            return;
+        };
         self.font_size = size;
         self.widths = make_widths(&sh.dw, &fonts, self.widths.full_width_grid());
         self.fonts = fonts;
@@ -664,6 +881,7 @@ impl View {
         self.rect = None;
         let anchor = if extend { self.model.selections().last().map_or(offset, |s| s.anchor) } else { offset };
         self.model.set_selections(vec![Selection::new(anchor, offset)]);
+        self.status_changed = true;
         self.scroll_to_caret();
     }
 
@@ -800,9 +1018,9 @@ impl View {
                 },
             };
             let rt = sh.d2d.CreateHwndRenderTarget(&props, &hprops)?;
-            let fg = rt.CreateSolidColorBrush(&color(FG), None)?;
-            let colorb = rt.CreateSolidColorBrush(&color(FG), None)?;
-            let misc = rt.CreateSolidColorBrush(&color(FG), None)?;
+            let fg = rt.CreateSolidColorBrush(&self.colors.fg, None)?;
+            let colorb = rt.CreateSolidColorBrush(&self.colors.fg, None)?;
+            let misc = rt.CreateSolidColorBrush(&self.colors.fg, None)?;
             self.target = Some(Target { rt, fg, color: colorb, misc, size });
         }
         Ok(())
@@ -873,9 +1091,11 @@ impl View {
 
         let t = self.target.as_ref().unwrap();
         let rt: &ID2D1RenderTarget = &t.rt;
+        let colors = self.colors;
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&color(BG)));
+            t.fg.SetColor(&colors.fg);
+            rt.Clear(Some(&colors.bg));
             rt.PushAxisAlignedClip(&rect(gutter, 0.0, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
             for r in &rows {
                 let start = EditorLayout::row_start(&r.entry, r.sub);
@@ -893,7 +1113,7 @@ impl View {
                     (from, to)
                 };
                 if r.line == caret_line && self.comp.is_none() && selections.is_empty() {
-                    t.misc.SetColor(&color(CURRENT_LINE));
+                    t.misc.SetColor(&colors.current_line);
                     rt.FillRectangle(&rect(gutter, r.y, w, r.y + lh), &t.misc);
                 }
                 // Selections crossing this row.
@@ -927,7 +1147,7 @@ impl View {
                         continue;
                     }
                     let extra = if past_end { m.half } else { 0.0 };
-                    t.misc.SetColor(&color(SELECTION));
+                    t.misc.SetColor(&colors.selection);
                     rt.FillRectangle(&rect(xs(c0), r.y, xs(c1) + extra, r.y + lh), &t.misc);
                 }
                 let comp = self.comp.as_ref().filter(|c| c.line == r.line);
@@ -957,7 +1177,7 @@ impl View {
                 }
             }
             // Carets (every cursor on the screen).
-            t.misc.SetColor(&color(CARET));
+            t.misc.SetColor(&colors.caret);
             for (row, x) in &carets {
                 let cy = TOP_INSET + (*row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
                 if cy > -lh && cy < h {
@@ -968,14 +1188,14 @@ impl View {
             rt.PopAxisAlignedClip();
 
             // Gutter: line numbers on each line's first row.
-            t.misc.SetColor(&color(GUTTER_BG));
+            t.misc.SetColor(&colors.gutter_bg);
             rt.FillRectangle(&rect(0.0, 0.0, gutter, h), &t.misc);
-            t.misc.SetColor(&color(GUTTER_BORDER));
+            t.misc.SetColor(&colors.gutter_border);
             rt.FillRectangle(&rect(gutter - 1.0, 0.0, gutter, h), &t.misc);
             for r in rows.iter().filter(|r| r.sub == 0) {
                 let num: Vec<u16> = (r.line + 1).to_string().encode_utf16().collect();
                 let Ok(layout) = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.half * 1.1, lh) else { continue };
-                t.misc.SetColor(&color(if r.line == caret_line { GUTTER_CURRENT } else { GUTTER_FG }));
+                t.misc.SetColor(if r.line == caret_line { &colors.gutter_current } else { &colors.gutter_fg });
                 rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
             self.build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1000,12 +1220,6 @@ impl View {
         Ok(())
     }
 
-}
-
-impl Default for FileInfo {
-    fn default() -> Self {
-        FileInfo { encoding: TextEncoding::Utf8, has_bom: false, line_ending: LineEnding::Crlf }
-    }
 }
 
 trait MarkExt {

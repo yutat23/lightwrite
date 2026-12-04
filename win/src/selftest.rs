@@ -2,6 +2,7 @@
 //! Both run in a real window on the UI thread, log to `LIGHTWRITE_LOG`, close their windows and
 //! leave the result in the process exit code.
 
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -9,6 +10,11 @@ use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection};
 use lightwrite_editor::commands::ClipboardKind;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT};
+use lightwrite_core::save::{encode_to_vec, SaveError, SaveOptions};
+use lightwrite_editor::document::{
+    unencodable_warning_message, DocumentState, LoadWarning, ALL_ENCODINGS, ALL_LINE_ENDINGS,
+};
+use lightwrite_editor::settings::{AppSettings, Platform};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::Ime::{ATTR_INPUT, ATTR_TARGET_CONVERTED};
@@ -16,11 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::Command;
-use crate::util::log;
 use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
+use crate::util::log;
 use crate::view::View;
-use crate::{app, clipboard, frame, view};
+use crate::{app, clipboard, file, frame, statusbar, view};
 
 struct Checks {
     failed: usize,
@@ -51,9 +57,7 @@ fn text(v: &View) -> String {
 }
 
 fn close(hwnd: HWND) {
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-    }
+    frame::force_close(hwnd);
 }
 
 /// Measures the whole wrap layout now (the timer does this in slices otherwise).
@@ -287,8 +291,8 @@ pub fn start() -> Result<()> {
 
     view::with_view(view, |v| {
         // A new document saves with Windows line endings.
-        c.eq("new document line ending", v.file.line_ending, LineEnding::Crlf);
-        c.check("new document is UTF-8", v.file.encoding == TextEncoding::Utf8 && !v.file.has_bom);
+        c.eq("new document line ending", v.doc.line_ending, LineEnding::Crlf);
+        c.check("new document is UTF-8", v.doc.encoding == TextEncoding::Utf8 && !v.doc.has_bom);
 
         // Typing, Enter and undo/redo.
         v.insert_text("abc", EditKind::Typing);
@@ -399,6 +403,7 @@ pub fn start() -> Result<()> {
     }
 
     edit_checks(view, &mut c);
+    file_and_status_checks(hwnd, view, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
@@ -406,17 +411,177 @@ pub fn start() -> Result<()> {
     Ok(())
 }
 
+fn file_and_status_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    let dir = std::env::temp_dir().join(format!("lw-selftest-4c-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+
+    // 1. Round-trip save & reload across every encoding, line ending and BOM combination.
+    let mut case_idx = 0usize;
+    for &enc in &ALL_ENCODINGS {
+        let sample = match enc {
+            TextEncoding::Windows1252 => "Hello\nCafé résumé\nLine 3",
+            _ => "Hello\n日本語テスト\n3行目",
+        };
+        let bom_choices: &[bool] = if enc.supports_bom() { &[false, true] } else { &[false] };
+        for &le in &ALL_LINE_ENDINGS {
+            for &bom in bom_choices {
+                case_idx += 1;
+                let path = dir.join(format!("rt_{case_idx}.txt"));
+                let opts = SaveOptions::new(enc, bom, le);
+                let expected = view::with_view(view, |v| {
+                    v.command(Command::SelectAll);
+                    v.insert_text(sample, EditKind::Other);
+                    encode_to_vec(v.model.table(), &opts).0
+                })
+                .unwrap_or_default();
+
+                let label = format!("{}/{}/bom={}", enc.display_name(), le.display_name(), bom);
+                let saved = file::save_view_to_path(view, &path, opts);
+                c.check(&format!("save {label}"), saved.is_ok());
+                let disk = fs::read(&path).unwrap_or_default();
+                c.eq(&format!("bytes match {label}"), disk, expected);
+                c.check(&format!("clean after save {label}"), !view::is_dirty(view));
+
+                let reloaded = file::load_view_sync(view, &path, Some(enc));
+                c.check(&format!("reload {label}"), reloaded.is_ok());
+                view::with_view(view, |v| {
+                    c.eq(&format!("text match {label}"), text(v), sample.to_string());
+                    c.eq(&format!("enc match {label}"), v.doc.encoding, enc);
+                    c.eq(&format!("bom match {label}"), v.doc.has_bom, bom);
+                    c.eq(&format!("eol match {label}"), v.doc.line_ending, le);
+                    c.check(&format!("clean after reload {label}"), !v.is_dirty());
+                });
+            }
+        }
+    }
+
+    // 2. Revert to saved restores original content and clears dirty state.
+    let revert_path = dir.join("revert.txt");
+    view::with_view(view, |v| {
+        v.command(Command::SelectAll);
+        v.insert_text("original\nline2", EditKind::Other);
+    });
+    let _ = file::save_view_to_path(
+        view,
+        &revert_path,
+        SaveOptions::new(TextEncoding::Utf8, false, LineEnding::Crlf),
+    );
+    view::with_view(view, |v| {
+        v.insert_text("edited", EditKind::Typing);
+        c.check("dirty before revert", v.is_dirty());
+    });
+    c.check("revert succeeds", file::revert_view_sync(view).is_ok());
+    view::with_view(view, |v| {
+        c.eq("reverted text", text(v), "original\nline2".to_string());
+        c.check("clean after revert", !v.is_dirty());
+    });
+
+    // 3. Unencodable character detection and refusal unless allow_lossy.
+    let unenc_path = dir.join("unencodable.txt");
+    view::with_view(view, |v| {
+        v.command(Command::SelectAll);
+        v.insert_text("日本語😀", EditKind::Other);
+        let bad = DocumentState::unencodable_count(v.model.table(), TextEncoding::ShiftJis);
+        c.eq("unencodable count for Shift_JIS", bad, 1);
+        let msg = unencodable_warning_message(TextEncoding::ShiftJis, bad);
+        c.check("unencodable warning message", msg.contains("Shift_JIS") && msg.contains('1'));
+    });
+    let strict = file::save_view_to_path(
+        view,
+        &unenc_path,
+        SaveOptions::new(TextEncoding::ShiftJis, false, LineEnding::Crlf),
+    );
+    c.check(
+        "strict save rejects unencodable",
+        matches!(strict, Err(SaveError::Unencodable { count: 1, encoding: TextEncoding::ShiftJis })),
+    );
+    c.check("rejected save writes nothing", !unenc_path.exists());
+    let mut lossy_opts = SaveOptions::new(TextEncoding::ShiftJis, false, LineEnding::Crlf);
+    lossy_opts.allow_lossy = true;
+    c.check("lossy save succeeds", file::save_view_to_path(view, &unenc_path, lossy_opts).is_ok());
+
+    // 4. Load warnings: invalid byte sequences, mixed line endings, large file (> 64 MiB).
+    let invalid_path = dir.join("invalid_utf8.txt");
+    let _ = fs::write(&invalid_path, b"hello \xFF\xFE world\n");
+    let warn_invalid = file::load_view_sync(view, &invalid_path, Some(TextEncoding::Utf8));
+    c.check("load invalid utf-8 succeeds with warning", warn_invalid.as_ref().is_ok_and(|w| w.is_some()));
+    view::with_view(view, |v| {
+        c.check("invalid_sequences > 0", v.doc.invalid_sequences > 0);
+        c.check(
+            "load_warning is InvalidSequences",
+            matches!(v.doc.load_warning(64), Some(LoadWarning::InvalidSequences { .. })),
+        );
+    });
+
+    let mixed_path = dir.join("mixed_eol.txt");
+    let _ = fs::write(&mixed_path, b"a\r\nb\nc\r\n");
+    let warn_mixed = file::load_view_sync(view, &mixed_path, None);
+    c.check("load mixed EOL succeeds with warning", warn_mixed.as_ref().is_ok_and(|w| w.is_some()));
+    view::with_view(view, |v| {
+        c.check("mixed_line_endings set", v.doc.mixed_line_endings);
+        c.eq("majority line ending CRLF", v.doc.line_ending, LineEnding::Crlf);
+        c.check(
+            "load_warning is MixedLineEndings",
+            matches!(v.doc.load_warning(64), Some(LoadWarning::MixedLineEndings { .. })),
+        );
+    });
+
+    let mut wrap_settings = AppSettings::default_for(Platform::Windows);
+    wrap_settings.wrap_lines = true;
+    let mut large_doc = DocumentState::new(&wrap_settings);
+    large_doc.file_size = (wrap_settings.large_file_threshold_mb << 20) + 1;
+    c.check("large file disables initial wrap", !large_doc.initial_wrap_enabled(&wrap_settings));
+    c.eq(
+        "large file load warning",
+        large_doc.load_warning(wrap_settings.large_file_threshold_mb),
+        Some(LoadWarning::LargeFile),
+    );
+
+    // 5. Duplicate creates a clean untitled window with copied text and metadata.
+    if let Some((dup_table, dup_doc)) = view::snapshot_for_duplicate(view) {
+        if let Ok(dup_frame) = frame::open_duplicated(dup_table, dup_doc) {
+            if let Some(dup_view) = frame::view_of(dup_frame) {
+                view::with_view(dup_view, |v| {
+                    c.check("duplicate has no path", v.path.is_none());
+                    c.check("duplicate is clean", !v.is_dirty());
+                    c.eq("duplicate text", text(v), "a\nb\nc\n".to_string());
+                    c.eq("duplicate line ending", v.doc.line_ending, LineEnding::Crlf);
+                });
+            }
+            frame::force_close(dup_frame);
+        } else {
+            c.check("open_duplicated succeeds", false);
+        }
+    }
+
+    // 6. Status bar formatting and Direct2D rendering.
+    if let Some((info, _loading)) = view::status_info(view) {
+        c.eq("status bar position", info.position, "行 1, 桁 1".to_string());
+        c.eq("status bar encoding", info.encoding, "UTF-8".to_string());
+        c.eq("status bar mixed EOL", info.line_ending, "混在→CRLF".to_string());
+    } else {
+        c.check("status_info available", false);
+    }
+    if let Some(sb) = frame::statusbar_of(frame_hwnd) {
+        c.check("statusbar render", statusbar::render_now(sb));
+    } else {
+        c.check("statusbar exists", false);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 thread_local! {
-    static BENCH: std::cell::RefCell<Option<(HWND, PathBuf, f64)>> = const { std::cell::RefCell::new(None) };
+    static BENCH: std::cell::RefCell<Option<(HWND, PathBuf, Instant)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Opens the file, then measures once the message loop runs (drawing before it is not representative).
 pub fn start_bench(path: PathBuf) -> Result<()> {
     let t0 = Instant::now();
     let hwnd = frame::open(Some(path.clone()))?;
-    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    BENCH.with(|b| *b.borrow_mut() = Some((hwnd, path, open_ms)));
-    unsafe { SetTimer(None, 0, 500, Some(bench_timer)) };
+    BENCH.with(|b| *b.borrow_mut() = Some((hwnd, path, t0)));
+    unsafe { SetTimer(None, 0, 100, Some(bench_timer)) };
     Ok(())
 }
 
@@ -424,8 +589,14 @@ extern "system" fn bench_timer(_: HWND, _: u32, id: usize, _: u32) {
     unsafe {
         let _ = KillTimer(None, id);
     }
-    let Some((hwnd, path, open_ms)) = BENCH.with(|b| b.borrow_mut().take()) else { return };
+    let Some((hwnd, path, t0)) = BENCH.with(|b| b.borrow_mut().take()) else { return };
     let Some(view) = frame::view_of(hwnd) else { return };
+    if view::is_loading(view) {
+        BENCH.with(|b| *b.borrow_mut() = Some((hwnd, path, t0)));
+        unsafe { SetTimer(None, 0, 50, Some(bench_timer)) };
+        return;
+    }
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let wrap = crate::util::env_flag("LIGHTWRITE_BENCH_WRAP");
 
     view::with_view(view, |v| {

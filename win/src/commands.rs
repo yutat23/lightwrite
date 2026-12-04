@@ -1,5 +1,8 @@
 //! The command table: menus, accelerators and the keys that trigger them all come from here.
 
+use lightwrite_core::load::TextEncoding;
+use lightwrite_editor::document::ALL_ENCODINGS;
+use lightwrite_editor::recent::MAX_RECENT_FILES;
 use windows::core::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -10,6 +13,12 @@ use crate::util::wide;
 #[repr(u16)]
 pub enum Command {
     NewWindow = 100,
+    Open,
+    Save,
+    SaveAs,
+    Revert,
+    Duplicate,
+    RevealInExplorer,
     Close,
     Exit,
     Undo = 200,
@@ -46,6 +55,27 @@ pub enum Command {
 impl Command {
     pub fn from_id(id: u16) -> Option<Command> {
         TABLE.iter().find(|e| e.cmd as u16 == id).map(|e| e.cmd)
+    }
+}
+
+/// Dynamic command IDs for recent files and "Reopen with Encoding" submenus.
+pub const ID_RECENT_BASE: u16 = 1000;
+pub const ID_RECENT_CLEAR: u16 = 1019;
+pub const ID_REOPEN_BASE: u16 = 1100;
+
+pub fn recent_index(id: u16) -> Option<usize> {
+    if id >= ID_RECENT_BASE && (id - ID_RECENT_BASE) < MAX_RECENT_FILES as u16 {
+        Some((id - ID_RECENT_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+pub fn reopen_encoding(id: u16) -> Option<TextEncoding> {
+    if id >= ID_REOPEN_BASE {
+        ALL_ENCODINGS.get((id - ID_REOPEN_BASE) as usize).copied()
+    } else {
+        None
     }
 }
 
@@ -104,21 +134,86 @@ pub const SEPARATED: &[Command] = &[
 
 /// Menu bar order.
 pub const TABLE: &[Entry] = &[
-    Entry { menu: 0, cmd: Command::NewWindow, title: "新規(&N)", keys: &[Key { mods: C, vk: b'N' as u16, label: "Ctrl+N" }] },
-    Entry { menu: 0, cmd: Command::Close, title: "閉じる(&C)", keys: &[Key { mods: C, vk: b'W' as u16, label: "Ctrl+W" }] },
+    Entry {
+        menu: 0,
+        cmd: Command::NewWindow,
+        title: "新規(&N)",
+        keys: &[Key { mods: C, vk: b'N' as u16, label: "Ctrl+N" }],
+    },
+    Entry {
+        menu: 0,
+        cmd: Command::Open,
+        title: "開く(&O)...",
+        keys: &[Key { mods: C, vk: b'O' as u16, label: "Ctrl+O" }],
+    },
+    Entry {
+        menu: 0,
+        cmd: Command::Save,
+        title: "保存(&S)",
+        keys: &[Key { mods: C, vk: b'S' as u16, label: "Ctrl+S" }],
+    },
+    Entry {
+        menu: 0,
+        cmd: Command::SaveAs,
+        title: "名前を付けて保存(&A)...",
+        keys: &[Key { mods: C | S, vk: b'S' as u16, label: "Ctrl+Shift+S" }],
+    },
+    Entry { menu: 0, cmd: Command::Revert, title: "最後に保存した状態に戻す(&V)", keys: &[] },
+    Entry { menu: 0, cmd: Command::Duplicate, title: "複製(&D)", keys: &[] },
+    Entry { menu: 0, cmd: Command::RevealInExplorer, title: "エクスプローラーで表示(&L)", keys: &[] },
+    Entry {
+        menu: 0,
+        cmd: Command::Close,
+        title: "閉じる(&C)",
+        keys: &[Key { mods: C, vk: b'W' as u16, label: "Ctrl+W" }],
+    },
     Entry { menu: 0, cmd: Command::Exit, title: "終了(&X)", keys: &[] },
-    Entry { menu: 1, cmd: Command::Undo, title: "元に戻す(&U)", keys: &[Key { mods: C, vk: b'Z' as u16, label: "Ctrl+Z" }] },
+    Entry {
+        menu: 1,
+        cmd: Command::Undo,
+        title: "元に戻す(&U)",
+        keys: &[Key { mods: C, vk: b'Z' as u16, label: "Ctrl+Z" }],
+    },
     Entry {
         menu: 1,
         cmd: Command::Redo,
         title: "やり直し(&R)",
-        keys: &[Key { mods: C, vk: b'Y' as u16, label: "Ctrl+Y" }, Key { mods: C | S, vk: b'Z' as u16, label: "Ctrl+Shift+Z" }],
+        keys: &[
+            Key { mods: C, vk: b'Y' as u16, label: "Ctrl+Y" },
+            Key { mods: C | S, vk: b'Z' as u16, label: "Ctrl+Shift+Z" },
+        ],
     },
-    Entry { menu: 1, cmd: Command::Cut, title: "切り取り(&T)", keys: &[Key { mods: C, vk: b'X' as u16, label: "Ctrl+X" }] },
-    Entry { menu: 1, cmd: Command::Copy, title: "コピー(&C)", keys: &[Key { mods: C, vk: b'C' as u16, label: "Ctrl+C" }] },
-    Entry { menu: 1, cmd: Command::Paste, title: "貼り付け(&P)", keys: &[Key { mods: C, vk: b'V' as u16, label: "Ctrl+V" }] },
+    Entry {
+        menu: 1,
+        cmd: Command::Cut,
+        title: "切り取り(&T)",
+        keys: &[Key { mods: C, vk: b'X' as u16, label: "Ctrl+X" }],
+    },
+    Entry {
+        menu: 1,
+        cmd: Command::Copy,
+        title: "コピー(&C)",
+        keys: &[Key { mods: C, vk: b'C' as u16, label: "Ctrl+C" }],
+    },
+    Entry {
+        menu: 1,
+        cmd: Command::Paste,
+        title: "貼り付け(&P)",
+        keys: &[Key { mods: C, vk: b'V' as u16, label: "Ctrl+V" }],
+    },
+    Entry {
+        menu: 1,
+        cmd: Command::SelectAll,
+        title: "すべて選択(&A)",
+        keys: &[Key { mods: C, vk: b'A' as u16, label: "Ctrl+A" }],
+    },
+    Entry {
+        menu: 2,
+        cmd: Command::ToggleWrap,
+        title: "折り返し(&W)",
+        keys: &[Key { mods: A, vk: b'Z' as u16, label: "Alt+Z" }],
+    },
     Entry { menu: 1, cmd: Command::Delete, title: "削除(&L)", keys: &[] },
-    Entry { menu: 1, cmd: Command::SelectAll, title: "すべて選択(&A)", keys: &[Key { mods: C, vk: b'A' as u16, label: "Ctrl+A" }] },
     Entry { menu: 1, cmd: Command::SelectLine, title: "行を選択", keys: &[Key { mods: C, vk: b'L' as u16, label: "Ctrl+L" }] },
     Entry { menu: 1, cmd: Command::SelectWord, title: "単語を選択", keys: &[] },
     Entry { menu: 1, cmd: Command::AddNextMatch, title: "次の一致を選択に追加", keys: &[Key { mods: C, vk: b'D' as u16, label: "Ctrl+D" }] },
@@ -137,7 +232,6 @@ pub const TABLE: &[Entry] = &[
     Entry { menu: 1, cmd: Command::Capitalize, title: "先頭を大文字に", keys: &[] },
     Entry { menu: 1, cmd: Command::ToHalfWidth, title: "全角 → 半角", keys: &[] },
     Entry { menu: 1, cmd: Command::ToFullWidth, title: "半角 → 全角", keys: &[] },
-    Entry { menu: 2, cmd: Command::ToggleWrap, title: "折り返し(&W)", keys: &[Key { mods: A, vk: b'Z' as u16, label: "Alt+Z" }] },
     Entry {
         menu: 2,
         cmd: Command::FontBigger,
@@ -152,10 +246,39 @@ pub const TABLE: &[Entry] = &[
         menu: 2,
         cmd: Command::FontSmaller,
         title: "文字を小さく",
-        keys: &[Key { mods: C, vk: VK_OEM_MINUS.0, label: "Ctrl+-" }, Key { mods: C, vk: VK_SUBTRACT.0, label: "" }],
+        keys: &[
+            Key { mods: C, vk: VK_OEM_MINUS.0, label: "Ctrl+-" },
+            Key { mods: C, vk: VK_SUBTRACT.0, label: "" },
+        ],
     },
-    Entry { menu: 2, cmd: Command::FontReset, title: "標準の文字サイズ", keys: &[Key { mods: C, vk: b'0' as u16, label: "Ctrl+0" }] },
+    Entry {
+        menu: 2,
+        cmd: Command::FontReset,
+        title: "標準の文字サイズ",
+        keys: &[Key { mods: C, vk: b'0' as u16, label: "Ctrl+0" }],
+    },
 ];
+
+/// Menu handles kept by a frame so dynamic submenus and enabled states can be refreshed on open.
+#[derive(Clone, Copy)]
+pub struct MenuHandles {
+    pub bar: HMENU,
+    pub file_menu: HMENU,
+    pub recent_menu: HMENU,
+    pub reopen_menu: HMENU,
+}
+
+fn entry_for(cmd: Command) -> &'static Entry {
+    TABLE.iter().find(|e| e.cmd == cmd).expect("command in TABLE")
+}
+
+unsafe fn append_cmd(menu: HMENU, cmd: Command) -> Result<()> {
+    append_item(menu, entry_for(cmd))
+}
+
+unsafe fn append_sep(menu: HMENU) -> Result<()> {
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }
+}
 
 fn submenu_of(cmd: Command) -> Option<usize> {
     SUBMENUS.iter().position(|(_, cmds)| cmds.contains(&cmd))
@@ -175,10 +298,41 @@ fn append_item(menu: HMENU, e: &Entry) -> Result<()> {
     }
 }
 
-pub fn build_menu() -> Result<HMENU> {
+pub fn build_menu() -> Result<MenuHandles> {
     unsafe {
         let bar = CreateMenu()?;
-        for (i, name) in MENUS.iter().enumerate() {
+
+        // File menu with Recent Files and Reopen with Encoding submenus.
+        let file_menu = CreatePopupMenu()?;
+        let recent_menu = CreatePopupMenu()?;
+        let reopen_menu = CreatePopupMenu()?;
+        for (i, enc) in ALL_ENCODINGS.iter().enumerate() {
+            let w = wide(enc.display_name());
+            AppendMenuW(reopen_menu, MF_STRING, (ID_REOPEN_BASE as usize) + i, PCWSTR(w.as_ptr()))?;
+        }
+
+        append_cmd(file_menu, Command::NewWindow)?;
+        append_cmd(file_menu, Command::Open)?;
+        let recent_title = wide("最近使った項目(&R)");
+        AppendMenuW(file_menu, MF_POPUP, recent_menu.0 as usize, PCWSTR(recent_title.as_ptr()))?;
+        append_sep(file_menu)?;
+        append_cmd(file_menu, Command::Save)?;
+        append_cmd(file_menu, Command::SaveAs)?;
+        append_cmd(file_menu, Command::Revert)?;
+        append_cmd(file_menu, Command::Duplicate)?;
+        let reopen_title = wide("文字コードを指定して開き直す(&E)");
+        AppendMenuW(file_menu, MF_POPUP, reopen_menu.0 as usize, PCWSTR(reopen_title.as_ptr()))?;
+        append_sep(file_menu)?;
+        append_cmd(file_menu, Command::RevealInExplorer)?;
+        append_sep(file_menu)?;
+        append_cmd(file_menu, Command::Close)?;
+        append_cmd(file_menu, Command::Exit)?;
+
+        let file_label = wide(MENUS[0]);
+        AppendMenuW(bar, MF_POPUP, file_menu.0 as usize, PCWSTR(file_label.as_ptr()))?;
+
+        // Edit and View menus from TABLE, with their submenus.
+        for (i, name) in MENUS.iter().enumerate().skip(1) {
             let popup = CreatePopupMenu()?;
             let mut done = vec![false; SUBMENUS.len()];
             for e in TABLE.iter().filter(|e| e.menu == i) {
@@ -204,14 +358,73 @@ pub fn build_menu() -> Result<HMENU> {
             let w = wide(name);
             AppendMenuW(bar, MF_POPUP, popup.0 as usize, PCWSTR(w.as_ptr()))?;
         }
-        Ok(bar)
+
+        Ok(MenuHandles { bar, file_menu, recent_menu, reopen_menu })
+    }
+}
+
+/// Refreshes File menu item states and rebuilds the Recent Files submenu.
+pub fn update_file_menu(handles: &MenuHandles, has_path: bool, recent: &[String]) {
+    let flag = |enabled: bool| MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
+    unsafe {
+        let _ = EnableMenuItem(handles.file_menu, Command::Revert as u32, flag(has_path));
+        let _ = EnableMenuItem(handles.file_menu, Command::RevealInExplorer as u32, flag(has_path));
+        // Enable or gray out every item in the Reopen with Encoding submenu.
+        for i in 0..ALL_ENCODINGS.len() {
+            let _ = EnableMenuItem(
+                handles.reopen_menu,
+                (ID_REOPEN_BASE as u32) + i as u32,
+                flag(has_path),
+            );
+        }
+        // Rebuild the Recent Files submenu.
+        while GetMenuItemCount(Some(handles.recent_menu)) > 0 {
+            let _ = DeleteMenu(handles.recent_menu, 0, MF_BYPOSITION);
+        }
+        if recent.is_empty() {
+            let empty = wide("(なし)");
+            let _ = AppendMenuW(
+                handles.recent_menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                PCWSTR(empty.as_ptr()),
+            );
+        } else {
+            for (i, path) in recent.iter().take(MAX_RECENT_FILES).enumerate() {
+                // Escape '&' so Win32 does not turn path characters into mnemonics.
+                let escaped = path.replace('&', "&&");
+                let label = format!("&{}  {escaped}", (i + 1) % 10);
+                let w = wide(&label);
+                let _ = AppendMenuW(
+                    handles.recent_menu,
+                    MF_STRING,
+                    (ID_RECENT_BASE as usize) + i,
+                    PCWSTR(w.as_ptr()),
+                );
+            }
+        }
+        let _ = AppendMenuW(handles.recent_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let clear = wide("メニューを消去(&C)");
+        let clear_flags = MF_STRING | if recent.is_empty() { MF_GRAYED } else { MF_ENABLED };
+        let _ = AppendMenuW(
+            handles.recent_menu,
+            clear_flags,
+            ID_RECENT_CLEAR as usize,
+            PCWSTR(clear.as_ptr()),
+        );
     }
 }
 
 pub fn build_accelerators() -> Result<HACCEL> {
     let accels: Vec<ACCEL> = TABLE
         .iter()
-        .flat_map(|e| e.keys.iter().map(move |k| ACCEL { fVirt: ACCEL_VIRT_FLAGS(FVIRTKEY.0 | k.mods), key: k.vk, cmd: e.cmd as u16 }))
+        .flat_map(|e| {
+            e.keys.iter().map(move |k| ACCEL {
+                fVirt: ACCEL_VIRT_FLAGS(FVIRTKEY.0 | k.mods),
+                key: k.vk,
+                cmd: e.cmd as u16,
+            })
+        })
         .collect();
     unsafe { CreateAcceleratorTableW(&accels) }
 }

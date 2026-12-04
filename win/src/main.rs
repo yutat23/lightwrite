@@ -19,6 +19,8 @@ mod commands;
 #[cfg(windows)]
 mod edit;
 #[cfg(windows)]
+mod file;
+#[cfg(windows)]
 mod frame;
 #[cfg(windows)]
 mod ime;
@@ -28,6 +30,10 @@ mod mouse;
 mod render;
 #[cfg(windows)]
 mod selftest;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod statusbar;
 #[cfg(windows)]
 mod text;
 #[cfg(windows)]

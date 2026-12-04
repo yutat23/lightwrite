@@ -14,6 +14,20 @@ use crate::settings::AppSettings;
 /// counting grapheme clusters (matching `StatusBar.swift`).
 pub const STATUS_BAR_CHAR_COUNT_LIMIT: usize = 4 << 20;
 
+/// All supported text encodings in UI display order (matching Swift `TextEncoding.allCases`).
+pub const ALL_ENCODINGS: [TextEncoding; 7] = [
+    TextEncoding::Utf8,
+    TextEncoding::Utf16Le,
+    TextEncoding::Utf16Be,
+    TextEncoding::ShiftJis,
+    TextEncoding::EucJp,
+    TextEncoding::Iso2022Jp,
+    TextEncoding::Windows1252,
+];
+
+/// All supported line endings in UI display order (matching Swift `LineEnding.allCases`).
+pub const ALL_LINE_ENDINGS: [LineEnding; 3] = [LineEnding::Lf, LineEnding::Crlf, LineEnding::Cr];
+
 /// Non-fatal warning shown in the status bar after opening a document, ordered by priority
 /// (matching `EditorWindowController.documentDidLoad`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,15 +166,70 @@ impl DocumentState {
         language_name: Option<String>,
         state_id: u64,
     ) {
-        self.encoding = loaded.encoding;
-        self.has_bom = loaded.has_bom;
-        self.line_ending = loaded.line_ending;
-        self.mixed_line_endings = loaded.mixed_line_endings;
-        self.invalid_sequences = loaded.invalid_sequences;
+        self.apply_loaded_metadata(
+            loaded.encoding,
+            loaded.has_bom,
+            loaded.line_ending,
+            loaded.mixed_line_endings,
+            loaded.invalid_sequences,
+            file_size,
+            language_name,
+            state_id,
+        );
+    }
+
+    /// Updates metadata from already-unpacked loaded file fields (e.g. from a background thread)
+    /// and marks the document clean at `state_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_loaded_metadata(
+        &mut self,
+        encoding: TextEncoding,
+        has_bom: bool,
+        line_ending: LineEnding,
+        mixed_line_endings: bool,
+        invalid_sequences: usize,
+        file_size: usize,
+        language_name: Option<String>,
+        state_id: u64,
+    ) {
+        self.encoding = encoding;
+        self.has_bom = has_bom;
+        self.line_ending = line_ending;
+        self.mixed_line_endings = mixed_line_endings;
+        self.invalid_sequences = invalid_sequences;
         self.file_size = file_size;
         self.language_name = language_name;
         self.saved_state_id = state_id;
         self.metadata_dirty = false;
+    }
+
+    /// Creates a clean untitled duplicate preserving encoding, BOM, line ending and language.
+    pub fn duplicated(&self, state_id: u64) -> Self {
+        Self {
+            encoding: self.encoding,
+            has_bom: self.has_bom && self.encoding.supports_bom(),
+            line_ending: self.line_ending,
+            mixed_line_endings: false,
+            invalid_sequences: 0,
+            file_size: 0,
+            language_name: self.language_name.clone(),
+            saved_state_id: state_id,
+            metadata_dirty: false,
+        }
+    }
+
+    /// Updates encoding/BOM/EOL after a successful Save / Save As and marks the document clean.
+    pub fn apply_saved(
+        &mut self,
+        encoding: TextEncoding,
+        has_bom: bool,
+        line_ending: LineEnding,
+        state_id: u64,
+    ) {
+        self.encoding = encoding;
+        self.has_bom = has_bom && encoding.supports_bom();
+        self.line_ending = line_ending;
+        self.mark_saved(state_id);
     }
 
     /// Detects the syntax language name from `filename` and up to the first 256 bytes of line 0

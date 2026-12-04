@@ -341,3 +341,46 @@ fn goto_line_column_parsing_and_resolution() {
         "行番号（1〜3）を入力してください。「行:桁」の形式も使えます。"
     );
 }
+
+#[test]
+fn recent_files_dedup_cap_and_json_round_trip() {
+    use lightwrite_editor::recent::{RecentFiles, MAX_RECENT_FILES};
+
+    let mut r = RecentFiles::new();
+    assert!(r.is_empty());
+    r.add("", true);
+    assert!(r.is_empty());
+
+    for i in 0..12 {
+        r.add(&format!(r"C:\docs\file_{i}.txt"), true);
+    }
+    assert_eq!(r.entries().len(), MAX_RECENT_FILES);
+    assert_eq!(r.entries()[0], r"C:\docs\file_11.txt");
+    assert_eq!(r.entries()[9], r"C:\docs\file_2.txt");
+
+    // Case-insensitive dedup moves existing entry to front with latest casing.
+    r.add(r"c:\DOCS\FILE_5.txt", true);
+    assert_eq!(r.entries().len(), MAX_RECENT_FILES);
+    assert_eq!(r.entries()[0], r"c:\DOCS\FILE_5.txt");
+    assert_eq!(
+        r.entries()
+            .iter()
+            .filter(|p| p.eq_ignore_ascii_case(r"C:\docs\file_5.txt"))
+            .count(),
+        1
+    );
+
+    // JSON persistence round-trip.
+    let dir = std::env::temp_dir().join(format!("lw-recent-test-{}", std::process::id()));
+    let path = dir.join("recent.json");
+    let _ = fs::remove_dir_all(&dir);
+    r.save_to_file(&path).unwrap();
+    let loaded = RecentFiles::load_from_file(&path, true);
+    assert_eq!(loaded, r);
+
+    // Invalid JSON falls back to empty.
+    assert!(RecentFiles::from_json_bytes(b"not json", true).is_empty());
+    r.clear();
+    assert!(r.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

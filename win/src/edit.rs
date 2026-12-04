@@ -9,7 +9,7 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::WindowsAndMessaging::MB_OK;
 
 use crate::commands::Command;
-use crate::view::{View, TAB_WIDTH};
+use crate::view::View;
 
 pub(crate) fn beep() {
     unsafe {
@@ -25,15 +25,15 @@ impl View {
     }
 
     pub(crate) fn tab_width(&self) -> usize {
-        TAB_WIDTH
+        self.tab_width
     }
 
     pub(crate) fn soft_tabs(&self) -> bool {
-        false
+        self.soft_tabs
     }
 
     pub(crate) fn auto_indent(&self) -> bool {
-        true
+        crate::settings::current().auto_indent
     }
 
     /// Applies a plan; an empty plan beeps.

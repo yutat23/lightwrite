@@ -15,8 +15,8 @@ use lightwrite_core::model::EditKind;
 use lightwrite_editor::layout::{EditorLayout, LineEntry, Overlay};
 
 use crate::app;
-use crate::util::{color, rect, with_state};
-use crate::view::{utf8_len, View, FG, TARGET_CLAUSE, TOP_INSET};
+use crate::util::{rect, with_state};
+use crate::view::{utf8_len, View, TOP_INSET};
 
 /// IME composition shown inside the caret line.
 pub(crate) struct Comp {
@@ -160,11 +160,11 @@ impl View {
                 unsafe {
                     if !underlines {
                         if a == ATTR_TARGET_CONVERTED as u8 {
-                            brush.SetColor(&color(TARGET_CLAUSE));
+                            brush.SetColor(&self.colors.selection);
                             rt.FillRectangle(&rect(x_a, y + 1.0, x_b, y + lh - 1.0), brush);
                         }
                     } else {
-                        brush.SetColor(&color(FG));
+                        brush.SetColor(&self.colors.fg);
                         let th = if target { 2.0 } else { 1.0 };
                         rt.FillRectangle(&rect(x_a + 1.0, y + lh - th - 1.0, x_b - 1.0, y + lh - 1.0), brush);
                     }
