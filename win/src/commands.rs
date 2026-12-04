@@ -70,7 +70,11 @@ pub const TABLE: &[Entry] = &[
         menu: 2,
         cmd: Command::FontBigger,
         title: "文字を大きく",
-        keys: &[Key { mods: C, vk: VK_OEM_PLUS.0, label: "Ctrl++" }, Key { mods: C, vk: VK_ADD.0, label: "" }],
+        keys: &[
+            Key { mods: C, vk: VK_OEM_PLUS.0, label: "Ctrl++" },
+            Key { mods: C | S, vk: VK_OEM_PLUS.0, label: "" },
+            Key { mods: C, vk: VK_ADD.0, label: "" },
+        ],
     },
     Entry {
         menu: 2,

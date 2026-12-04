@@ -130,13 +130,40 @@ pub fn start() -> Result<()> {
         finish_measuring(v);
         c.eq("unwrap restores rows", v.total_rows(), rows_unwrapped);
 
-        // Selection and the clipboard.
+        // Selection (the clipboard follows, with the state released).
         v.model.set_selections(vec![Selection::new(401, 406)]);
         c.eq("selected text", v.selected_text(), "short".to_string());
-        v.command(Command::Copy);
-        v.set_caret(0, false);
-        v.command(Command::Paste);
+    });
+
+    view::command(view, Command::Copy);
+    view::with_view(view, |v| v.set_caret(0, false));
+    view::command(view, Command::Paste);
+    view::with_view(view, |v| {
         c.check("paste", text(v).starts_with("short0123"));
+        // Cut takes the selection out; text with a NUL is not cut (the clipboard would end there).
+        v.model.set_selections(vec![Selection::new(0, 5)]);
+    });
+    view::command(view, Command::Cut);
+    view::with_view(view, |v| {
+        c.check("cut", text(v).starts_with("0123"));
+        v.insert_text("a\0b", EditKind::Other);
+        let len = text(v).len();
+        v.model.set_selections(vec![Selection::new(0, 3)]);
+        c.eq("NUL text before cut", text(v).len(), len);
+    });
+    view::command(view, Command::Cut);
+    view::with_view(view, |v| {
+        c.check("NUL text is not cut", text(v).starts_with("a\0b"));
+
+        // Undo steps break when the caret moves away and back.
+        v.command(Command::SelectAll);
+        v.insert_text("", EditKind::Other);
+        v.insert_text("abc", EditKind::Typing);
+        v.key(VK_LEFT, false, false);
+        v.key(VK_RIGHT, false, false);
+        v.insert_text("d", EditKind::Typing);
+        v.command(Command::Undo);
+        c.eq("undo after moving back", text(v), "abc".to_string());
 
         // Drawing (the window is shown) and scrolling far down.
         v.insert_text(&"line\n".repeat(5000), EditKind::Other);
@@ -202,7 +229,8 @@ extern "system" fn bench_timer(_: HWND, _: u32, id: usize, _: u32) {
         log(&format!("bench   before EndDraw {}", summary(&mut std::mem::take(&mut v.build_ms))));
 
         let mut times = Vec::new();
-        v.set_caret(v.model.table().len() / 2, false);
+        let mid = v.model.table().line_start(v.model.table().line_count() / 2);
+        v.set_caret(mid, false);
         for i in 0..200 {
             let t = Instant::now();
             v.char_input(b'a' as u16 + (i % 26) as u16);

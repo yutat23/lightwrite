@@ -72,6 +72,12 @@ pub fn take_state<T>(hwnd: HWND) -> Option<T> {
     if p.is_null() {
         return None;
     }
-    // SAFETY: made by `Box::into_raw` in `set_state::<T>`; the pointer is cleared above.
+    // SAFETY: made by `Box::into_raw` in `set_state::<T>`; the pointer is cleared above, so no new
+    // borrow can start. A borrow still running (the window was destroyed by a message sent while a
+    // handler held the state) keeps the state alive: it is leaked rather than freed under it.
+    if unsafe { &*p }.try_borrow_mut().is_err() {
+        log("window state destroyed while in use; leaked");
+        return None;
+    }
     Some(unsafe { Box::from_raw(p) }.into_inner())
 }

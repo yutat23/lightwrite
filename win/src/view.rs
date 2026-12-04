@@ -24,7 +24,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::MK_SHIFT;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_SHIFT};
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -163,7 +163,36 @@ pub fn title_info(view: HWND) -> Option<(String, bool)> {
 }
 
 pub fn command(view: HWND, cmd: Command) {
-    with_state(view, |v: &mut View| v.command(cmd));
+    match cmd {
+        // The clipboard can send messages (delayed rendering by its owner): the state is not
+        // borrowed while it is open, and the selection is checked again afterwards.
+        Command::Copy | Command::Cut => {
+            let Some((text, sels, state)) =
+                with_state(view, |v: &mut View| (v.selected_text(), v.model.selections().to_vec(), v.model.state_id()))
+            else {
+                return;
+            };
+            // CF_UNICODETEXT ends at a NUL: cutting such text would lose the rest.
+            if text.is_empty() || (cmd == Command::Cut && text.contains('\0')) {
+                return;
+            }
+            if clipboard::set_text(view, &text) && cmd == Command::Cut {
+                with_state(view, |v: &mut View| {
+                    if v.model.state_id() == state && v.model.selections() == sels.as_slice() {
+                        v.insert_text("", EditKind::Other);
+                    }
+                });
+            }
+        }
+        Command::Paste => {
+            if let Some(text) = clipboard::get_text(view) {
+                with_state(view, |v: &mut View| v.insert_text(&text, EditKind::Other));
+            }
+        }
+        _ => {
+            with_state(view, |v: &mut View| v.command(cmd));
+        }
+    }
     finish(view);
 }
 
@@ -462,7 +491,9 @@ impl View {
             SB_LINEDOWN => line,
             SB_PAGEUP => -page,
             SB_PAGEDOWN => page,
-            SB_THUMBTRACK | SB_THUMBPOSITION => {
+            // nTrackPos is valid while tracking; the release keeps where the thumb was.
+            SB_THUMBPOSITION => return,
+            SB_THUMBTRACK => {
                 if vertical {
                     self.scroll_row = (si.nTrackPos.max(0) as usize).min(self.max_top_row());
                     self.scroll_sub = 0.0;
@@ -473,8 +504,10 @@ impl View {
                 self.invalidate();
                 return;
             }
-            SB_TOP => f64::MIN / 4.0,
-            SB_BOTTOM => f64::MAX / 4.0,
+            SB_TOP if vertical => f64::MIN / 4.0,
+            SB_BOTTOM if vertical => f64::MAX / 4.0,
+            SB_LEFT => -(self.scroll_x as f64),
+            SB_RIGHT => (si.nMax - si.nPage as i32 + 1).max(0) as f64 - self.scroll_x as f64,
             _ => return,
         };
         if vertical {
@@ -549,23 +582,6 @@ impl View {
                 let c = self.model.redo();
                 self.after_change(c);
             }
-            Command::Copy => {
-                let t = self.selected_text();
-                if !t.is_empty() {
-                    clipboard::set_text(self.hwnd, &t);
-                }
-            }
-            Command::Cut => {
-                let t = self.selected_text();
-                if !t.is_empty() && clipboard::set_text(self.hwnd, &t) {
-                    self.insert_text("", EditKind::Other);
-                }
-            }
-            Command::Paste => {
-                if let Some(t) = clipboard::get_text(self.hwnd) {
-                    self.insert_text(&t, EditKind::Other);
-                }
-            }
             Command::SelectAll => {
                 let len = self.model.table().len();
                 self.model.set_selections(vec![Selection::new(0, len)]);
@@ -575,6 +591,8 @@ impl View {
             Command::FontBigger => self.set_font_size(self.font_size + 1.0),
             Command::FontSmaller => self.set_font_size(self.font_size - 1.0),
             Command::FontReset => self.set_font_size(DEFAULT_FONT_SIZE),
+            // The clipboard is used with the state released (`view::command`).
+            Command::Copy | Command::Cut | Command::Paste => {}
             Command::NewWindow | Command::Close | Command::Exit => {}
         }
     }
@@ -607,6 +625,8 @@ impl View {
     // MARK: Caret movement
 
     pub(crate) fn set_caret(&mut self, offset: usize, extend: bool) {
+        // Typing after moving away and back is a new undo step.
+        self.model.break_undo_coalescing();
         let anchor = if extend { self.model.selections().last().map_or(offset, |s| s.anchor) } else { offset };
         self.model.set_selections(vec![Selection::new(anchor, offset)]);
         self.scroll_to_caret();
@@ -741,11 +761,15 @@ impl View {
         unsafe { GetClientRect(self.hwnd, &mut r)? };
         let size = ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
         if let Some(t) = &mut self.target {
-            if t.size != size {
-                unsafe { t.rt.Resize(&D2D_SIZE_U { width: size.0, height: size.1 })? };
-                t.size = size;
+            if t.size == size {
+                return Ok(());
             }
-            return Ok(());
+            if unsafe { t.rt.Resize(&D2D_SIZE_U { width: size.0, height: size.1 }) }.is_ok() {
+                t.size = size;
+                return Ok(());
+            }
+            // A target that cannot resize is made again.
+            self.target = None;
         }
         let sh = app::shared();
         unsafe {
@@ -872,7 +896,8 @@ impl View {
                 };
                 if end > from.byte {
                     let run = RowText::new(&r.entry.bytes, params, &self.widths, from, end);
-                    let layout = sh.dw.CreateTextLayout(&run.units, &self.fonts.format, 1.0e7, lh)?;
+                    // Between BeginDraw and EndDraw nothing returns early: a failed row is skipped.
+                    let Ok(layout) = sh.dw.CreateTextLayout(&run.units, &self.fonts.format, 1.0e7, lh) else { continue };
                     let ctx = DrawCtx {
                         rt,
                         brush: &t.fg,
@@ -883,7 +908,7 @@ impl View {
                         cell: m.cell,
                         pixels_per_dip: self.dpi / 96.0,
                     };
-                    layout.Draw(Some(&ctx as *const DrawCtx as *const c_void), &sh.renderer, ctx.origin_x, r.y)?;
+                    let _ = layout.Draw(Some(&ctx as *const DrawCtx as *const c_void), &sh.renderer, ctx.origin_x, r.y);
                 }
                 if let Some(c) = &self.comp {
                     if c.line == r.line {
@@ -907,7 +932,7 @@ impl View {
             rt.FillRectangle(&rect(gutter - 1.0, 0.0, gutter, h), &t.misc);
             for r in rows.iter().filter(|r| r.sub == 0) {
                 let num: Vec<u16> = (r.line + 1).to_string().encode_utf16().collect();
-                let layout = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.half * 1.1, lh)?;
+                let Ok(layout) = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.half * 1.1, lh) else { continue };
                 t.misc.SetColor(&color(if r.line == caret_line { GUTTER_CURRENT } else { GUTTER_FG }));
                 rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
@@ -1040,8 +1065,14 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                with_state(hwnd, |v: &mut View| v.mouse_drag(lo(lparam.0), hi(lparam.0)));
+                if wparam.0 & MK_LBUTTON.0 as usize != 0 {
+                    with_state(hwnd, |v: &mut View| v.mouse_drag(lo(lparam.0), hi(lparam.0)));
+                }
                 LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                with_state(hwnd, |v: &mut View| v.dragging = false);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONUP => {
                 with_state(hwnd, |v: &mut View| v.dragging = false);
