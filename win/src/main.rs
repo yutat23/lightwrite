@@ -19,6 +19,8 @@ mod commands;
 #[cfg(windows)]
 mod frame;
 #[cfg(windows)]
+mod ime;
+#[cfg(windows)]
 mod render;
 #[cfg(windows)]
 mod selftest;

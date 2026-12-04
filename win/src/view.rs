@@ -15,7 +15,7 @@ use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection, TextChange, TextEdit, TextModel};
 use lightwrite_core::nav::TextNavigation;
 use lightwrite_core::PieceTable;
-use lightwrite_editor::layout::{EditorLayout, LineEntry, Overlay, Widths};
+use lightwrite_editor::layout::{EditorLayout, LineEntry, Widths};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -27,7 +27,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_SHIFT;
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
@@ -36,12 +35,13 @@ use crate::app;
 use crate::clipboard;
 use crate::commands::Command;
 use crate::frame;
+use crate::ime::{self, complete_composition, has_comp, update_ime_windows, Comp};
 use crate::render::{DrawCtx, RowText};
 use crate::text::{self, Fonts, Metrics, CELLS_PER_HALF};
 use crate::util::{color, hi, lo, log, rect, set_state, take_state, with_state};
 
 const CLASS: PCWSTR = w!("LightWriteView");
-const TOP_INSET: f32 = 4.0;
+pub(crate) const TOP_INSET: f32 = 4.0;
 const TEXT_INSET: f32 = 8.0;
 const TAB_WIDTH: usize = 4;
 const TIMER_MEASURE: usize = 2;
@@ -49,7 +49,7 @@ const DEFAULT_FONT_SIZE: f32 = 15.0;
 
 // "Paper" theme until themes arrive (stage 4c/4g).
 const BG: u32 = 0xFCFCFB;
-const FG: u32 = 0x24292F;
+pub(crate) const FG: u32 = 0x24292F;
 const CURRENT_LINE: u32 = 0xF2F4F7;
 const SELECTION: u32 = 0xCFE3FF;
 const CARET: u32 = 0x1F6FEB;
@@ -57,20 +57,10 @@ const GUTTER_BG: u32 = 0xF7F7F5;
 const GUTTER_FG: u32 = 0xA0A6AD;
 const GUTTER_CURRENT: u32 = 0x3B4148;
 const GUTTER_BORDER: u32 = 0xECECEA;
-const TARGET_CLAUSE: u32 = 0xB4D7FF;
+pub(crate) const TARGET_CLAUSE: u32 = 0xB4D7FF;
 
-/// IME composition shown inside the caret line.
-struct Comp {
-    text: Vec<u16>,
-    attrs: Vec<u8>,
-    /// Cursor in UTF-16 units of `text`.
-    cursor: usize,
-    /// Line and byte in the line where the composition sits.
-    line: usize,
-    at: usize,
-}
 
-struct Target {
+pub(crate) struct Target {
     rt: ID2D1HwndRenderTarget,
     fg: ID2D1SolidColorBrush,
     color: ID2D1SolidColorBrush,
@@ -86,32 +76,32 @@ pub struct FileInfo {
 }
 
 pub struct View {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     pub model: TextModel,
     pub path: Option<PathBuf>,
     pub file: FileInfo,
-    saved_state: u64,
-    layout: EditorLayout,
-    widths: Widths,
-    fonts: Fonts,
-    font_size: f32,
-    wrap: bool,
-    target: Option<Target>,
-    lost_targets: u32,
-    dpi: f32,
+    pub(crate) saved_state: u64,
+    pub(crate) layout: EditorLayout,
+    pub(crate) widths: Widths,
+    pub(crate) fonts: Fonts,
+    pub(crate) font_size: f32,
+    pub(crate) wrap: bool,
+    pub(crate) target: Option<Target>,
+    pub(crate) lost_targets: u32,
+    pub(crate) dpi: f32,
     /// First visible row and the pixels (DIPs) of it scrolled above the top.
-    scroll_row: usize,
-    scroll_sub: f32,
-    scroll_x: f32,
+    pub(crate) scroll_row: usize,
+    pub(crate) scroll_sub: f32,
+    pub(crate) scroll_x: f32,
     /// Column (cells from the row start) kept by vertical moves.
-    goal_x: Option<f64>,
-    comp: Option<Comp>,
-    high_surrogate: Option<u16>,
-    dragging: bool,
+    pub(crate) goal_x: Option<f64>,
+    pub(crate) comp: Option<Comp>,
+    pub(crate) high_surrogate: Option<u16>,
+    pub(crate) dragging: bool,
     pub(crate) measuring: bool,
     // Work left for after the state is released (it sends messages).
-    title_changed: bool,
-    scrollbars_changed: bool,
+    pub(crate) title_changed: bool,
+    pub(crate) scrollbars_changed: bool,
     /// Time of each `render` up to `EndDraw` (the benchmark reads it).
     pub build_ms: Vec<f64>,
 }
@@ -207,12 +197,12 @@ fn finish(hwnd: HWND) {
     }
 }
 
-fn utf8_len(units: &[u16]) -> usize {
+pub(crate) fn utf8_len(units: &[u16]) -> usize {
     char::decode_utf16(units.iter().copied()).map(|c| c.map_or(3, char::len_utf8)).sum()
 }
 
 impl View {
-    fn new(hwnd: HWND, path: Option<PathBuf>) -> Result<View> {
+    pub(crate) fn new(hwnd: HWND, path: Option<PathBuf>) -> Result<View> {
         let (table, file) = match &path {
             Some(p) => match lightwrite_core::load::load_file(p) {
                 Ok(t) => {
@@ -268,16 +258,16 @@ impl View {
         self.model.state_id() != self.saved_state
     }
 
-    fn m(&self) -> Metrics {
+    pub(crate) fn m(&self) -> Metrics {
         self.fonts.m
     }
 
-    fn scale(&self) -> f32 {
+    pub(crate) fn scale(&self) -> f32 {
         self.dpi / 96.0
     }
 
     /// Client size in DIPs.
-    fn client_size(&self) -> (f32, f32) {
+    pub(crate) fn client_size(&self) -> (f32, f32) {
         let mut r = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut r);
@@ -286,25 +276,25 @@ impl View {
         ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)
     }
 
-    fn gutter_width(&self) -> f32 {
+    pub(crate) fn gutter_width(&self) -> f32 {
         let digits = self.model.table().line_count().to_string().len().max(3) as f32;
         let m = self.m();
         (digits * m.half + m.half * 2.2).ceil()
     }
 
-    fn origin_x(&self) -> f32 {
+    pub(crate) fn origin_x(&self) -> f32 {
         self.gutter_width() + TEXT_INSET - self.scroll_x
     }
 
-    fn text_width(&self) -> f32 {
+    pub(crate) fn text_width(&self) -> f32 {
         (self.client_size().0 - self.gutter_width() - TEXT_INSET - self.m().half).max(self.m().half * 8.0)
     }
 
-    fn visible_rows(&self) -> usize {
+    pub(crate) fn visible_rows(&self) -> usize {
         ((self.client_size().1 - TOP_INSET) / self.m().line_height).floor().max(1.0) as usize
     }
 
-    fn params(&self) -> LayoutParams {
+    pub(crate) fn params(&self) -> LayoutParams {
         let wrap = self.wrap.then(|| ((self.text_width() / self.m().cell).floor() as usize).max(CELLS_PER_HALF * 8));
         LayoutParams::new(TAB_WIDTH, wrap, CELLS_PER_HALF)
     }
@@ -314,7 +304,7 @@ impl View {
     }
 
     /// Lays out again after a change of parameters (window width while wrapping, fonts).
-    fn reconfigure(&mut self, widths_changed: bool) {
+    pub(crate) fn reconfigure(&mut self, widths_changed: bool) {
         let params = self.params();
         self.layout.configure(params, widths_changed, self.model.table(), &self.widths);
         self.schedule_measure();
@@ -322,7 +312,7 @@ impl View {
         self.invalidate();
     }
 
-    fn schedule_measure(&mut self) {
+    pub(crate) fn schedule_measure(&mut self) {
         if !self.measuring && self.layout.is_measuring_wrap(self.model.table()) {
             self.measuring = true;
             unsafe {
@@ -343,13 +333,13 @@ impl View {
         }
     }
 
-    fn invalidate(&self) {
+    pub(crate) fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
-    fn entry(&mut self, line: usize) -> Rc<LineEntry> {
+    pub(crate) fn entry(&mut self, line: usize) -> Rc<LineEntry> {
         self.layout.entry(line, self.model.table(), &self.widths)
     }
 
@@ -388,7 +378,7 @@ impl View {
 
     // MARK: Scrolling
 
-    fn max_top_row(&self) -> usize {
+    pub(crate) fn max_top_row(&self) -> usize {
         self.total_rows().saturating_sub(1)
     }
 
@@ -401,13 +391,13 @@ impl View {
         self.invalidate();
     }
 
-    fn scroll_x_by(&mut self, dx: f32) {
+    pub(crate) fn scroll_x_by(&mut self, dx: f32) {
         self.scroll_x = (self.scroll_x + dx).max(0.0);
         self.scrollbars_changed = true;
         self.invalidate();
     }
 
-    fn scroll_to_caret(&mut self) {
+    pub(crate) fn scroll_to_caret(&mut self) {
         let (row, x) = self.visual_of(self.head());
         let visible = self.visible_rows();
         if row < self.scroll_row || (row == self.scroll_row && self.scroll_sub > 0.0) {
@@ -433,7 +423,7 @@ impl View {
         self.invalidate();
     }
 
-    fn scroll_infos(&self) -> (SCROLLINFO, SCROLLINFO) {
+    pub(crate) fn scroll_infos(&self) -> (SCROLLINFO, SCROLLINFO) {
         let visible = self.visible_rows() as i32;
         let total = self.total_rows().min(i32::MAX as usize / 2) as i32;
         let vert = SCROLLINFO {
@@ -460,7 +450,7 @@ impl View {
         (vert, horz)
     }
 
-    fn on_scroll(&mut self, bar: SCROLLBAR_CONSTANTS, code: u32) {
+    pub(crate) fn on_scroll(&mut self, bar: SCROLLBAR_CONSTANTS, code: u32) {
         let mut si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
         unsafe {
             let _ = GetScrollInfo(self.hwnd, bar, &mut si);
@@ -496,7 +486,7 @@ impl View {
 
     // MARK: Editing
 
-    fn after_change(&mut self, change: Option<TextChange>) {
+    pub(crate) fn after_change(&mut self, change: Option<TextChange>) {
         if let Some(change) = change {
             self.layout.apply(change, self.model.table(), &self.widths);
             self.schedule_measure();
@@ -603,7 +593,7 @@ impl View {
         self.wrap
     }
 
-    fn set_font_size(&mut self, size: f32) {
+    pub(crate) fn set_font_size(&mut self, size: f32) {
         let size = size.clamp(6.0, 72.0);
         let sh = app::shared();
         let Ok(fonts) = Fonts::new(&sh.dw, "Consolas", size, "BIZ UDGothic,MS Gothic", 1.3) else { return };
@@ -622,7 +612,7 @@ impl View {
         self.scroll_to_caret();
     }
 
-    fn move_vertical(&mut self, rows: isize, extend: bool) {
+    pub(crate) fn move_vertical(&mut self, rows: isize, extend: bool) {
         let (row, x) = self.visual_of(self.head());
         let goal = self.goal_x.unwrap_or(x);
         let target = (row as isize + rows).clamp(0, self.total_rows() as isize - 1) as usize;
@@ -715,7 +705,7 @@ impl View {
 
     // MARK: Mouse
 
-    fn hit(&mut self, px: i32, py: i32) -> usize {
+    pub(crate) fn hit(&mut self, px: i32, py: i32) -> usize {
         let s = self.scale();
         let (x, y) = (px as f32 / s, py as f32 / s);
         let m = self.m();
@@ -728,7 +718,7 @@ impl View {
         self.offset_at(row, cells)
     }
 
-    fn mouse_down(&mut self, px: i32, py: i32, shift: bool) {
+    pub(crate) fn mouse_down(&mut self, px: i32, py: i32, shift: bool) {
         let offset = self.hit(px, py);
         self.set_caret(offset, shift);
         self.goal_x = None;
@@ -736,7 +726,7 @@ impl View {
         self.invalidate();
     }
 
-    fn mouse_drag(&mut self, px: i32, py: i32) {
+    pub(crate) fn mouse_drag(&mut self, px: i32, py: i32) {
         if self.dragging {
             let offset = self.hit(px, py);
             self.set_caret(offset, true);
@@ -744,72 +734,9 @@ impl View {
         }
     }
 
-    // MARK: IME
-
-    fn composition(&mut self, result: Option<Vec<u16>>, comp: Option<(Vec<u16>, Vec<u8>, usize)>, has_comp: bool) {
-        if let Some(r) = result {
-            self.set_comp(None);
-            if !r.is_empty() {
-                self.insert_text(&String::from_utf16_lossy(&r), EditKind::Typing);
-            }
-        }
-        if has_comp {
-            let comp = comp.filter(|(t, _, _)| !t.is_empty());
-            match comp {
-                Some((text, attrs, cursor)) => {
-                    let table = self.model.table();
-                    let head = self.head();
-                    let line = table.line_at(head);
-                    let at = head - table.line_start(line);
-                    self.set_comp(Some(Comp { cursor: cursor.min(text.len()), text, attrs, line, at }));
-                }
-                None => self.set_comp(None),
-            }
-        } else if self.comp.is_some() && !has_comp {
-            self.set_comp(None);
-        }
-        self.scroll_to_caret();
-        self.invalidate();
-    }
-
-    fn set_comp(&mut self, comp: Option<Comp>) {
-        let overlay = comp.as_ref().map(|c| Overlay { line: c.line, at: c.at, bytes: String::from_utf16_lossy(&c.text).into_bytes() });
-        self.layout.set_overlay(overlay);
-        self.comp = comp;
-    }
-
-    /// Caret (or `unit` of the composition) in client pixels: top-left and line height.
-    fn ime_point(&mut self, unit: Option<usize>) -> (POINT, i32) {
-        let (row, x) = match (&self.comp, unit) {
-            (Some(c), Some(u)) => {
-                let line = c.line;
-                let rel = c.at + utf8_len(&c.text[..u.min(c.text.len())]);
-                let e = self.entry(line);
-                let (cell, sub) = self.layout.cell_and_row(&e, rel, &self.widths);
-                let start = EditorLayout::row_start(&e, sub);
-                (self.layout.first_row(line) + sub, cell as f64 - start.cell as f64)
-            }
-            _ => self.visual_of(self.head()),
-        };
-        let m = self.m();
-        let s = self.scale();
-        let y = TOP_INSET + (row as f64 - self.scroll_row as f64) as f32 * m.line_height - self.scroll_sub;
-        let x = self.origin_x() + x as f32 * m.cell;
-        (POINT { x: (x * s) as i32, y: (y * s) as i32 }, (m.line_height * s) as i32)
-    }
-
-    fn ime_rects(&mut self) -> (POINT, RECT) {
-        // The candidate window goes under the target clause if there is one, else the cursor.
-        let unit = self.comp.as_ref().map(|c| {
-            c.attrs.iter().position(|&a| a == ATTR_TARGET_CONVERTED as u8 || a == ATTR_TARGET_NOTCONVERTED as u8).unwrap_or(c.cursor)
-        });
-        let (pt, lh) = self.ime_point(unit);
-        (pt, RECT { left: pt.x, top: pt.y, right: pt.x + 1, bottom: pt.y + lh })
-    }
-
     // MARK: Drawing
 
-    fn ensure_target(&mut self) -> Result<()> {
+    pub(crate) fn ensure_target(&mut self) -> Result<()> {
         let mut r = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut r)? };
         let size = ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
@@ -1002,42 +929,6 @@ impl View {
         Ok(())
     }
 
-    /// Target-clause background and clause underlines of the composition (parts on row `sub`).
-    #[allow(clippy::too_many_arguments)]
-    fn draw_comp_marks(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, e: &LineEntry, sub: usize, c: &Comp, x0: f32, y: f32, params: LayoutParams) {
-        let m = self.m();
-        let lh = m.line_height;
-        let walker = CellWalker::with_params(&e.bytes, params, |v| self.widths.cells(v));
-        let mut k = 0;
-        while k < c.text.len() {
-            let a = c.attrs.get(k).copied().unwrap_or(0);
-            let mut end = k + 1;
-            while end < c.text.len() && c.attrs.get(end).copied().unwrap_or(0) == a {
-                end += 1;
-            }
-            let b0 = c.at + utf8_len(&c.text[..k]);
-            let b1 = c.at + utf8_len(&c.text[..end]);
-            let (r0, r1) = (e.layout.row_for_byte(b0), e.layout.row_for_byte(b1.saturating_sub(1).max(b0)));
-            if r0 <= sub && sub <= r1 {
-                let rr = e.layout.row_range(sub);
-                let start = e.layout.rows()[sub];
-                let c0 = walker.cell_at_byte(b0.max(rr.start), start);
-                let c1 = walker.cell_at_byte(b1.min(rr.end), start);
-                let (x_a, x_b) = (x0 + c0 as f32 * m.cell, x0 + c1 as f32 * m.cell);
-                let target = a == ATTR_TARGET_CONVERTED as u8 || a == ATTR_TARGET_NOTCONVERTED as u8;
-                unsafe {
-                    if a == ATTR_TARGET_CONVERTED as u8 {
-                        brush.SetColor(&color(TARGET_CLAUSE));
-                        rt.FillRectangle(&rect(x_a, y + 1.0, x_b, y + lh - 1.0), brush);
-                    }
-                    brush.SetColor(&color(FG));
-                    let th = if target { 2.0 } else { 1.0 };
-                    rt.FillRectangle(&rect(x_a + 1.0, y + lh - th - 1.0, x_b - 1.0, y + lh - 1.0), brush);
-                }
-            }
-            k = end;
-        }
-    }
 }
 
 impl Default for FileInfo {
@@ -1059,62 +950,6 @@ impl MarkExt for Mark {
 fn make_widths(dw: &IDWriteFactory, fonts: &Fonts, grid: bool) -> Widths {
     let (dw, format, m) = (dw.clone(), fonts.format.clone(), fonts.m);
     Widths::new(grid, Some(Box::new(move |v| text::measure(&dw, &format, &m, grid, v))))
-}
-
-// MARK: IME helpers (called with the state not borrowed)
-
-fn read_comp_string(himc: HIMC, kind: IME_COMPOSITION_STRING) -> Vec<u16> {
-    unsafe {
-        let bytes = ImmGetCompositionStringW(himc, kind, None, 0);
-        if bytes <= 0 {
-            return Vec::new();
-        }
-        let mut buf = vec![0u16; bytes as usize / 2];
-        ImmGetCompositionStringW(himc, kind, Some(buf.as_mut_ptr() as *mut c_void), bytes as u32);
-        buf
-    }
-}
-
-fn read_comp_attrs(himc: HIMC) -> Vec<u8> {
-    unsafe {
-        let bytes = ImmGetCompositionStringW(himc, GCS_COMPATTR, None, 0);
-        if bytes <= 0 {
-            return Vec::new();
-        }
-        let mut buf = vec![0u8; bytes as usize];
-        ImmGetCompositionStringW(himc, GCS_COMPATTR, Some(buf.as_mut_ptr() as *mut c_void), bytes as u32);
-        buf
-    }
-}
-
-fn update_ime_windows(hwnd: HWND) {
-    let Some((pt, area)) = with_state(hwnd, |v: &mut View| v.ime_rects()) else { return };
-    unsafe {
-        let himc = ImmGetContext(hwnd);
-        if himc.is_invalid() {
-            return;
-        }
-        let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, rcArea: RECT::default() };
-        let _ = ImmSetCompositionWindow(himc, &cf);
-        let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: POINT { x: pt.x, y: area.bottom }, rcArea: area };
-        let _ = ImmSetCandidateWindow(himc, &cand);
-        let _ = ImmReleaseContext(hwnd, himc);
-    }
-}
-
-/// Commits the composition (it arrives as a result through WM_IME_COMPOSITION, synchronously).
-pub fn complete_composition(hwnd: HWND) {
-    unsafe {
-        let himc = ImmGetContext(hwnd);
-        if !himc.is_invalid() {
-            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-            let _ = ImmReleaseContext(hwnd, himc);
-        }
-    }
-}
-
-fn has_comp(hwnd: HWND) -> bool {
-    with_state(hwnd, |v: &mut View| v.comp.is_some()) == Some(true)
 }
 
 // MARK: Window procedure
@@ -1239,65 +1074,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 app::set_composing(false);
                 LRESULT(0)
             }
-            WM_IME_SETCONTEXT => {
-                // We draw the composition: hide the IME's own composition window.
-                let l = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
-                DefWindowProcW(hwnd, msg, wparam, l)
-            }
-            WM_IME_STARTCOMPOSITION => {
-                app::set_composing(true);
-                update_ime_windows(hwnd);
-                LRESULT(0)
-            }
-            WM_IME_COMPOSITION => {
-                let flags = lparam.0 as u32;
-                let himc = ImmGetContext(hwnd);
-                let result = (flags & GCS_RESULTSTR.0 != 0).then(|| read_comp_string(himc, GCS_RESULTSTR));
-                let has = flags & GCS_COMPSTR.0 != 0;
-                let comp = has.then(|| {
-                    let text = read_comp_string(himc, GCS_COMPSTR);
-                    let attrs = if flags & GCS_COMPATTR.0 != 0 { read_comp_attrs(himc) } else { Vec::new() };
-                    let cursor = if flags & GCS_CURSORPOS.0 != 0 {
-                        ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0).max(0) as usize
-                    } else {
-                        text.len()
-                    };
-                    (text, attrs, cursor)
-                });
-                let _ = ImmReleaseContext(hwnd, himc);
-                // A notification can carry the result and the next composition: the result comes first.
-                with_state(hwnd, |v: &mut View| v.composition(result, comp, has));
-                update_ime_windows(hwnd);
-                LRESULT(0)
-            }
-            WM_IME_ENDCOMPOSITION => {
-                app::set_composing(false);
-                with_state(hwnd, |v: &mut View| {
-                    v.set_comp(None);
-                    v.invalidate();
-                });
-                LRESULT(0)
-            }
-            WM_IME_REQUEST if wparam.0 as u32 == IMR_QUERYCHARPOSITION => {
-                let p = &mut *(lparam.0 as *mut IMECHARPOSITION);
-                let pos = p.dwCharPos as usize;
-                let Some(((mut pt, lh), doc)) = with_state(hwnd, |v: &mut View| {
-                    let pl = v.ime_point(Some(pos));
-                    let s = v.scale();
-                    let (w, h) = v.client_size();
-                    (pl, RECT { left: (v.gutter_width() * s) as i32, top: 0, right: (w * s) as i32, bottom: (h * s) as i32 })
-                }) else {
-                    return DefWindowProcW(hwnd, msg, wparam, lparam);
-                };
-                let _ = ClientToScreen(hwnd, &mut pt);
-                let mut tl = POINT { x: doc.left, y: doc.top };
-                let mut br = POINT { x: doc.right, y: doc.bottom };
-                let _ = ClientToScreen(hwnd, &mut tl);
-                let _ = ClientToScreen(hwnd, &mut br);
-                p.pt = pt;
-                p.cLineHeight = lh as u32;
-                p.rcDocument = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-                LRESULT(1)
+            WM_IME_SETCONTEXT | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_REQUEST => {
+                ime::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
             }
             WM_NCDESTROY => {
                 let _ = take_state::<View>(hwnd);
