@@ -163,6 +163,15 @@ pub fn apply_theme(hwnd: HWND) {
     statusbar::set_colors(sb, colors);
 }
 
+/// Applies changed settings: children's layout, colors, and the editor's own options.
+pub fn apply_settings(hwnd: HWND) {
+    layout_children(hwnd);
+    apply_theme(hwnd);
+    if let Some(view) = view_of(hwnd) {
+        view::apply_settings(view);
+    }
+}
+
 /// Attempts to close the frame after prompting if there are unsaved changes.
 /// Returns `true` if the frame was destroyed, `false` if the user cancelled or saving failed.
 pub fn try_close(hwnd: HWND) -> bool {
@@ -219,6 +228,15 @@ fn command(hwnd: HWND, cmd: Command) {
         Command::Revert => file::revert(hwnd),
         Command::Duplicate => file::duplicate(hwnd),
         Command::RevealInExplorer => file::reveal_in_explorer(hwnd),
+        Command::ToggleLineNumbers => {
+            settings::update(|s| s.show_line_numbers = !s.show_line_numbers);
+        }
+        Command::ToggleInvisibles => {
+            settings::update(|s| s.toggle_invisibles());
+        }
+        Command::ToggleStatusBar => {
+            settings::update(|s| s.show_status_bar = !s.show_status_bar);
+        }
         Command::Close => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         },
@@ -269,6 +287,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let recent = file::recent_entries();
                         commands::update_file_menu(&menus, has_path, &recent);
                     }
+                    if popup == menus.view_menu
+                        || popup == menus.lang_menu
+                        || popup == menus.theme_menu
+                    {
+                        if let Some((wrap, lang)) = view::menu_state(view) {
+                            commands::update_view_menu(&menus, wrap, lang.as_deref());
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -288,6 +314,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 if let Some(enc) = commands::reopen_encoding(id) {
                     file::reopen_with_encoding(hwnd, enc);
+                    return LRESULT(0);
+                }
+                if let Some(lang) = commands::language_at(id) {
+                    if let Some(view) = view_of(hwnd) {
+                        view::with_view(view, |v| v.set_language(lang));
+                    }
+                    return LRESULT(0);
+                }
+                if let Some((name, dark)) = commands::theme_at(id) {
+                    settings::update(|s| {
+                        if dark {
+                            s.dark_theme = name.to_string();
+                        } else {
+                            s.light_theme = name.to_string();
+                        }
+                    });
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

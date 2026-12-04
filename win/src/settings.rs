@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 
+use lightwrite_core::syntax::TokenType;
 use lightwrite_editor::settings::{AppSettings, AppearanceMode, Platform};
 use lightwrite_editor::theme::{Rgba, Theme};
 use windows::core::*;
@@ -31,6 +32,11 @@ pub struct ThemeColors {
     pub gutter_current: D2D1_COLOR_F,
     pub gutter_border: D2D1_COLOR_F,
     pub status_warn: D2D1_COLOR_F,
+    pub inactive_selection: D2D1_COLOR_F,
+    pub invisible: D2D1_COLOR_F,
+    pub page_guide: D2D1_COLOR_F,
+    /// Text color of each token type (in `TokenType::ALL` order; the foreground when the theme has none).
+    pub tokens: [D2D1_COLOR_F; TokenType::ALL.len()],
 }
 
 impl ThemeColors {
@@ -45,6 +51,8 @@ impl ThemeColors {
             }
         };
         let status_warn = if theme.is_dark { color(0xF59E0B) } else { color(0xC2410C) };
+        let fg = parse(&theme.foreground, 0x24292F);
+        let tokens = TokenType::ALL.map(|t| theme.token_hex(t).map_or(fg, |h| parse(h, 0x24292F)));
         Self {
             is_dark: theme.is_dark,
             bg: parse(&theme.background, 0xFCFCFB),
@@ -57,6 +65,10 @@ impl ThemeColors {
             gutter_current: parse(&theme.gutter_current, 0x3B4148),
             gutter_border: parse(&theme.gutter_border, 0xECECEA),
             status_warn,
+            inactive_selection: parse(&theme.inactive_selection, 0xDCE3EA),
+            invisible: parse(&theme.invisible, 0xC9CDD2),
+            page_guide: parse(&theme.page_guide, 0xE6E8EB),
+            tokens,
         }
     }
 }
@@ -92,6 +104,40 @@ pub fn init() {
 
 pub fn current() -> AppSettings {
     CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Changes the settings, writes `settings.json` and applies them to every window (as the Mac
+/// app's `SettingsStore.update`). False if nothing changed.
+pub fn update(change: impl FnOnce(&mut AppSettings)) -> bool {
+    let changed = CURRENT.with(|c| {
+        let mut s = c.borrow().clone();
+        change(&mut s);
+        let changed = s != *c.borrow();
+        if changed {
+            *c.borrow_mut() = s;
+        }
+        changed
+    });
+    if !changed {
+        return false;
+    }
+    if let Err(e) = save() {
+        crate::util::log(&format!("settings: cannot save: {e}"));
+    }
+    crate::app::settings_changed();
+    true
+}
+
+/// Writes the settings through a temporary file, so a failed write leaves the old file.
+fn save() -> std::io::Result<()> {
+    let (Some(dir), Some(path)) = (app_data_dir(), settings_path()) else {
+        return Ok(());
+    };
+    let json = current().to_json_pretty().map_err(std::io::Error::other)?;
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join("settings.json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, &path)
 }
 
 /// Re-reads Windows' `AppsUseLightTheme` registry value. Returns `true` if the dark state changed.

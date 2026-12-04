@@ -50,6 +50,9 @@ pub enum Command {
     FontBigger,
     FontSmaller,
     FontReset,
+    ToggleLineNumbers,
+    ToggleInvisibles,
+    ToggleStatusBar,
 }
 
 impl Command {
@@ -62,6 +65,64 @@ impl Command {
 pub const ID_RECENT_BASE: u16 = 1000;
 pub const ID_RECENT_CLEAR: u16 = 1019;
 pub const ID_REOPEN_BASE: u16 = 1100;
+/// "Syntax" submenu: plain text, then the languages by name.
+pub const ID_LANG_BASE: u16 = 1200;
+const MAX_LANGS: u16 = 99;
+/// "Theme" submenu: the light themes, then the dark ones.
+pub const ID_THEME_BASE: u16 = 1300;
+const MAX_THEMES: u16 = 99;
+
+/// Languages in the order of the Syntax submenu (by name, case ignored).
+pub fn language_names() -> Vec<String> {
+    let mut names: Vec<String> = crate::file::language_registry()
+        .definitions()
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names.truncate(MAX_LANGS as usize);
+    names
+}
+
+/// The language chosen by a Syntax submenu ID: `Some(None)` is plain text.
+pub fn language_at(id: u16) -> Option<Option<String>> {
+    if id == ID_LANG_BASE {
+        return Some(None);
+    }
+    let i = id.checked_sub(ID_LANG_BASE + 1)? as usize;
+    if i >= MAX_LANGS as usize {
+        return None;
+    }
+    language_names().get(i).cloned().map(Some)
+}
+
+/// Themes in the order of the Theme submenu (light ones first).
+pub fn theme_list() -> Vec<(&'static str, bool)> {
+    let themes = lightwrite_editor::theme::Theme::builtins();
+    let mut v: Vec<(&'static str, bool)> = themes
+        .iter()
+        .filter(|t| !t.is_dark)
+        .map(|t| (t.name.as_str(), false))
+        .collect();
+    v.extend(
+        themes
+            .iter()
+            .filter(|t| t.is_dark)
+            .map(|t| (t.name.as_str(), true)),
+    );
+    v.truncate(MAX_THEMES as usize);
+    v
+}
+
+/// The theme chosen by a Theme submenu ID: its name and whether it is dark.
+pub fn theme_at(id: u16) -> Option<(&'static str, bool)> {
+    let i = id.checked_sub(ID_THEME_BASE)? as usize;
+    if i >= MAX_THEMES as usize {
+        return None;
+    }
+    theme_list().get(i).copied()
+}
 
 pub fn recent_index(id: u16) -> Option<usize> {
     if id >= ID_RECENT_BASE && (id - ID_RECENT_BASE) < MAX_RECENT_FILES as u16 {
@@ -213,6 +274,9 @@ pub const TABLE: &[Entry] = &[
         title: "折り返し(&W)",
         keys: &[Key { mods: A, vk: b'Z' as u16, label: "Alt+Z" }],
     },
+    Entry { menu: 2, cmd: Command::ToggleLineNumbers, title: "行番号(&L)", keys: &[] },
+    Entry { menu: 2, cmd: Command::ToggleInvisibles, title: "不可視文字(&I)", keys: &[] },
+    Entry { menu: 2, cmd: Command::ToggleStatusBar, title: "ステータスバー(&S)", keys: &[] },
     Entry { menu: 1, cmd: Command::Delete, title: "削除(&L)", keys: &[] },
     Entry { menu: 1, cmd: Command::SelectLine, title: "行を選択", keys: &[Key { mods: C, vk: b'L' as u16, label: "Ctrl+L" }] },
     Entry { menu: 1, cmd: Command::SelectWord, title: "単語を選択", keys: &[] },
@@ -266,6 +330,9 @@ pub struct MenuHandles {
     pub file_menu: HMENU,
     pub recent_menu: HMENU,
     pub reopen_menu: HMENU,
+    pub view_menu: HMENU,
+    pub lang_menu: HMENU,
+    pub theme_menu: HMENU,
 }
 
 fn entry_for(cmd: Command) -> &'static Entry {
@@ -332,6 +399,9 @@ pub fn build_menu() -> Result<MenuHandles> {
         AppendMenuW(bar, MF_POPUP, file_menu.0 as usize, PCWSTR(file_label.as_ptr()))?;
 
         // Edit and View menus from TABLE, with their submenus.
+        let mut view_menu = HMENU::default();
+        let lang_menu = CreatePopupMenu()?;
+        let theme_menu = CreatePopupMenu()?;
         for (i, name) in MENUS.iter().enumerate().skip(1) {
             let popup = CreatePopupMenu()?;
             let mut done = vec![false; SUBMENUS.len()];
@@ -355,11 +425,20 @@ pub fn build_menu() -> Result<MenuHandles> {
                     Some(_) => {}
                 }
             }
+            if i == 2 {
+                // Syntax and Theme: filled when the menu opens (`update_view_menu`).
+                view_menu = popup;
+                AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+                let w = wide("シンタックス(&Y)");
+                AppendMenuW(popup, MF_POPUP, lang_menu.0 as usize, PCWSTR(w.as_ptr()))?;
+                let w = wide("テーマ(&T)");
+                AppendMenuW(popup, MF_POPUP, theme_menu.0 as usize, PCWSTR(w.as_ptr()))?;
+            }
             let w = wide(name);
             AppendMenuW(bar, MF_POPUP, popup.0 as usize, PCWSTR(w.as_ptr()))?;
         }
 
-        Ok(MenuHandles { bar, file_menu, recent_menu, reopen_menu })
+        Ok(MenuHandles { bar, file_menu, recent_menu, reopen_menu, view_menu, lang_menu, theme_menu })
     }
 }
 
@@ -412,6 +491,84 @@ pub fn update_file_menu(handles: &MenuHandles, has_path: bool, recent: &[String]
             ID_RECENT_CLEAR as usize,
             PCWSTR(clear.as_ptr()),
         );
+    }
+}
+
+/// Check marks of the View menu, and the Syntax and Theme submenus rebuilt with the current choice.
+pub fn update_view_menu(handles: &MenuHandles, wrap: bool, language: Option<&str>) {
+    let s = crate::settings::current();
+    let check = |on: bool| MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        let m = handles.view_menu;
+        let _ = CheckMenuItem(m, Command::ToggleWrap as u32, check(wrap).0);
+        let _ = CheckMenuItem(
+            m,
+            Command::ToggleLineNumbers as u32,
+            check(s.show_line_numbers).0,
+        );
+        let _ = CheckMenuItem(
+            m,
+            Command::ToggleInvisibles as u32,
+            check(s.invisibles.any_primary_enabled()).0,
+        );
+        let _ = CheckMenuItem(
+            m,
+            Command::ToggleStatusBar as u32,
+            check(s.show_status_bar).0,
+        );
+
+        let lm = handles.lang_menu;
+        while GetMenuItemCount(Some(lm)) > 0 {
+            let _ = DeleteMenu(lm, 0, MF_BYPOSITION);
+        }
+        let flag = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+        let w = wide("プレーンテキスト");
+        let _ = AppendMenuW(
+            lm,
+            flag(language.is_none()),
+            ID_LANG_BASE as usize,
+            PCWSTR(w.as_ptr()),
+        );
+        let _ = AppendMenuW(lm, MF_SEPARATOR, 0, None);
+        for (i, name) in language_names().iter().enumerate() {
+            let w = wide(&name.replace('&', "&&"));
+            let id = ID_LANG_BASE as usize + 1 + i;
+            let _ = AppendMenuW(
+                lm,
+                flag(language == Some(name.as_str())),
+                id,
+                PCWSTR(w.as_ptr()),
+            );
+        }
+
+        let tm = handles.theme_menu;
+        while GetMenuItemCount(Some(tm)) > 0 {
+            let _ = DeleteMenu(tm, 0, MF_BYPOSITION);
+        }
+        let mut last_dark = None;
+        for (i, (name, is_dark)) in theme_list().into_iter().enumerate() {
+            if last_dark != Some(is_dark) {
+                if last_dark.is_some() {
+                    let _ = AppendMenuW(tm, MF_SEPARATOR, 0, None);
+                }
+                let w = wide(if is_dark { "ダーク" } else { "ライト" });
+                let _ = AppendMenuW(tm, MF_STRING | MF_GRAYED, 0, PCWSTR(w.as_ptr()));
+                last_dark = Some(is_dark);
+            }
+            // The chosen light theme and the chosen dark theme are both checked (as on the Mac).
+            let chosen = if is_dark {
+                &s.dark_theme
+            } else {
+                &s.light_theme
+            };
+            let w = wide(&format!("    {}", name.replace('&', "&&")));
+            let _ = AppendMenuW(
+                tm,
+                flag(chosen == name),
+                ID_THEME_BASE as usize + i,
+                PCWSTR(w.as_ptr()),
+            );
+        }
     }
 }
 

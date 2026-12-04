@@ -261,6 +261,10 @@ impl View {
             // The paste first clears the box (a change not reported in `r`): those lines are laid out again.
             if let Some(b) = cur {
                 self.layout.invalidate_lines(b.lines(), self.model.table(), &self.widths);
+                if let Some(h) = self.highlighter.as_mut() {
+                    let last = *b.lines().end();
+                    h.apply(&lightwrite_core::model::TextChange { first_line: *b.lines().start(), old_last_line: last, new_last_line: last });
+                }
             }
             self.after_apply(r);
             return;

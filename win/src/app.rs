@@ -81,6 +81,13 @@ pub fn frame_by_doc_id(doc_id: u64) -> Option<HWND> {
     FRAMES.with(|f| f.borrow().iter().find(|&&(id, _)| id == doc_id).map(|&(_, h)| h))
 }
 
+/// Settings changed: every window takes them (layout, colors, fonts).
+pub fn settings_changed() {
+    for hwnd in open_frames() {
+        frame::apply_settings(hwnd);
+    }
+}
+
 pub fn refresh_theme_all_frames() {
     for hwnd in open_frames() {
         frame::apply_theme(hwnd);
@@ -111,6 +118,14 @@ fn start() -> Result<i32> {
         };
 
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
+            // The checks change settings and recent files: keep them away from the user's own.
+            let dir =
+                std::env::temp_dir().join(format!("lw-selftest-appdata-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            std::env::set_var("APPDATA", &dir);
+        }
         settings::init();
         file::init_recent();
 

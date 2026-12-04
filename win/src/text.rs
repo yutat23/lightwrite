@@ -19,6 +19,8 @@ pub struct Metrics {
 pub struct Fonts {
     pub format: IDWriteTextFormat,
     pub gutter_format: IDWriteTextFormat,
+    /// Small symbols of the invisibles ("↵", "[EOF]").
+    pub symbol_format: IDWriteTextFormat,
     pub m: Metrics,
 }
 
@@ -85,7 +87,18 @@ impl Fonts {
             let gutter_format = make()?;
             gutter_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             gutter_format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, baseline)?;
-            Ok(Fonts { format, gutter_format, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
+            let symbol_format = dw.CreateTextFormat(
+                w!("Segoe UI Symbol"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size * 0.8,
+                w!("ja-jp"),
+            )?;
+            symbol_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            symbol_format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, baseline)?;
+            Ok(Fonts { format, gutter_format, symbol_format, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
         }
     }
 }

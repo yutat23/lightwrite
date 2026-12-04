@@ -404,11 +404,159 @@ pub fn start() -> Result<()> {
 
     edit_checks(view, &mut c);
     file_and_status_checks(hwnd, view, &mut c);
+    display_checks(hwnd, view, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
     close(hwnd);
     Ok(())
+}
+
+/// Syntax highlighting, toggle comment through the language, and the display settings (4g).
+fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    use lightwrite_core::syntax::TokenType;
+    view::with_view(view, |v| {
+        set_text(v, "fn main() {\n    let s = \"x\"; // note\n}\n");
+        v.set_language(Some("Rust".to_string()));
+        c.check("rust is highlighted", v.highlighter.is_some());
+        c.eq(
+            "rust comment prefix",
+            v.comment_prefix.clone(),
+            Some("//".to_string()),
+        );
+        // Highlight the whole document (the timer does this a little at a time).
+        while v.highlighting || v.highlighter.as_ref().is_some_and(|h| h.valid_lines() <= 3) {
+            v.schedule_highlight(3);
+            v.highlight_tick();
+        }
+        let line1 = "    let s = \"x\"; // note".as_bytes();
+        let (tokens, pending) = v.tokens_for(&[(1, line1)]);
+        c.check("line states known", !pending);
+        let kinds: Vec<TokenType> = tokens[0].iter().map(|t| t.token_type).collect();
+        c.check("keyword token", kinds.contains(&TokenType::Keyword));
+        c.check("string token", kinds.contains(&TokenType::String));
+        c.check("comment token", kinds.contains(&TokenType::Comment));
+        c.check("render with colors", v.render().is_ok());
+
+        // An edit forgets the line states from its line on.
+        v.model.set_selections(vec![Selection::caret(0)]);
+        v.insert_text("/*", EditKind::Other);
+        c.check(
+            "states cut at the edit",
+            v.highlighter.as_ref().is_some_and(|h| h.valid_lines() <= 1),
+        );
+        v.command(Command::Undo);
+
+        // Toggle comment uses the language's prefix.
+        v.model.set_selections(vec![Selection::caret(0)]);
+        v.command(Command::ToggleComment);
+        c.check("toggle comment", text(v).starts_with("// fn main()"));
+        v.command(Command::ToggleComment);
+        c.check("toggle comment back", text(v).starts_with("fn main()"));
+
+        // Plain text: no highlighting, no comment.
+        v.set_language(None);
+        c.check(
+            "plain text not highlighted",
+            v.highlighter.is_none() && v.comment_prefix.is_none(),
+        );
+        let before = text(v);
+        v.command(Command::ToggleComment);
+        c.eq("no comment in plain text", text(v), before);
+        // A language's own tab settings (YAML: 2, soft tabs).
+        v.set_language(Some("YAML".to_string()));
+        c.check("yaml tab settings", v.tab_width == 2 && v.soft_tabs);
+        v.set_language(None);
+        c.eq("plain tab width", v.tab_width, 4);
+    });
+
+    // The View menu's settings reach the editor and settings.json (here a temporary APPDATA).
+    let before = with_settings(|s| {
+        (
+            s.show_line_numbers,
+            s.invisibles.any_primary_enabled(),
+            s.show_status_bar,
+        )
+    });
+    frame_command(frame_hwnd, Command::ToggleLineNumbers);
+    view::with_view(view, |v| {
+        c.eq("line numbers hidden", v.display.line_numbers, !before.0);
+        c.check(
+            "no gutter without line numbers",
+            (v.gutter_width() == 0.0) == before.0,
+        );
+        c.check("render without gutter", v.render().is_ok());
+    });
+    frame_command(frame_hwnd, Command::ToggleLineNumbers);
+    frame_command(frame_hwnd, Command::ToggleInvisibles);
+    view::with_view(view, |v| {
+        c.eq("invisibles toggled", v.display.any_invisibles(), !before.1);
+        set_text(v, "a\tb c\u{3000}d\n");
+        c.check("render with invisibles", v.render().is_ok());
+    });
+    frame_command(frame_hwnd, Command::ToggleInvisibles);
+    let saved = crate::settings::settings_path().and_then(|p| fs::read(p).ok());
+    c.check("settings saved", saved.is_some());
+    if let Some(bytes) = saved {
+        let back = AppSettings::decode_merging_with_defaults(
+            &bytes,
+            &AppSettings::default_for(Platform::Windows),
+        );
+        c.check(
+            "saved settings read back",
+            back.is_some_and(|s| s.show_line_numbers == before.0),
+        );
+    }
+    crate::settings::update(|s| {
+        s.show_page_guide = true;
+        s.caret_width = 3.0;
+    });
+    view::with_view(view, |v| {
+        c.eq("page guide setting", v.display.page_guide, Some(80));
+        c.check("render with page guide", v.render().is_ok());
+    });
+    crate::settings::update(|s| s.show_page_guide = false);
+
+    // Theme submenu: picking a theme changes the colors.
+    let list = crate::commands::theme_list();
+    if let Some(i) = list
+        .iter()
+        .position(|(n, dark)| !dark && *n != with_settings(|s| s.light_theme.clone()))
+    {
+        let name = list[i].0;
+        crate::settings::update(|s| s.light_theme = name.to_string());
+        c.eq(
+            "light theme chosen",
+            with_settings(|s| s.light_theme.clone()),
+            name.to_string(),
+        );
+    }
+    c.eq(
+        "syntax menu: plain",
+        crate::commands::language_at(crate::commands::ID_LANG_BASE),
+        Some(None),
+    );
+    c.check(
+        "syntax menu: languages",
+        crate::commands::language_at(crate::commands::ID_LANG_BASE + 1)
+            .is_some_and(|l| l.is_some()),
+    );
+}
+
+fn with_settings<R>(f: impl FnOnce(&AppSettings) -> R) -> R {
+    f(&crate::settings::current())
+}
+
+/// Runs a command as the menu would (through the frame).
+fn frame_command(frame_hwnd: HWND, cmd: Command) {
+    unsafe {
+        SendMessageW(
+            frame_hwnd,
+            WM_COMMAND,
+            Some(WPARAM(cmd as usize)),
+            Some(LPARAM(0)),
+        );
+    }
 }
 
 fn file_and_status_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {

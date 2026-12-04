@@ -95,12 +95,17 @@ impl IDWriteTextRenderer_Impl for CellRenderer_Impl {
         mode: DWRITE_MEASURING_MODE,
         run: *const DWRITE_GLYPH_RUN,
         desc: *const DWRITE_GLYPH_RUN_DESCRIPTION,
-        _effect: Ref<IUnknown>,
+        effect: Ref<IUnknown>,
     ) -> Result<()> {
         // SAFETY: DirectWrite passes valid run/description pointers for the duration of the call;
         // `ctx` is our `DrawCtx`.
         unsafe {
             let ctx = &*(ctx as *const DrawCtx);
+            // A token's color comes as the drawing effect set on its range (`decor::color_tokens`).
+            let brush = effect
+                .as_ref()
+                .and_then(|u| u.cast::<ID2D1SolidColorBrush>().ok());
+            let brush = brush.as_ref().unwrap_or(ctx.brush);
             let r = &*run;
             let d = &*desc;
             let n = r.glyphCount as usize;
@@ -109,7 +114,7 @@ impl IDWriteTextRenderer_Impl for CellRenderer_Impl {
             }
             if r.bidiLevel & 1 == 1 {
                 // Right-to-left runs keep DirectWrite's placement (outside the cell model).
-                return draw_run(ctx, baseline_x, baseline_y, r, d, mode);
+                return draw_run(ctx, brush, baseline_x, baseline_y, r, d, mode);
             }
             let adv = std::slice::from_raw_parts(r.glyphAdvances, n);
             let cmap = std::slice::from_raw_parts(d.clusterMap, d.stringLength as usize);
@@ -140,7 +145,7 @@ impl IDWriteTextRenderer_Impl for CellRenderer_Impl {
             let advances: Vec<f32> = (0..n).map(|g| if g + 1 < n { x[g + 1] - x[g] } else { adv[g] }).collect();
             let mut moved: DWRITE_GLYPH_RUN = std::ptr::read(run);
             moved.glyphAdvances = advances.as_ptr();
-            draw_run(ctx, x[0], baseline_y, &moved, d, mode)
+            draw_run(ctx, brush, x[0], baseline_y, &moved, d, mode)
         }
     }
 
@@ -158,7 +163,7 @@ impl IDWriteTextRenderer_Impl for CellRenderer_Impl {
 }
 
 /// Draws a glyph run, splitting color glyphs (emoji) into their colored layers.
-unsafe fn draw_run(ctx: &DrawCtx, x: f32, y: f32, run: &DWRITE_GLYPH_RUN, desc: &DWRITE_GLYPH_RUN_DESCRIPTION, mode: DWRITE_MEASURING_MODE) -> Result<()> {
+unsafe fn draw_run(ctx: &DrawCtx, brush: &ID2D1SolidColorBrush, x: f32, y: f32, run: &DWRITE_GLYPH_RUN, desc: &DWRITE_GLYPH_RUN_DESCRIPTION, mode: DWRITE_MEASURING_MODE) -> Result<()> {
     unsafe {
         if let Some(f2) = ctx.dw2 {
             match f2.TranslateColorGlyphRun(x, y, run, Some(desc), mode, None, 0) {
@@ -166,7 +171,7 @@ unsafe fn draw_run(ctx: &DrawCtx, x: f32, y: f32, run: &DWRITE_GLYPH_RUN, desc: 
                     while layers.MoveNext()?.as_bool() {
                         let cr = &*layers.GetCurrentRun()?;
                         let brush = if cr.paletteIndex == 0xFFFF {
-                            ctx.brush
+                            brush
                         } else {
                             let c = cr.runColor;
                             ctx.color_brush.SetColor(&D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a });
@@ -180,7 +185,7 @@ unsafe fn draw_run(ctx: &DrawCtx, x: f32, y: f32, run: &DWRITE_GLYPH_RUN, desc: 
                 Err(e) => return Err(e),
             }
         }
-        ctx.rt.DrawGlyphRun(Vector2 { X: x, Y: y }, run, ctx.brush, mode);
+        ctx.rt.DrawGlyphRun(Vector2 { X: x, Y: y }, run, brush, mode);
         Ok(())
     }
 }

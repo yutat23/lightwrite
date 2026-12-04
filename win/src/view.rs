@@ -16,6 +16,7 @@ use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection, TextChange, TextEdit, TextModel};
 use lightwrite_core::nav::TextNavigation;
 use lightwrite_core::save::SaveOptions;
+use lightwrite_core::syntax::{SyntaxHighlighter, TokenType};
 use lightwrite_core::PieceTable;
 use lightwrite_editor::document::{format_status_bar_with_caret, DocumentState, StatusBarInfo};
 use lightwrite_editor::layout::{EditorLayout, LineEntry, Widths};
@@ -37,6 +38,7 @@ use windows_numerics::Vector2;
 use crate::app;
 use crate::clipboard;
 use crate::commands::Command;
+use crate::decor::{self, Display, TIMER_BLINK, TIMER_HIGHLIGHT};
 use crate::edit::beep;
 use crate::file::LoadedDocument;
 use crate::frame;
@@ -57,6 +59,8 @@ pub(crate) struct Target {
     fg: ID2D1SolidColorBrush,
     color: ID2D1SolidColorBrush,
     misc: ID2D1SolidColorBrush,
+    /// One brush per token type (`TokenType::ALL` order), colored from the theme on each paint.
+    tokens: Vec<ID2D1SolidColorBrush>,
     size: (u32, u32),
 }
 
@@ -76,6 +80,16 @@ pub struct View {
     pub(crate) widths: Widths,
     pub(crate) fonts: Fonts,
     pub(crate) font_size: f32,
+    /// The settings' font size, family and spacing the fonts were made from.
+    pub(crate) base_font_size: f32,
+    pub(crate) font_family: String,
+    pub(crate) line_spacing: f32,
+    pub(crate) display: Display,
+    pub(crate) highlighter: Option<SyntaxHighlighter>,
+    pub(crate) highlighting: bool,
+    pub(crate) highlight_target: usize,
+    pub(crate) focused: bool,
+    pub(crate) caret_on: bool,
     pub(crate) wrap: bool,
     pub(crate) target: Option<Target>,
     pub(crate) lost_targets: u32,
@@ -293,6 +307,16 @@ pub fn set_colors(view: HWND, colors: ThemeColors) {
     });
 }
 
+/// Wrapping and the language, for the View menu's check marks.
+pub fn menu_state(view: HWND) -> Option<(bool, Option<String>)> {
+    with_state(view, |v: &mut View| (v.wrap, v.doc.language_name.clone()))
+}
+
+/// The settings changed (`frame::apply_settings`).
+pub fn apply_settings(view: HWND) {
+    with_view(view, |v: &mut View| v.apply_settings());
+}
+
 pub fn command(view: HWND, cmd: Command) {
     // An edit must not move the text under a composition: commit it first (with the state released).
     if has_comp(view) {
@@ -425,6 +449,15 @@ impl View {
             widths,
             fonts,
             font_size,
+            base_font_size: font_size,
+            font_family: settings::font_family(&s).to_string(),
+            line_spacing: s.line_spacing as f32,
+            display: Display::from_settings(&s),
+            highlighter: None,
+            highlighting: false,
+            highlight_target: 0,
+            focused: false,
+            caret_on: true,
             wrap,
             target: None,
             lost_targets: 0,
@@ -447,6 +480,8 @@ impl View {
         if view.wrap {
             view.reconfigure(false);
         }
+        let lang = view.doc.language_name.clone();
+        view.set_language(lang);
         Ok(view)
     }
 
@@ -493,13 +528,14 @@ impl View {
         );
         self.path = Some(path);
         self.tab_width = s.tab_width_for(self.doc.language_name.as_deref());
-        self.soft_tabs = s.soft_tabs_for(self.doc.language_name.as_deref());
         self.wrap = self.doc.initial_wrap_enabled(&s);
         self.scroll_row = 0;
         self.scroll_sub = 0.0;
         self.scroll_x = 0.0;
         self.goal_x = None;
         self.layout = EditorLayout::new(self.params(), self.model.table(), &self.widths);
+        let lang = self.doc.language_name.clone();
+        self.set_language(lang);
         self.schedule_measure();
         self.title_changed = true;
         self.status_changed = true;
@@ -527,6 +563,9 @@ impl View {
     }
 
     pub(crate) fn gutter_width(&self) -> f32 {
+        if !self.display.line_numbers {
+            return 0.0;
+        }
         let digits = self.model.table().line_count().to_string().len().max(3) as f32;
         let m = self.m();
         (digits * m.half + m.half * 2.2).ceil()
@@ -696,6 +735,8 @@ impl View {
         } else {
             self.scroll_x = 0.0;
         }
+        // The caret moved: it shows at once and blinks again from there.
+        self.reset_blink();
         self.scrollbars_changed = true;
         self.invalidate();
     }
@@ -776,6 +817,9 @@ impl View {
         // A drag in progress holds offsets of the old text.
         self.mouse.cancel();
         if let Some(change) = change {
+            if let Some(h) = self.highlighter.as_mut() {
+                h.apply(&change);
+            }
             self.layout.apply(change, self.model.table(), &self.widths);
             self.schedule_measure();
         }
@@ -854,6 +898,12 @@ impl View {
     }
 
     pub(crate) fn set_font_size(&mut self, size: f32) {
+        let grid = self.widths.full_width_grid();
+        self.rebuild_fonts(size, grid);
+    }
+
+    /// Makes the fonts and the width table again (size, or the settings' family, spacing, grid).
+    pub(crate) fn rebuild_fonts(&mut self, size: f32, grid: bool) {
         let size = size.clamp(6.0, 72.0);
         let s = settings::current();
         let sh = app::shared();
@@ -867,7 +917,9 @@ impl View {
             return;
         };
         self.font_size = size;
-        self.widths = make_widths(&sh.dw, &fonts, self.widths.full_width_grid());
+        self.font_family = settings::font_family(&s).to_string();
+        self.line_spacing = s.line_spacing as f32;
+        self.widths = make_widths(&sh.dw, &fonts, grid);
         self.fonts = fonts;
         self.reconfigure(true);
         self.scroll_to_caret();
@@ -1021,7 +1073,8 @@ impl View {
             let fg = rt.CreateSolidColorBrush(&self.colors.fg, None)?;
             let colorb = rt.CreateSolidColorBrush(&self.colors.fg, None)?;
             let misc = rt.CreateSolidColorBrush(&self.colors.fg, None)?;
-            self.target = Some(Target { rt, fg, color: colorb, misc, size });
+            let tokens = TokenType::ALL.iter().map(|_| rt.CreateSolidColorBrush(&self.colors.fg, None)).collect::<Result<Vec<_>>>()?;
+            self.target = Some(Target { rt, fg, color: colorb, misc, tokens, size });
         }
         Ok(())
     }
@@ -1087,7 +1140,38 @@ impl View {
             pos.line += 1;
             pos.sub = 0;
         }
-        let carets = self.visible_carets(rows.first().map_or(0, |r| r.line), rows.last().map_or(0, |r| r.line));
+        let (first_line, last_line) = (rows.first().map_or(0, |r| r.line), rows.last().map_or(0, |r| r.line));
+        let carets = self.visible_carets(first_line, last_line);
+        let disp = self.display;
+        // Tokens of each visible line (once per line, not per wrapped row).
+        let mut token_lines: Vec<(usize, Rc<LineEntry>)> = Vec::new();
+        if self.highlighter.is_some() {
+            for r in &rows {
+                if token_lines.last().is_none_or(|(l, _)| *l != r.line) {
+                    token_lines.push((r.line, Rc::clone(&r.entry)));
+                }
+            }
+        }
+        let refs: Vec<(usize, &[u8])> = token_lines.iter().map(|(l, e)| (*l, e.bytes.as_slice())).collect();
+        let (tokens, provisional) = self.tokens_for(&refs);
+        let tokens_of = |line: usize| token_lines.binary_search_by_key(&line, |(l, _)| *l).ok().map(|i| tokens[i].as_slice());
+        // Lines whose start state is not known yet are colored again once the highlighter gets there.
+        let _ = provisional;
+        self.schedule_highlight(last_line);
+        // Lines with a caret (current-line highlight), and the lines whose numbers stand out.
+        let mut caret_lines: Vec<usize> = Vec::new();
+        if disp.current_line && self.rect.is_none() {
+            let table = self.model.table();
+            caret_lines = self
+                .model
+                .selections()
+                .iter()
+                .filter(|s| s.is_empty())
+                .map(|s| table.line_at(s.head.min(table_len)))
+                .filter(|l| (first_line..=last_line).contains(l))
+                .collect();
+        }
+        let active_lines: Vec<usize> = if caret_lines.is_empty() { vec![caret_line] } else { caret_lines.clone() };
 
         let t = self.target.as_ref().unwrap();
         let rt: &ID2D1RenderTarget = &t.rt;
@@ -1095,6 +1179,14 @@ impl View {
         unsafe {
             rt.BeginDraw();
             t.fg.SetColor(&colors.fg);
+            for (b, c) in t.tokens.iter().zip(colors.tokens.iter()) {
+                b.SetColor(c);
+            }
+            let selection_color = if self.focused {
+                colors.selection
+            } else {
+                colors.inactive_selection
+            };
             rt.Clear(Some(&colors.bg));
             rt.PushAxisAlignedClip(&rect(gutter, 0.0, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
             for r in &rows {
@@ -1112,7 +1204,7 @@ impl View {
                     let to = walker.byte_at_or_after_cell(last_cell, r.entry.layout.mark_before_cell(last_cell).max_by_byte(from), row_range.end);
                     (from, to)
                 };
-                if r.line == caret_line && self.comp.is_none() && selections.is_empty() {
+                if caret_lines.contains(&r.line) {
                     t.misc.SetColor(&colors.current_line);
                     rt.FillRectangle(&rect(gutter, r.y, w, r.y + lh), &t.misc);
                 }
@@ -1147,7 +1239,7 @@ impl View {
                         continue;
                     }
                     let extra = if past_end { m.half } else { 0.0 };
-                    t.misc.SetColor(&colors.selection);
+                    t.misc.SetColor(&selection_color);
                     rt.FillRectangle(&rect(xs(c0), r.y, xs(c1) + extra, r.y + lh), &t.misc);
                 }
                 let comp = self.comp.as_ref().filter(|c| c.line == r.line);
@@ -1160,6 +1252,9 @@ impl View {
                     let run = RowText::new(&r.entry.bytes, params, &self.widths, from, end);
                     // Between BeginDraw and EndDraw nothing returns early: a failed row is skipped.
                     let Ok(layout) = sh.dw.CreateTextLayout(&run.units, &self.fonts.format, 1.0e7, lh) else { continue };
+                    if let Some(tk) = tokens_of(r.line) {
+                        decor::color_tokens(&layout, &run, tk, &t.tokens);
+                    }
                     let ctx = DrawCtx {
                         rt,
                         brush: &t.fg,
@@ -1171,32 +1266,60 @@ impl View {
                         pixels_per_dip: self.dpi / 96.0,
                     };
                     let _ = layout.Draw(Some(&ctx as *const DrawCtx as *const c_void), &sh.renderer, ctx.origin_x, r.y);
+                    if disp.any_invisibles() {
+                        t.misc.SetColor(&colors.invisible);
+                        decor::draw_invisibles(rt, &t.misc, &disp.invisibles, &r.entry.bytes, &run, xs, m.half, r.y, lh);
+                    }
+                }
+                // The line end and the end of the file, when the row's end is on the screen.
+                let last_row = r.sub + 1 == r.entry.layout.row_count();
+                if last_row && to.byte == row_range.end {
+                    let symbol = if r.line + 1 < line_count {
+                        disp.invisibles.newlines.then_some("↵")
+                    } else {
+                        disp.invisibles.end_of_file.then_some("[EOF]")
+                    };
+                    if let Some(sym) = symbol {
+                        t.misc.SetColor(&colors.invisible);
+                        decor::draw_symbol(rt, &sh.dw, &self.fonts.symbol_format, &t.misc, sym, xs(to.cell) + 2.0, r.y, lh);
+                    }
                 }
                 if let Some(c) = comp {
                     self.draw_comp_marks(rt, &t.misc, r.entry.as_ref(), r.sub, c, x0, r.y, params, true);
                 }
             }
-            // Carets (every cursor on the screen).
-            t.misc.SetColor(&colors.caret);
-            for (row, x) in &carets {
-                let cy = TOP_INSET + (*row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
-                if cy > -lh && cy < h {
-                    let cx = ((origin_x + *x * cellw) as f32).round();
-                    rt.FillRectangle(&rect(cx - 1.0, cy, cx + 1.0, cy + lh), &t.misc);
+            if let Some(col) = disp.page_guide {
+                let x = ((origin_x + (col * CELLS_PER_HALF) as f64 * cellw) as f32).floor();
+                t.misc.SetColor(&colors.page_guide);
+                rt.FillRectangle(&rect(x, 0.0, x + 1.0, h), &t.misc);
+            }
+            // Carets (every cursor on the screen), while focused and in the blink's "on" phase.
+            if self.focused && self.caret_on {
+                t.misc.SetColor(&colors.caret);
+                let cw = disp.caret_width;
+                for (row, x) in &carets {
+                    let cy = TOP_INSET + (*row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
+                    if cy > -lh && cy < h {
+                        let cx = ((origin_x + *x * cellw) as f32).round();
+                        let left = (cx - cw / 2.0).round();
+                        rt.FillRectangle(&rect(left, cy, left + cw, cy + lh), &t.misc);
+                    }
                 }
             }
             rt.PopAxisAlignedClip();
 
             // Gutter: line numbers on each line's first row.
-            t.misc.SetColor(&colors.gutter_bg);
-            rt.FillRectangle(&rect(0.0, 0.0, gutter, h), &t.misc);
-            t.misc.SetColor(&colors.gutter_border);
-            rt.FillRectangle(&rect(gutter - 1.0, 0.0, gutter, h), &t.misc);
-            for r in rows.iter().filter(|r| r.sub == 0) {
-                let num: Vec<u16> = (r.line + 1).to_string().encode_utf16().collect();
-                let Ok(layout) = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.half * 1.1, lh) else { continue };
-                t.misc.SetColor(if r.line == caret_line { &colors.gutter_current } else { &colors.gutter_fg });
-                rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if disp.line_numbers {
+                t.misc.SetColor(&colors.gutter_bg);
+                rt.FillRectangle(&rect(0.0, 0.0, gutter, h), &t.misc);
+                t.misc.SetColor(&colors.gutter_border);
+                rt.FillRectangle(&rect(gutter - 1.0, 0.0, gutter, h), &t.misc);
+                for r in rows.iter().filter(|r| r.sub == 0) {
+                    let num: Vec<u16> = (r.line + 1).to_string().encode_utf16().collect();
+                    let Ok(layout) = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.half * 1.1, lh) else { continue };
+                    t.misc.SetColor(if active_lines.contains(&r.line) { &colors.gutter_current } else { &colors.gutter_fg });
+                    rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
             }
             self.build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             // Drawing found a wider line: the horizontal range grows.
@@ -1281,6 +1404,14 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 with_state(hwnd, |v: &mut View| v.measure_tick());
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TIMER_HIGHLIGHT => {
+                with_state(hwnd, |v: &mut View| v.highlight_tick());
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_BLINK => {
+                with_state(hwnd, |v: &mut View| v.blink_tick());
+                LRESULT(0)
+            }
             WM_VSCROLL | WM_HSCROLL => {
                 let bar = if msg == WM_VSCROLL { SB_VERT } else { SB_HORZ };
                 with_state(hwnd, |v: &mut View| v.on_scroll(bar, (wparam.0 & 0xFFFF) as u32));
@@ -1356,7 +1487,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_SETFOCUS => {
-                with_state(hwnd, |v: &mut View| v.invalidate());
+                with_state(hwnd, |v: &mut View| v.set_focused(true));
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
@@ -1365,6 +1496,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                     complete_composition(hwnd);
                 }
                 app::set_composing(false);
+                with_state(hwnd, |v: &mut View| v.set_focused(false));
                 LRESULT(0)
             }
             WM_IME_SETCONTEXT | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_REQUEST => {
