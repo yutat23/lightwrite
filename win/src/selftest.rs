@@ -462,6 +462,14 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.check("rectangle flags the status", v.status_changed);
         c.check("status shows the rectangle", v.status_bar_info().selection.starts_with("矩形 2 行"));
         v.escape();
+        // A rectangle reaching past a short line's end is painted there too.
+        set_text(v, "abcdef\nx\nabcdef\n");
+        v.set_caret(4, false);
+        v.extend_rect(1, 0);
+        v.extend_rect(1, 0);
+        v.extend_rect(0, 1);
+        c.check("render rectangle past line ends", v.rect.is_some() && v.render().is_ok());
+        v.escape();
 
         // Plain text: no highlighting, no comment.
         v.set_language(None);
@@ -561,6 +569,43 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         v.set_language(None);
     });
     crate::settings::update(|s| s.show_minimap = false);
+
+    // The status bar's menus: language, indentation, encoding, BOM and line ending.
+    use crate::statusbar::{self as sb, Item};
+    if let Some(bar) = frame::statusbar_of(frame_hwnd) {
+        view::with_view(view, |v| set_text(v, "abc\n"));
+        frame::update_status(frame_hwnd);
+        sb::render_now(bar);
+        let items = sb::drawn_items(bar);
+        c.check(
+            "status bar items",
+            [Item::Position, Item::Language, Item::Indent, Item::Encoding, Item::LineEnding].iter().all(|i| items.contains(i)),
+        );
+    }
+    let rust = crate::commands::language_names().iter().position(|n| n == "Rust").unwrap_or(0) as u16;
+    sb::choose(frame_hwnd, Item::Language, crate::commands::ID_LANG_BASE + 1 + rust);
+    view::with_view(view, |v| c.eq("status: language", v.doc.language_name.clone(), Some("Rust".to_string())));
+    sb::choose(frame_hwnd, Item::Indent, 10); // width 2, for Rust only
+    view::with_view(view, |v| c.eq("status: tab width", v.tab_width, 2));
+    c.check("status: tab width is the language's", with_settings(|s| s.tab_width_for(Some("Rust")) == 2 && s.tab_width == 4));
+    let soft = view::with_view(view, |v| v.soft_tabs).unwrap_or(false);
+    sb::choose(frame_hwnd, Item::Indent, 1);
+    view::with_view(view, |v| c.eq("status: soft tabs", v.soft_tabs, !soft));
+    sb::choose(frame_hwnd, Item::Language, crate::commands::ID_LANG_BASE);
+    let lf = ALL_LINE_ENDINGS.iter().position(|&l| l == LineEnding::Lf).unwrap_or(0) as u16;
+    sb::choose(frame_hwnd, Item::LineEnding, 200 + lf);
+    view::with_view(view, |v| {
+        c.eq("status: line ending", v.doc.line_ending, LineEnding::Lf);
+        c.check("line ending change is unsaved", v.is_dirty());
+    });
+    let sjis = ALL_ENCODINGS.iter().position(|&e| e == TextEncoding::ShiftJis).unwrap_or(0) as u16;
+    sb::choose(frame_hwnd, Item::Encoding, 100 + sjis);
+    view::with_view(view, |v| c.eq("status: encoding", v.doc.encoding, TextEncoding::ShiftJis));
+    let utf8 = ALL_ENCODINGS.iter().position(|&e| e == TextEncoding::Utf8).unwrap_or(0) as u16;
+    sb::choose(frame_hwnd, Item::Encoding, 100 + utf8);
+    sb::choose(frame_hwnd, Item::Encoding, 99);
+    view::with_view(view, |v| c.check("status: BOM", v.doc.encoding == TextEncoding::Utf8 && v.doc.has_bom));
+    sb::choose(frame_hwnd, Item::Encoding, 99);
 
     // Theme submenu: picking a theme changes the colors.
     let list = crate::commands::theme_list();

@@ -1226,10 +1226,30 @@ impl View {
                     t.misc.SetColor(&colors.current_line);
                     rt.FillRectangle(&rect(gutter, r.y, w, r.y + lh), &t.misc);
                 }
+                // A rectangle is painted by its cells, also past the ends of short lines (Mac `drawRect`).
+                if let Some(rc) = self.rect.filter(|rc| rc.lines().contains(&r.line)) {
+                    let (c0, c1) = rc.cells();
+                    let row_end = if r.sub + 1 < r.entry.layout.row_count() {
+                        EditorLayout::row_start(&r.entry, r.sub + 1).cell
+                    } else {
+                        usize::MAX
+                    };
+                    let (a, b) = (c0.max(start.cell), c1.min(row_end));
+                    if a < b {
+                        t.misc.SetColor(&selection_color);
+                        rt.FillRectangle(&rect(xs(a), r.y, xs(b), r.y + lh), &t.misc);
+                    } else if a == b && c0 == c1 && a != row_end && self.focused && self.caret_on {
+                        // An empty rectangle is a caret on each of its lines.
+                        let cw = disp.caret_width;
+                        let left = (xs(a) - cw / 2.0).round();
+                        t.misc.SetColor(&colors.caret);
+                        rt.FillRectangle(&rect(left, r.y, left + cw, r.y + lh), &t.misc);
+                    }
+                }
                 // Selections crossing this row.
                 let line_start = self.model.table().line_start(r.line);
                 let line_len = self.model.table().line_range(r.line).len();
-                for s in &selections {
+                for s in selections.iter().filter(|_| self.rect.is_none()) {
                     let a = s.start.max(line_start).saturating_sub(line_start);
                     let b = s.end.min(line_start + line_len + 1).saturating_sub(line_start);
                     if s.end < line_start || s.start > line_start + line_len || a >= b && s.end <= line_start + line_len {
@@ -1312,7 +1332,7 @@ impl View {
                 rt.FillRectangle(&rect(x, 0.0, x + 1.0, h), &t.misc);
             }
             // Carets (every cursor on the screen), while focused and in the blink's "on" phase.
-            if self.focused && self.caret_on {
+            if self.focused && self.caret_on && self.rect.is_none() {
                 t.misc.SetColor(&colors.caret);
                 let cw = disp.caret_width;
                 for (row, x) in &carets {
