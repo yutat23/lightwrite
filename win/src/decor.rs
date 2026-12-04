@@ -32,6 +32,8 @@ pub(crate) struct Display {
     pub caret_width: f32,
     pub ruler: bool,
     pub minimap: bool,
+    pub ligatures: bool,
+    pub scroll_past_end: bool,
 }
 
 impl Display {
@@ -45,6 +47,8 @@ impl Display {
             caret_width: (s.caret_width as f32).clamp(1.0, 6.0),
             ruler: s.show_ruler,
             minimap: s.show_minimap,
+            ligatures: s.use_ligatures,
+            scroll_past_end: s.scroll_past_end,
         }
     }
 

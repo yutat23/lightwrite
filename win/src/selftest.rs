@@ -600,6 +600,20 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         // The box's travel covers the whole scroll range.
         v.scroll_from_minimap(1.0e6);
         c.eq("minimap reaches the end", v.scroll_row, v.max_top_row());
+        // "Scroll past end" lets the last line rise to the third row; without it the last line
+        // stays at the bottom.
+        let saved = v.display.scroll_past_end;
+        v.display.scroll_past_end = true;
+        c.eq("scroll past end: last line on the third row", v.max_top_row(), v.total_rows().saturating_sub(3));
+        v.display.scroll_past_end = false;
+        c.eq("no scroll past end: last line at the bottom", v.max_top_row(), v.total_rows().saturating_sub(v.visible_rows()));
+        let (vert, _) = v.scroll_infos();
+        c.eq("scroll bar ends at the last top row", vert.nMax - vert.nPage as i32 + 1, v.max_top_row() as i32);
+        v.display.scroll_past_end = saved;
+        v.display.ligatures = false;
+        c.check("render without ligatures", v.render().is_ok());
+        v.display.ligatures = true;
+        c.check("render with ligatures", v.render().is_ok());
         // Colors of a line are cached between paints (the caret blinks).
         let line0 = b"fn main() { let x = 1; }".to_vec();
         let (a1, _) = v.tokens_for(&[(0, line0.as_slice())]);

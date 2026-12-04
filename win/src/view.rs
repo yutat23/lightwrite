@@ -791,8 +791,14 @@ impl View {
 
     // MARK: Scrolling
 
+    /// The last row that can be at the top: with "scroll past end" the last line can rise to
+    /// the third row from the top (as on the Mac), otherwise it stays at the bottom.
     pub(crate) fn max_top_row(&self) -> usize {
-        self.total_rows().saturating_sub(1)
+        if self.display.scroll_past_end {
+            self.total_rows().saturating_sub(3)
+        } else {
+            self.total_rows().saturating_sub(self.visible_rows())
+        }
     }
 
     pub(crate) fn scroll_by_rows(&mut self, delta: f64) {
@@ -860,12 +866,11 @@ impl View {
 
     pub(crate) fn scroll_infos(&self) -> (SCROLLINFO, SCROLLINFO) {
         let visible = self.visible_rows() as i32;
-        let total = self.total_rows().min(i32::MAX as usize / 2) as i32;
         let vert = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
             nMin: 0,
-            nMax: (total + visible - 2).max(0),
+            nMax: (self.max_top_row().min(i32::MAX as usize / 2) as i32 + visible - 1).max(0),
             nPage: visible as u32,
             nPos: self.scroll_row.min(i32::MAX as usize) as i32,
             nTrackPos: 0,
@@ -1416,6 +1421,11 @@ impl View {
                     let run = RowText::new(&r.entry.bytes, params, &self.widths, from, end);
                     // Between BeginDraw and EndDraw nothing returns early: a failed row is skipped.
                     let Ok(layout) = sh.dw.CreateTextLayout(&run.units, &self.fonts.format, 1.0e7, lh) else { continue };
+                    if !self.display.ligatures {
+                        if let Some(typo) = no_ligatures(&sh.dw) {
+                            let _ = layout.SetTypography(&typo, DWRITE_TEXT_RANGE { startPosition: 0, length: run.units.len() as u32 });
+                        }
+                    }
                     if let Some(tk) = tokens_of(r.line) {
                         decor::color_tokens(&layout, &run, tk, &t.tokens);
                     }
@@ -1695,4 +1705,29 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+thread_local! {
+    static NO_LIGATURES: std::cell::RefCell<Option<IDWriteTypography>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Font features that turn ligatures off (DirectWrite turns them on by default; the setting is
+/// off by default, as on the Mac).
+fn no_ligatures(dw: &IDWriteFactory) -> Option<IDWriteTypography> {
+    NO_LIGATURES.with(|cell| {
+        if let Some(t) = cell.borrow().as_ref() {
+            return Some(t.clone());
+        }
+        let typo = unsafe { dw.CreateTypography() }.ok()?;
+        for tag in [
+            DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES,
+            DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES,
+            DWRITE_FONT_FEATURE_TAG_DISCRETIONARY_LIGATURES,
+            DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES,
+        ] {
+            unsafe { typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: tag, parameter: 0 }) }.ok()?;
+        }
+        *cell.borrow_mut() = Some(typo.clone());
+        Some(typo)
+    })
 }
