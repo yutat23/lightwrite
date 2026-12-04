@@ -194,12 +194,14 @@ pub unsafe extern "C" fn lw_table_copy(t: *const LWTable, start: usize, end: usi
     guard_value(0, || {
         let Some(t) = (unsafe { table_ref(t) }) else { return 0 };
         // SAFETY: the caller's contract.
-        let Some(dst) = (unsafe { slice_mut(dst, capacity) }) else { return 0 };
+        let Some(dst) = (unsafe { out_slice(dst, capacity) }) else { return 0 };
         let r = clamp(t, start, end);
         let r = r.start..r.end.min(r.start + dst.len());
         let mut n = 0;
         t.for_each_span(r, |span| {
-            dst[n..n + span.len()].copy_from_slice(span);
+            let d = &mut dst[n..n + span.len()];
+            // SAFETY: `d` is exactly `span.len()` writable bytes, distinct from `span` (Swift's buffer).
+            unsafe { std::ptr::copy_nonoverlapping(span.as_ptr(), d.as_mut_ptr().cast::<u8>(), span.len()) };
             n += span.len();
             true
         });

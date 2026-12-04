@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CString};
+use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
@@ -101,19 +102,20 @@ pub(crate) unsafe fn slice<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {
     Some(unsafe { std::slice::from_raw_parts(p, len) })
 }
 
-/// Mutable counterpart of [`slice`].
+/// Output buffer of `len` possibly uninitialised elements at `p` (written by Rust, never read).
+/// `(NULL, 0)` is the empty buffer. `None` for NULL or misaligned with `len > 0`.
 ///
 /// # Safety
 /// If `len > 0`, `p` must point to `len` writable elements not aliased elsewhere for `'a`.
-pub(crate) unsafe fn slice_mut<'a, T>(p: *mut T, len: usize) -> Option<&'a mut [T]> {
+pub(crate) unsafe fn out_slice<'a, T>(p: *mut T, len: usize) -> Option<&'a mut [MaybeUninit<T>]> {
     if len == 0 {
         return Some(&mut []);
     }
     if p.is_null() || !p.is_aligned() || len.checked_mul(size_of::<T>()).is_none_or(|n| n > isize::MAX as usize) {
         return None;
     }
-    // SAFETY: as for `slice`.
-    Some(unsafe { std::slice::from_raw_parts_mut(p, len) })
+    // SAFETY: as for `slice`; `MaybeUninit` makes no claim about the current contents.
+    Some(unsafe { std::slice::from_raw_parts_mut(p.cast::<MaybeUninit<T>>(), len) })
 }
 
 /// Boxes `value` into an owned handle.

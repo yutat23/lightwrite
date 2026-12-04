@@ -137,10 +137,10 @@ pub unsafe extern "C" fn lw_model_selection_count(m: *const LWModel) -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn lw_model_copy_selections(m: *const LWModel, out: *mut LWSelection, capacity: usize) -> usize {
     guard_value(0, || {
-        let (Some(m), Some(out)) = (unsafe { model_ref(m) }, unsafe { slice_mut(out, capacity) }) else { return 0 };
+        let (Some(m), Some(out)) = (unsafe { model_ref(m) }, unsafe { out_slice(out, capacity) }) else { return 0 };
         let n = m.selections().len().min(out.len());
         for (o, s) in out.iter_mut().zip(m.selections()) {
-            *o = LWSelection { anchor: s.anchor, head: s.head };
+            o.write(LWSelection { anchor: s.anchor, head: s.head });
         }
         n
     })

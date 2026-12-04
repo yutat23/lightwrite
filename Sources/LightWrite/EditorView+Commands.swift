@@ -298,7 +298,8 @@ extension EditorView: NSMenuItemValidation {
     private func transformSelections(_ f: (String) -> String) {
         rect = nil
         var sels = model.selections
-        if sels.allSatisfy(\.isEmpty) { sels = sels.map { Selection(TextNavigation.wordRange(table, at: $0.head)) } }
+        // Carets in the same word expand to the same range: merge them (edits must not overlap).
+        if sels.allSatisfy(\.isEmpty) { sels = normalized(sels.map { Selection(TextNavigation.wordRange(table, at: $0.head)) }) }
         let edits = sels.map { TextEdit($0.range, f(table.string(in: $0.range))) }
         model.apply(edits, kind: .other) { ranges in ranges.map { Selection($0) } }
         afterEdit()

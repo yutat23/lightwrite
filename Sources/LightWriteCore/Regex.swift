@@ -38,7 +38,8 @@ public final class Regex: @unchecked Sendable {
     }
 
     public init(rawPattern: String, caseless: Bool) throws {
-        var flags = UInt32(PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE | PCRE2_USE_OFFSET_LIMIT | PCRE2_MATCH_INVALID_UTF)
+        // `\C` (one code unit) could match inside a character, giving ranges the editor cannot edit.
+        var flags = UInt32(PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE | PCRE2_USE_OFFSET_LIMIT | PCRE2_MATCH_INVALID_UTF | PCRE2_NEVER_BACKSLASH_C)
         if caseless { flags |= UInt32(PCRE2_CASELESS) }
         let ctx = pcre2_compile_context_create_8(nil)
         defer { pcre2_compile_context_free_8(ctx) }

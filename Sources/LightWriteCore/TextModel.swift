@@ -147,7 +147,10 @@ public final class TextModel {
             lw_model_apply(box.raw, batch, batch.count, text, text.count, kind.code, sels, sels.count, after != nil, &c, &didChange)
         }
         guard status == LW_STATUS_OK else {
-            assertionFailure("edit rejected: \(CoreError.last(status).message)")
+            // Overlapping ranges or a range inside a character: the model is unchanged.
+            let message = CoreError.last(status).message
+            assertionFailure("edit rejected: \(message)")
+            NSLog("LightWrite: edit rejected: %@", message)
             return inserted
         }
         if didChange { changed(c) }

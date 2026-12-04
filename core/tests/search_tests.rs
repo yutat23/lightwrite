@@ -225,3 +225,13 @@ fn errors_do_not_stick_and_wrap_reaches_the_end() {
     assert!(m.last_error().is_none(), "a later search clears the old error");
     assert_eq!(find_previous(&mut m, &s, 0, true), Some(3..3), "wrapping backwards includes the end");
 }
+
+/// `\C` could match half a character; it is refused at compile time.
+#[test]
+fn backslash_c_is_rejected() {
+    use lightwrite_core::search::{Regex, SearchOptions};
+    let options = SearchOptions { regex: true, ..SearchOptions::default() };
+    assert!(Regex::new("\\C", options).is_err());
+    assert!(Regex::new("a\\Cb", options).is_err());
+    assert!(Regex::new("\\\\C", options).is_ok(), "an escaped backslash followed by C is fine");
+}

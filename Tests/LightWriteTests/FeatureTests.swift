@@ -54,6 +54,14 @@ func featureTests() {
         check(bad == nil, "invalid regex throws")
     }
 
+    run("Snapshot outlives its table and model") {
+        var model: TextModel? = TextModel(table: PieceTable(string: "keep the bytes\nalive"))
+        let snap = TextSnapshot(model!.table)
+        model = nil
+        checkEqual(String(decoding: snap.bytes(0..<snap.length), as: UTF8.self), "keep the bytes\nalive")
+        check((try? Regex("\\C", options: SearchOptions(regex: true))) == nil, "\\C is refused")
+    }
+
     run("TextModel edits, coalescing and undo") {
         let model = TextModel(table: PieceTable(string: "abc\ndef"))
         var changes: [TextChange] = []

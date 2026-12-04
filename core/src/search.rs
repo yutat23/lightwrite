@@ -33,6 +33,7 @@ mod sys {
     pub const PCRE2_UCP: u32 = 0x0002_0000;
     pub const PCRE2_UTF: u32 = 0x0008_0000;
     pub const PCRE2_USE_OFFSET_LIMIT: u32 = 0x0080_0000;
+    pub const PCRE2_NEVER_BACKSLASH_C: u32 = 0x0010_0000;
     pub const PCRE2_MATCH_INVALID_UTF: u32 = 0x0400_0000;
     pub const PCRE2_JIT_COMPLETE: u32 = 0x0000_0001;
     pub const PCRE2_NOTEMPTY_ATSTART: u32 = 0x0000_0008;
@@ -144,7 +145,13 @@ impl Regex {
 
     /// Compiles a PCRE2 pattern as is.
     pub fn from_raw(pattern: &str, caseless: bool) -> Result<Self, RegexError> {
-        let mut flags = sys::PCRE2_UTF | sys::PCRE2_UCP | sys::PCRE2_MULTILINE | sys::PCRE2_USE_OFFSET_LIMIT | sys::PCRE2_MATCH_INVALID_UTF;
+        // `\C` (one code unit) could match inside a character, giving ranges the editor cannot edit.
+        let mut flags = sys::PCRE2_UTF
+            | sys::PCRE2_UCP
+            | sys::PCRE2_MULTILINE
+            | sys::PCRE2_USE_OFFSET_LIMIT
+            | sys::PCRE2_MATCH_INVALID_UTF
+            | sys::PCRE2_NEVER_BACKSLASH_C;
         if caseless {
             flags |= sys::PCRE2_CASELESS;
         }
