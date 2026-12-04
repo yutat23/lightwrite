@@ -37,6 +37,8 @@ mod mouse;
 #[cfg(windows)]
 mod overview;
 #[cfg(windows)]
+mod prefs;
+#[cfg(windows)]
 mod render;
 #[cfg(windows)]
 mod selftest;

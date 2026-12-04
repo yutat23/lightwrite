@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::commands;
 use crate::render::CellRenderer;
 use crate::util::log;
-use crate::{file, findbar, frame, grep, selftest, settings, shell, statusbar, view};
+use crate::{file, findbar, frame, grep, prefs, selftest, settings, shell, statusbar, view};
 
 pub struct Shared {
     pub d2d: ID2D1Factory,
@@ -86,6 +86,7 @@ pub fn quit_if_no_windows() {
     // The Grep window keeps the program running by itself (it may have been opened from Explorer).
     if left == 0 && !grep::is_open() && !file::has_pending_open_requests() && !is_shutting_down() {
         SHUTTING_DOWN.with(|s| s.set(true));
+        prefs::shutdown();
         grep::shutdown();
         unsafe { PostQuitMessage(EXIT_CODE.with(|c| c.get())) };
     }
@@ -104,6 +105,8 @@ pub fn settings_changed() {
     for hwnd in open_frames() {
         frame::apply_settings(hwnd);
     }
+    grep::apply_theme();
+    prefs::on_settings_changed();
 }
 
 pub fn refresh_theme_all_frames() {
@@ -111,6 +114,7 @@ pub fn refresh_theme_all_frames() {
         frame::apply_theme(hwnd);
     }
     grep::apply_theme();
+    prefs::apply_theme();
 }
 
 /// Exit code for the process (self-test failures).
@@ -164,8 +168,10 @@ fn start() -> Result<i32> {
         findbar::register()?;
         statusbar::register()?;
         grep::register()?;
+        prefs::register()?;
         file::register_message_window()?;
         file::create_message_window(instance_guard.is_owned())?;
+        prefs::start_watcher();
 
         if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
             selftest::start()?;
@@ -191,7 +197,7 @@ fn start() -> Result<i32> {
         let accel = commands::build_accelerators()?;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if grep::handle_dialog_message(&msg) {
+            if grep::handle_dialog_message(&msg) || prefs::handle_dialog_message(&msg) {
                 continue;
             }
             if translate_accelerator(accel, &msg) {
@@ -204,6 +210,7 @@ fn start() -> Result<i32> {
             DispatchMessageW(&msg);
         }
         SHUTTING_DOWN.with(|s| s.set(true));
+        prefs::shutdown();
         grep::shutdown();
         file::destroy_message_window();
         let _ = DestroyAcceleratorTable(accel);

@@ -188,7 +188,11 @@ pub fn load_themes_from_dir(dir: &Path) -> Vec<Theme> {
     };
     let mut paths: Vec<_> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        })
         .collect();
     paths.sort();
 

@@ -33,7 +33,7 @@ use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
 use crate::util::{log, wide};
 use crate::view::View;
-use crate::{app, clipboard, file, findbar, frame, grep, statusbar, view};
+use crate::{app, clipboard, file, findbar, frame, grep, prefs, settings, statusbar, view};
 
 struct Checks {
     failed: usize,
@@ -422,6 +422,7 @@ pub fn start() -> Result<()> {
     file_review_fix_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
     findbar_checks(hwnd, view, &mut c);
+    prefs_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
     dnd_checks(view, &mut c);
     shell_checks(&mut c);
@@ -663,14 +664,14 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     let list = crate::commands::theme_list();
     if let Some(i) = list
         .iter()
-        .position(|(n, dark)| !dark && *n != with_settings(|s| s.light_theme.clone()))
+        .position(|(n, dark)| !dark && n != &with_settings(|s| s.light_theme.clone()))
     {
-        let name = list[i].0;
-        crate::settings::update(|s| s.light_theme = name.to_string());
+        let name = list[i].0.clone();
+        crate::settings::update(|s| s.light_theme = name.clone());
         c.eq(
             "light theme chosen",
             with_settings(|s| s.light_theme.clone()),
-            name.to_string(),
+            name,
         );
     }
     c.eq(
@@ -2262,4 +2263,333 @@ fn grep_jump_checks(view: HWND, c: &mut Checks) {
         c.check("grep jump to an overlapping match", v.go_to_grep_hit(&overlap));
         c.eq("grep jump picks the overlapping occurrence", sel(v), vec![(1, 3)]);
     });
+}
+
+/// Settings dialog, external settings.json watcher, user themes/syntaxes, and language overrides (4h).
+fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    use lightwrite_core::syntax::TokenType;
+    use lightwrite_editor::settings::{AppearanceMode, LanguageOverride};
+    use lightwrite_editor::theme::{Rgba, Theme};
+
+    // 1. Open singleton settings window via File -> Settings command.
+    frame_command(frame_hwnd, Command::Settings);
+    let Some(dlg) = prefs::window_hwnd() else {
+        c.check("prefs window opens from menu command", false);
+        return;
+    };
+    c.check("prefs window opens from menu command", true);
+    let reopened = prefs::open_window().ok();
+    c.eq("prefs window is singleton", reopened, Some(dlg));
+
+    // Switch through all 4 tabs.
+    for tab in [1, 2, 3, 0] {
+        prefs::select_tab(dlg, tab);
+        c.eq(&format!("prefs tab {tab}"), prefs::active_tab(dlg), tab);
+    }
+
+    // Start from known Windows defaults.
+    c.check("prefs click reset defaults", prefs::click_control(dlg, prefs::ID_RESET_DEFAULTS));
+    c.eq(
+        "prefs reset matches Windows defaults",
+        settings::current(),
+        AppSettings::default_for(Platform::Windows),
+    );
+
+    // 2. Exercise dialog controls and verify immediate write to settings.json and reflection in View.
+    c.check("prefs appearance dark", prefs::select_combo_by_index(dlg, prefs::ID_APPEARANCE, 2));
+    c.eq("prefs appearance is Dark", settings::current().appearance, AppearanceMode::Dark);
+    c.check("prefs dark mode active", settings::is_dark());
+    view::with_view(view, |v| c.check("view uses dark theme", v.colors.is_dark));
+
+    c.check("prefs appearance light", prefs::select_combo_by_index(dlg, prefs::ID_APPEARANCE, 1));
+    c.eq("prefs appearance is Light", settings::current().appearance, AppearanceMode::Light);
+    view::with_view(view, |v| c.check("view uses light theme", !v.colors.is_dark));
+
+    let mono_items = prefs::combo_items(dlg, prefs::ID_FONT_NAME);
+    c.check("prefs monospace font list populated", mono_items.len() >= 2);
+    let jp_items = prefs::combo_items(dlg, prefs::ID_JAPANESE_FONT);
+    c.check("prefs japanese font list populated", jp_items.len() >= 2);
+    if jp_items.len() >= 2 {
+        let chosen_jp = jp_items[1].clone();
+        c.check("prefs select japanese font", prefs::select_combo_by_index(dlg, prefs::ID_JAPANESE_FONT, 1));
+        c.eq("prefs japanese font saved", settings::current().japanese_font_name, chosen_jp.clone());
+        view::with_view(view, |v| {
+            c.check("view cjk fallback starts with chosen japanese font", v.fonts.cjk_families.starts_with(&chosen_jp));
+        });
+    }
+
+    // Font size edit + clamping (8..=48).
+    c.check("prefs set font size 18", prefs::set_edit_value(dlg, prefs::ID_FONT_SIZE_EDIT, "18"));
+    c.eq("prefs font size 18", settings::current().font_size, 18.0);
+    view::with_view(view, |v| c.eq("view font size 18", v.font_size, 18.0));
+    c.check("prefs clamp font size high", prefs::set_edit_value(dlg, prefs::ID_FONT_SIZE_EDIT, "99"));
+    c.eq("prefs font size clamped to 48", settings::current().font_size, 48.0);
+    c.check("prefs clamp font size low", prefs::set_edit_value(dlg, prefs::ID_FONT_SIZE_EDIT, "2"));
+    c.eq("prefs font size clamped to 8", settings::current().font_size, 8.0);
+    c.check("prefs restore font size 13", prefs::set_edit_value(dlg, prefs::ID_FONT_SIZE_EDIT, "13"));
+
+    // Line spacing, ligatures, full-width grid.
+    c.check("prefs line spacing 1.50", prefs::select_combo_by_text(dlg, prefs::ID_LINE_SPACING, "1.50"));
+    c.eq("prefs line spacing saved", settings::current().line_spacing, 1.5);
+    c.check("prefs toggle ligatures", prefs::click_control(dlg, prefs::ID_LIGATURES));
+    c.check("prefs ligatures enabled", settings::current().use_ligatures);
+    c.check("prefs toggle full width grid", prefs::click_control(dlg, prefs::ID_FULL_WIDTH_GRID));
+    c.check("prefs full width grid enabled", settings::current().full_width_grid);
+    view::with_view(view, |v| c.check("view widths full width grid", v.widths.full_width_grid()));
+
+    // Editor tab controls.
+    view::with_view(view, |v| v.set_language(None));
+    c.check("prefs tab width 2", prefs::set_edit_value(dlg, prefs::ID_TAB_WIDTH_EDIT, "2"));
+    c.eq("prefs tab width saved", settings::current().tab_width, 2);
+    view::with_view(view, |v| c.eq("view tab width updated", v.tab_width, 2));
+    c.check("prefs toggle soft tabs", prefs::click_control(dlg, prefs::ID_SOFT_TABS));
+    c.check("prefs soft tabs saved", settings::current().soft_tabs);
+    view::with_view(view, |v| c.check("view soft tabs updated", v.soft_tabs));
+    c.check("prefs toggle auto indent", prefs::click_control(dlg, prefs::ID_AUTO_INDENT));
+    c.check("prefs auto indent toggled off", !settings::current().auto_indent);
+
+    c.check("prefs toggle wrap lines", prefs::click_control(dlg, prefs::ID_WRAP_LINES));
+    c.check("prefs wrap lines saved", settings::current().wrap_lines);
+    view::with_view(view, |v| c.check("view wrap updated", v.is_wrapping()));
+
+    c.check("prefs page guide edit initially disabled", prefs::control_enabled(dlg, prefs::ID_PAGE_GUIDE_EDIT) == Some(false));
+    c.check("prefs toggle page guide", prefs::click_control(dlg, prefs::ID_PAGE_GUIDE));
+    c.check("prefs page guide edit enabled", prefs::control_enabled(dlg, prefs::ID_PAGE_GUIDE_EDIT) == Some(true));
+    c.check("prefs set page guide col 100", prefs::set_edit_value(dlg, prefs::ID_PAGE_GUIDE_EDIT, "100"));
+    view::with_view(view, |v| c.eq("view page guide col 100", v.display.page_guide, Some(100)));
+
+    c.check("prefs toggle scroll past end", prefs::click_control(dlg, prefs::ID_SCROLL_PAST_END));
+    c.check("prefs scroll past end off", !settings::current().scroll_past_end);
+    c.check("prefs toggle caret blink", prefs::click_control(dlg, prefs::ID_CARET_BLINK));
+    c.check("prefs caret blink off", !settings::current().caret_blink);
+    c.check("prefs caret width thick", prefs::select_combo_by_index(dlg, prefs::ID_CARET_WIDTH, 2));
+    view::with_view(view, |v| c.eq("view caret width 3", v.display.caret_width, 3.0));
+
+    // Invisibles checkboxes.
+    c.check("prefs toggle inv spaces", prefs::click_control(dlg, prefs::ID_INV_SPACES));
+    c.check("prefs toggle inv eof", prefs::click_control(dlg, prefs::ID_INV_EOF));
+    c.check("prefs invisibles saved", settings::current().invisibles.spaces && settings::current().invisibles.end_of_file);
+
+    // Files tab controls.
+    c.check("prefs default encoding Shift_JIS", prefs::select_combo_by_text(dlg, prefs::ID_DEFAULT_ENCODING, "Shift_JIS"));
+    c.eq("prefs encoding saved", settings::current().default_encoding, TextEncoding::ShiftJis);
+    c.check("prefs default eol LF", prefs::select_combo_by_text(dlg, prefs::ID_DEFAULT_EOL, "LF"));
+    c.eq("prefs eol saved", settings::current().default_line_ending, LineEnding::Lf);
+    c.check("prefs toggle status bar", prefs::click_control(dlg, prefs::ID_SHOW_STATUS_BAR));
+    c.check("prefs status bar off", !settings::current().show_status_bar);
+    c.check("prefs large file threshold 128", prefs::set_edit_value(dlg, prefs::ID_LARGE_FILE_EDIT, "128"));
+    c.eq("prefs large file threshold saved", settings::current().large_file_threshold_mb, 128);
+
+    // Verify settings.json on disk matches current settings.
+    if let Some(path) = settings::settings_path() {
+        let on_disk = fs::read(&path)
+            .ok()
+            .and_then(|b| AppSettings::decode_merging_with_defaults(&b, &AppSettings::default_for(Platform::Windows)));
+        c.eq("settings.json on disk matches dialog edits", on_disk, Some(settings::current()));
+    } else {
+        c.check("settings_path available", false);
+    }
+
+    // Reset defaults button restores all fields and syncs dialog controls.
+    c.check("prefs reset defaults", prefs::click_control(dlg, prefs::ID_RESET_DEFAULTS));
+    c.eq("prefs appearance combo reset to System", prefs::combo_selected_index(dlg, prefs::ID_APPEARANCE), Some(0));
+    c.eq("prefs tab width text restored", prefs::control_text(dlg, prefs::ID_TAB_WIDTH_EDIT), Some("4".to_string()));
+    c.eq("prefs page guide unchecked", prefs::control_checked(dlg, prefs::ID_PAGE_GUIDE), Some(false));
+
+    // 3. External settings.json modification detected by background directory watcher.
+    if let Some(path) = settings::settings_path() {
+        let mut ext = AppSettings::default_for(Platform::Windows);
+        ext.font_size = 20.0;
+        ext.tab_width = 6;
+        ext.show_page_guide = true;
+        ext.page_guide_column = 120;
+        ext.wrap_lines = true;
+        let json = ext.to_json_pretty().unwrap();
+        let wrote = fs::write(&path, json.as_bytes()).is_ok();
+        c.check("external settings.json written", wrote);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while settings::current().tab_width != 6 && Instant::now() < deadline {
+            pump_messages_once();
+            if settings::current().tab_width != 6 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        c.eq("watcher reloaded tab_width", settings::current().tab_width, 6);
+        c.eq("watcher reloaded font_size", settings::current().font_size, 20.0);
+        c.eq("watcher synced dialog tab width", prefs::control_text(dlg, prefs::ID_TAB_WIDTH_EDIT), Some("6".to_string()));
+        c.eq("watcher synced dialog page guide", prefs::control_checked(dlg, prefs::ID_PAGE_GUIDE), Some(true));
+        view::with_view(view, |v| {
+            c.eq("watcher updated view font size", v.font_size, 20.0);
+            c.eq("watcher updated view tab width", v.tab_width, 6);
+            c.eq("watcher updated view page guide", v.display.page_guide, Some(120));
+            c.check("watcher updated view wrap", v.is_wrapping());
+        });
+
+        // Broken JSON written externally must keep current settings untouched.
+        let before_broken = settings::current();
+        c.check("broken settings.json written", fs::write(&path, b"{ broken json").is_ok());
+        let settle = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < settle {
+            pump_messages_once();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        c.eq("reload_from_disk rejects broken json", settings::reload_from_disk(), settings::ReloadResult::InvalidOrUnreadable);
+        c.eq("broken json keeps current settings", settings::current(), before_broken);
+        view::with_view(view, |v| {
+            c.eq("broken json keeps view tab width", v.tab_width, 6);
+            c.eq("broken json keeps view font size", v.font_size, 20.0);
+        });
+    }
+
+    // 4. User themes: sample theme, custom theme, same-name override, broken JSON ignored.
+    let sample_res = prefs::create_sample_theme(false);
+    c.check("sample theme created", sample_res.as_ref().is_ok_and(|p| p.is_file()));
+    if let Ok(ref sample_path) = sample_res {
+        let parsed = fs::read(sample_path).ok().and_then(|b| Theme::from_json_bytes(&b).ok());
+        c.eq("sample theme matches Theme::sample()", parsed, Some(Theme::sample()));
+    }
+    c.check("My Theme in settings::themes", settings::themes().iter().any(|t| t.name == "My Theme"));
+    c.check("My Theme in dark theme combo", prefs::combo_items(dlg, prefs::ID_DARK_THEME).iter().any(|n| n == "My Theme"));
+
+    if let Some(tdir) = settings::themes_dir() {
+        let mut custom_paper = Theme::default_light().clone();
+        custom_paper.background = "#112233".to_string();
+        let mut custom_light = Theme::default_light().clone();
+        custom_light.name = "Custom Light".to_string();
+        let _ = fs::write(tdir.join("PaperOverride.json"), custom_paper.to_json_pretty().unwrap());
+        let _ = fs::write(tdir.join("CustomLight.json"), custom_light.to_json_pretty().unwrap());
+        let _ = fs::write(tdir.join("Broken.json"), b"{ invalid");
+
+        c.check("prefs reload themes button", prefs::click_control(dlg, prefs::ID_RELOAD_THEMES));
+        c.check("Custom Light loaded", settings::themes().iter().any(|t| t.name == "Custom Light"));
+        c.check(
+            "Custom Light in theme menu",
+            crate::commands::theme_list().iter().any(|(n, dark)| n == "Custom Light" && !dark),
+        );
+        c.check(
+            "Custom Light in light theme combo",
+            prefs::combo_items(dlg, prefs::ID_LIGHT_THEME).iter().any(|n| n == "Custom Light"),
+        );
+        settings::update(|s| {
+            s.appearance = AppearanceMode::Light;
+            s.light_theme = "Paper".to_string();
+        });
+        let want_bg = Rgba::parse_hex("#112233").unwrap().to_f32_rgba();
+        view::with_view(view, |v| {
+            c.check(
+                "overridden Paper background applied to view",
+                (v.colors.bg.r - want_bg[0]).abs() < 0.01
+                    && (v.colors.bg.g - want_bg[1]).abs() < 0.01
+                    && (v.colors.bg.b - want_bg[2]).abs() < 0.01,
+            );
+        });
+
+        let _ = fs::remove_file(tdir.join("PaperOverride.json"));
+        let _ = fs::remove_file(tdir.join("CustomLight.json"));
+        let _ = fs::remove_file(tdir.join("Broken.json"));
+        if let Ok(ref p) = sample_res {
+            let _ = fs::remove_file(p);
+        }
+        c.check("prefs reload themes after cleanup", prefs::click_control(dlg, prefs::ID_RELOAD_THEMES));
+        c.eq(
+            "Paper background restored after removal",
+            settings::active_theme().background,
+            Theme::default_light().background.clone(),
+        );
+    }
+
+    // 5. User syntaxes: custom language, detection, tokenization, reload after removal.
+    if let Some(sdir) = settings::syntaxes_dir() {
+        let _ = fs::create_dir_all(&sdir);
+        let custom_lang = r##"{
+            "name": "CustomToyLang",
+            "extensions": ["toy"],
+            "spans": [{"begin": "#%", "end": "", "token": "comment"}],
+            "keywords": ["toykw"],
+            "commentPrefix": "#%"
+        }"##;
+        let _ = fs::write(sdir.join("CustomToyLang.json"), custom_lang);
+        let _ = fs::write(sdir.join("BrokenSyntax.json"), b"{ not json");
+
+        c.check("prefs reload syntaxes button", prefs::click_control(dlg, prefs::ID_RELOAD_SYNTAXES));
+        c.check(
+            "CustomToyLang in language menu",
+            crate::commands::language_names().iter().any(|n| n == "CustomToyLang"),
+        );
+        c.eq(
+            "CustomToyLang detected by extension",
+            file::language_registry().detect("hello.toy", "").map(|l| l.name().to_string()),
+            Some("CustomToyLang".to_string()),
+        );
+        view::with_view(view, |v| {
+            set_text(v, "toykw #% note\n");
+            v.set_language(Some("CustomToyLang".to_string()));
+            c.eq("user syntax comment prefix", v.comment_prefix.clone(), Some("#%".to_string()));
+            let (toks, _) = v.tokens_for(&[(0, b"toykw #% note")]);
+            let kinds: Vec<TokenType> = toks[0].iter().map(|t| t.token_type).collect();
+            c.check("user syntax keyword token", kinds.contains(&TokenType::Keyword));
+            c.check("user syntax comment token", kinds.contains(&TokenType::Comment));
+        });
+
+        let _ = fs::remove_file(sdir.join("CustomToyLang.json"));
+        let _ = fs::remove_file(sdir.join("BrokenSyntax.json"));
+        c.check("prefs reload syntaxes after cleanup", prefs::click_control(dlg, prefs::ID_RELOAD_SYNTAXES));
+        c.check(
+            "CustomToyLang removed after reload",
+            !crate::commands::language_names().iter().any(|n| n == "CustomToyLang"),
+        );
+        view::with_view(view, |v| {
+            c.check("removed language drops highlighter", v.highlighter.is_none());
+            v.set_language(None);
+        });
+    }
+
+    // 6. Language overrides (`languageOverrides`): built-in defaults + custom override in settings.
+    c.check("prefs reset before override test", prefs::click_control(dlg, prefs::ID_RESET_DEFAULTS));
+    view::with_view(view, |v| {
+        v.set_language(Some("Makefile".to_string()));
+        c.check("Makefile override tab=8 hard tabs", v.tab_width == 8 && !v.soft_tabs);
+        v.set_language(Some("YAML".to_string()));
+        c.check("YAML override tab=2 soft tabs", v.tab_width == 2 && v.soft_tabs);
+        v.set_language(Some("Python".to_string()));
+        c.check("Python override tab=4 soft tabs", v.tab_width == 4 && v.soft_tabs);
+        v.set_language(Some("Rust".to_string()));
+        c.check("Rust default uses global tab=4 hard tabs", v.tab_width == 4 && !v.soft_tabs && !v.is_wrapping());
+    });
+    settings::update(|s| {
+        s.language_overrides.insert(
+            "Rust".to_string(),
+            LanguageOverride {
+                tab_width: Some(2),
+                soft_tabs: Some(true),
+                wrap_lines: Some(true),
+            },
+        );
+    });
+    view::with_view(view, |v| {
+        c.eq("Rust custom override tab_width", v.tab_width, 2);
+        c.check("Rust custom override soft_tabs", v.soft_tabs);
+        c.check("Rust custom override wrap_lines", v.is_wrapping());
+        set_text(v, "x");
+        v.set_caret(0, false);
+        v.key(VK_TAB, false, false);
+        c.eq("Rust override tab inserts 2 spaces", text(v), "  x".to_string());
+        v.set_language(None);
+        c.eq("Plain text uses global tab_width", v.tab_width, 4);
+        c.check("Plain text uses global soft_tabs", !v.soft_tabs);
+        v.set_wrap(false);
+    });
+
+    // Clean up for subsequent selftest sections, and verify Esc closes the settings window.
+    prefs::click_control(dlg, prefs::ID_RESET_DEFAULTS);
+    let esc_msg = MSG {
+        hwnd: dlg,
+        message: WM_KEYDOWN,
+        wParam: WPARAM(VK_ESCAPE.0 as usize),
+        ..Default::default()
+    };
+    c.check("prefs Esc handled by dialog message", prefs::handle_dialog_message(&esc_msg));
+    pump_messages_once();
+    c.check("prefs window closed by Esc", prefs::window_hwnd().is_none());
 }

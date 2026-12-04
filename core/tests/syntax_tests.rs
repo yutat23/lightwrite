@@ -148,3 +148,60 @@ fn bad_states_and_many_spans_do_not_panic() {
     assert_eq!(lang.line_state(b"<255> open", 0), 0);
     assert_eq!(lang.line_state(b"<299> open", 0), 0);
 }
+
+#[test]
+fn reload_user_definitions_from_dir_overrides_and_reverts() {
+    let dir = std::env::temp_dir().join(format!("lw-syntax-dir-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Shared immutable reference (as held by a global OnceLock).
+    let registry = LanguageRegistry::new();
+    let builtin_count = registry.all_definitions().len();
+
+    let custom = r##"{
+        "name": "MyLang",
+        "extensions": ["myl"],
+        "spans": [{"begin": "#", "end": "", "token": "comment"}],
+        "keywords": ["mykw"],
+        "commentPrefix": "#"
+    }"##;
+    let override_ini = r#"{
+        "name": "INI",
+        "extensions": ["ini", "inix"],
+        "spans": [{"begin": "//", "end": "", "token": "comment"}],
+        "commentPrefix": "//"
+    }"#;
+    std::fs::write(dir.join("MyLang.json"), custom).unwrap();
+    std::fs::write(dir.join("Override.JSON"), override_ini).unwrap();
+    std::fs::write(dir.join("broken.json"), "{ invalid").unwrap();
+    std::fs::write(dir.join("ignored.txt"), custom).unwrap();
+
+    registry.reload_user_definitions_from_dir(&dir);
+    assert_eq!(registry.all_definitions().len(), builtin_count + 1);
+    let mylang = registry.detect("foo.myl", "").expect("custom extension detected");
+    assert_eq!(mylang.name(), "MyLang");
+    assert_eq!(mylang.definition().comment_prefix.as_deref(), Some("#"));
+    let (toks, _) = mylang.tokenizer().tokens(b"mykw # hi", 0);
+    assert_eq!(
+        toks.iter().map(|t| (t.range.clone(), t.token_type)).collect::<Vec<_>>(),
+        [(0..4, TokenType::Keyword), (5..9, TokenType::Comment)]
+    );
+
+    // Same-name built-in override takes effect.
+    let ini = registry.detect("cfg.inix", "").expect("overridden extension detected");
+    assert_eq!(ini.name(), "INI");
+    assert_eq!(ini.definition().comment_prefix.as_deref(), Some("//"));
+
+    // Deleting user files and reloading removes custom language and restores built-in.
+    std::fs::remove_file(dir.join("MyLang.json")).unwrap();
+    std::fs::remove_file(dir.join("Override.JSON")).unwrap();
+    registry.reload_user_definitions_from_dir(&dir);
+    assert_eq!(registry.all_definitions().len(), builtin_count);
+    assert!(registry.language("MyLang").is_none());
+    assert!(registry.detect("foo.myl", "").is_none());
+    assert!(registry.detect("cfg.inix", "").is_none());
+    assert_ne!(registry.language("INI").unwrap().definition().comment_prefix.as_deref(), Some("//"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

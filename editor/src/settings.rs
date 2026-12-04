@@ -182,6 +182,9 @@ mod line_ending_serde {
 pub struct AppSettings {
     /// Empty = system monospaced font.
     pub font_name: String,
+    /// Empty = default Japanese fallback font (Windows: BIZ UDGothic, MS Gothic).
+    #[serde(default)]
+    pub japanese_font_name: String,
     pub font_size: f64,
     pub line_spacing: f64,
     pub use_ligatures: bool,
@@ -268,6 +271,7 @@ impl AppSettings {
 
         Self {
             font_name: String::new(),
+            japanese_font_name: String::new(),
             font_size: 13.0,
             line_spacing: 1.3,
             use_ligatures: false,

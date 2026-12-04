@@ -59,12 +59,14 @@ fn settings_defaults_json_and_decode_merging() {
     // Missing keys fall back to defaults; nested `invisibles` merges key-by-key.
     let partial = r#"{
         "fontSize": 15,
+        "japaneseFontName": "MS Gothic",
         "appearance": "dark",
         "invisibles": { "spaces": true },
         "unknownFutureKey": 123
     }"#;
     let decoded = AppSettings::decode_merging_with_defaults(partial.as_bytes(), &win).unwrap();
     assert_eq!(decoded.font_size, 15.0);
+    assert_eq!(decoded.japanese_font_name, "MS Gothic");
     assert_eq!(decoded.appearance, AppearanceMode::Dark);
     assert_eq!(decoded.default_line_ending, LineEnding::Crlf);
     assert_eq!(
@@ -176,13 +178,17 @@ fn themes_builtin_parsing_and_user_loading() {
     let dir = std::env::temp_dir().join(format!("lw-theme-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    let mut upper = Theme::default_light().clone();
+    upper.name = "Upper Case Ext".to_string();
     fs::write(dir.join("MyTheme.json"), sample.to_json_pretty().unwrap()).unwrap();
+    fs::write(dir.join("Upper.JSON"), upper.to_json_pretty().unwrap()).unwrap();
     fs::write(dir.join("broken.json"), "{ invalid").unwrap();
     fs::write(dir.join("readme.txt"), "ignored").unwrap();
 
     let loaded = load_themes_from_dir(&dir);
-    assert_eq!(loaded.len(), 20);
+    assert_eq!(loaded.len(), 21);
     assert!(loaded.iter().any(|t| t.name == "My Theme"));
+    assert!(loaded.iter().any(|t| t.name == "Upper Case Ext"));
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use lightwrite_core::syntax::TokenType;
 use lightwrite_editor::settings::{AppSettings, AppearanceMode, Platform};
-use lightwrite_editor::theme::{Rgba, Theme};
+use lightwrite_editor::theme::{load_themes_from_dir, Rgba, Theme};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -73,8 +73,19 @@ impl ThemeColors {
     }
 }
 
+/// Outcome of reloading `settings.json` from disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadResult {
+    Changed,
+    Unchanged,
+    InvalidOrUnreadable,
+}
+
 thread_local! {
     static CURRENT: RefCell<AppSettings> = RefCell::new(AppSettings::default_for(Platform::Windows));
+    static PREVIOUS: RefCell<AppSettings> = RefCell::new(AppSettings::default_for(Platform::Windows));
+    static THEMES: RefCell<Vec<Theme>> = RefCell::new(Theme::builtins().to_vec());
+    static LAST_WRITTEN: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static SYSTEM_DARK: RefCell<bool> = const { RefCell::new(false) };
 }
 
@@ -87,18 +98,60 @@ pub fn settings_path() -> Option<PathBuf> {
     app_data_dir().map(|d| d.join("settings.json"))
 }
 
+pub fn themes_dir() -> Option<PathBuf> {
+    app_data_dir().map(|d| d.join("themes"))
+}
+
+pub fn syntaxes_dir() -> Option<PathBuf> {
+    app_data_dir().map(|d| d.join("syntaxes"))
+}
+
 pub fn recent_path() -> Option<PathBuf> {
     app_data_dir().map(|d| d.join("recent.json"))
 }
 
-/// Loads `settings.json` (falling back to Windows defaults) and queries system dark mode.
+fn is_bench_run() -> bool {
+    !crate::util::env_flag("LIGHTWRITE_SELFTEST") && std::env::var_os("LIGHTWRITE_BENCH_FILE").is_some()
+}
+
+/// Loads `settings.json` (falling back to Windows defaults), user themes, user syntaxes, and
+/// queries system dark mode.
 pub fn init() {
+    if !is_bench_run() {
+        if let Some(dir) = themes_dir() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Some(dir) = syntaxes_dir() {
+            let _ = fs::create_dir_all(dir);
+        }
+    }
     let defaults = AppSettings::default_for(Platform::Windows);
-    let loaded = settings_path()
-        .and_then(|p| fs::read(p).ok())
-        .and_then(|bytes| AppSettings::decode_merging_with_defaults(&bytes, &defaults))
-        .unwrap_or(defaults);
-    CURRENT.with(|c| *c.borrow_mut() = loaded);
+    let mut loaded_bytes = None;
+    let mut missing = true;
+    let loaded = if let Some(path) = settings_path() {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                missing = false;
+                if let Some(s) = AppSettings::decode_merging_with_defaults(&bytes, &defaults) {
+                    loaded_bytes = Some(bytes);
+                    s
+                } else {
+                    defaults
+                }
+            }
+            Err(_) => defaults,
+        }
+    } else {
+        defaults
+    };
+    CURRENT.with(|c| *c.borrow_mut() = loaded.clone());
+    PREVIOUS.with(|p| *p.borrow_mut() = loaded);
+    LAST_WRITTEN.with(|w| *w.borrow_mut() = loaded_bytes);
+    if missing && !is_bench_run() {
+        let _ = save();
+    }
+    load_user_themes();
+    load_user_syntaxes();
     refresh_system_dark();
 }
 
@@ -106,14 +159,21 @@ pub fn current() -> AppSettings {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// Settings value immediately prior to the latest `update` or `reload_from_disk`.
+pub fn previous() -> AppSettings {
+    PREVIOUS.with(|p| p.borrow().clone())
+}
+
 /// Changes the settings, writes `settings.json` and applies them to every window (as the Mac
 /// app's `SettingsStore.update`). False if nothing changed.
 pub fn update(change: impl FnOnce(&mut AppSettings)) -> bool {
     let changed = CURRENT.with(|c| {
-        let mut s = c.borrow().clone();
+        let old = c.borrow().clone();
+        let mut s = old.clone();
         change(&mut s);
-        let changed = s != *c.borrow();
+        let changed = s != old;
         if changed {
+            PREVIOUS.with(|p| *p.borrow_mut() = old);
             *c.borrow_mut() = s;
         }
         changed
@@ -128,13 +188,61 @@ pub fn update(change: impl FnOnce(&mut AppSettings)) -> bool {
     true
 }
 
+/// Ensures `settings.json` exists on disk (writing current settings if missing) and returns its path.
+pub fn ensure_settings_file() -> std::io::Result<PathBuf> {
+    let path = settings_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is unset"))?;
+    if !path.exists() {
+        save()?;
+    }
+    Ok(path)
+}
+
+/// Re-reads `settings.json` from disk and applies it to all windows if it changed externally.
+/// Own writes (matching `LAST_WRITTEN`) are skipped; invalid JSON leaves current settings intact.
+pub fn reload_from_disk() -> ReloadResult {
+    let Some(path) = settings_path() else {
+        return ReloadResult::InvalidOrUnreadable;
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return ReloadResult::InvalidOrUnreadable;
+    };
+    let same_as_written = LAST_WRITTEN.with(|w| w.borrow().as_deref() == Some(bytes.as_slice()));
+    if same_as_written {
+        return ReloadResult::Unchanged;
+    }
+    let defaults = AppSettings::default_for(Platform::Windows);
+    let Some(loaded) = AppSettings::decode_merging_with_defaults(&bytes, &defaults) else {
+        return ReloadResult::InvalidOrUnreadable;
+    };
+    let changed = CURRENT.with(|c| {
+        let old = c.borrow().clone();
+        if loaded == old {
+            false
+        } else {
+            PREVIOUS.with(|p| *p.borrow_mut() = old);
+            *c.borrow_mut() = loaded;
+            true
+        }
+    });
+    LAST_WRITTEN.with(|w| *w.borrow_mut() = Some(bytes));
+    if !changed {
+        return ReloadResult::Unchanged;
+    }
+    crate::app::settings_changed();
+    ReloadResult::Changed
+}
+
 /// Writes the settings through a temporary file, so a failed write leaves the old file.
 fn save() -> std::io::Result<()> {
     let (Some(dir), Some(path)) = (app_data_dir(), settings_path()) else {
         return Ok(());
     };
     let json = current().to_json_pretty().map_err(std::io::Error::other)?;
+    let bytes = json.as_bytes().to_vec();
     fs::create_dir_all(&dir)?;
+    // Record before replacing so the directory watcher recognizes our own write immediately.
+    let prev_written = LAST_WRITTEN.with(|w| w.borrow_mut().replace(bytes.clone()));
     // A name of its own (another instance may be saving too), created new, then moved over the file.
     static SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -142,14 +250,64 @@ fn save() -> std::io::Result<()> {
     let written = (|| {
         use std::io::Write;
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(json.as_bytes())?;
+        f.write_all(&bytes)?;
         f.sync_all()
     })();
     let r = written.and_then(|()| fs::rename(&tmp, &path));
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
+        LAST_WRITTEN.with(|w| *w.borrow_mut() = prev_written);
     }
     r
+}
+
+/// Loads built-in themes plus user themes from `%APPDATA%\LightWrite\themes\*.json`.
+pub fn load_user_themes() {
+    let loaded = match themes_dir() {
+        Some(dir) => load_themes_from_dir(&dir),
+        None => Theme::builtins().to_vec(),
+    };
+    THEMES.with(|t| *t.borrow_mut() = loaded);
+}
+
+/// Reloads user themes from disk and applies them to all windows.
+pub fn reload_user_themes() {
+    load_user_themes();
+    let cur = current();
+    PREVIOUS.with(|p| *p.borrow_mut() = cur);
+    crate::app::settings_changed();
+}
+
+/// Writes `MyTheme.json` in `%APPDATA%\LightWrite\themes\` if it does not exist yet (matching Mac).
+pub fn write_sample_theme() -> std::io::Result<PathBuf> {
+    let dir = themes_dir()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is unset"))?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("MyTheme.json");
+    if !path.exists() {
+        let json = Theme::sample().to_json_pretty().map_err(std::io::Error::other)?;
+        fs::write(&path, json.as_bytes())?;
+    }
+    Ok(path)
+}
+
+/// Loads user syntax definitions from `%APPDATA%\LightWrite\syntaxes\*.json` into the shared registry.
+pub fn load_user_syntaxes() {
+    if let Some(dir) = syntaxes_dir() {
+        crate::file::language_registry().reload_user_definitions_from_dir(&dir);
+    }
+}
+
+/// Reloads user syntax definitions from disk and refreshes all windows.
+pub fn reload_user_syntaxes() {
+    load_user_syntaxes();
+    let cur = current();
+    PREVIOUS.with(|p| *p.borrow_mut() = cur);
+    crate::app::settings_changed();
+}
+
+pub fn themes() -> Vec<Theme> {
+    THEMES.with(|t| t.borrow().clone())
 }
 
 /// Re-reads Windows' `AppsUseLightTheme` registry value. Returns `true` if the dark state changed.
@@ -172,22 +330,35 @@ pub fn is_dark() -> bool {
     }
 }
 
-pub fn active_theme() -> &'static Theme {
+pub fn active_theme() -> Theme {
     let dark = is_dark();
     CURRENT.with(|c| {
         let s = c.borrow();
-        s.theme(Theme::builtins(), dark)
+        THEMES.with(|t| s.theme(&t.borrow(), dark).clone())
     })
 }
 
 pub fn active_colors() -> ThemeColors {
-    ThemeColors::from_theme(active_theme())
+    ThemeColors::from_theme(&active_theme())
 }
 
 /// Effective editor font family (empty setting falls back to Consolas).
 pub fn font_family(settings: &AppSettings) -> &str {
     let trimmed = settings.font_name.trim();
     if trimmed.is_empty() { "Consolas" } else { trimmed }
+}
+
+/// Comma-separated CJK fallback font list with the user's configured Japanese font prepended.
+pub fn cjk_font_families(default_fallback: &str) -> String {
+    CURRENT.with(|c| {
+        let s = c.borrow();
+        let jp = s.japanese_font_name.trim();
+        if jp.is_empty() {
+            default_fallback.to_string()
+        } else {
+            format!("{jp},{default_fallback}")
+        }
+    })
 }
 
 /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.

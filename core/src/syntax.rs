@@ -5,8 +5,10 @@
 //! core's `BuiltinLanguages`; edit it directly now). User definitions use the same JSON shape.
 
 use std::collections::HashMap;
+use std::fs;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -494,6 +496,9 @@ impl SyntaxHighlighter {
 /// The known languages: built-ins plus user definitions, compiled on first use.
 pub struct LanguageRegistry {
     definitions: Vec<LanguageDefinition>,
+    /// Optional runtime override table populated by [`Self::replace_user_definitions`], allowing a
+    /// shared `&LanguageRegistry` (such as a global `OnceLock`) to reload user definitions safely.
+    dynamic: RwLock<Option<Vec<LanguageDefinition>>>,
     compiled: Mutex<HashMap<String, Arc<Language>>>,
 }
 
@@ -505,29 +510,72 @@ impl Default for LanguageRegistry {
 
 impl LanguageRegistry {
     pub fn new() -> Self {
-        Self { definitions: LanguageDefinition::builtin().to_vec(), compiled: Mutex::new(HashMap::new()) }
+        Self {
+            definitions: LanguageDefinition::builtin().to_vec(),
+            dynamic: RwLock::new(None),
+            compiled: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn definitions(&self) -> &[LanguageDefinition] {
         &self.definitions
     }
 
+    /// Returns all active definitions (built-in plus any user definitions loaded via
+    /// [`Self::replace_user_definitions`]).
+    pub fn all_definitions(&self) -> Vec<LanguageDefinition> {
+        let dyn_defs = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        dyn_defs.as_ref().unwrap_or(&self.definitions).clone()
+    }
+
     /// Adds user definitions, replacing any with the same name.
     pub fn register(&mut self, defs: impl IntoIterator<Item = LanguageDefinition>) {
+        let dyn_defs = self.dynamic.get_mut().unwrap_or_else(|e| e.into_inner());
         let compiled = self.compiled.get_mut().unwrap_or_else(|e| e.into_inner());
         for d in defs {
             self.definitions.retain(|x| x.name != d.name);
             compiled.remove(&d.name);
+            if let Some(active) = dyn_defs.as_mut() {
+                active.retain(|x| x.name != d.name);
+                active.push(d.clone());
+            }
             self.definitions.push(d);
         }
     }
 
+    /// Replaces the active user definitions on a shared registry, rebuilding from the base
+    /// definitions and clearing cached compiled languages (same-name definitions override).
+    pub fn replace_user_definitions(&self, defs: impl IntoIterator<Item = LanguageDefinition>) {
+        let mut all = self.definitions.clone();
+        for d in defs {
+            all.retain(|x| x.name != d.name);
+            all.push(d);
+        }
+        // Always lock `dynamic` before `compiled` (same order as `language_with_defs`).
+        let mut dyn_defs = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+        let mut compiled = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        *dyn_defs = Some(all);
+        compiled.clear();
+    }
+
+    /// Loads all valid `*.json` language definitions from `dir` and replaces the active user
+    /// definitions. Missing directories and invalid JSON files are ignored.
+    pub fn reload_user_definitions_from_dir(&self, dir: &Path) {
+        self.replace_user_definitions(load_language_definitions_from_dir(dir));
+    }
+
     pub fn language(&self, name: &str) -> Option<Arc<Language>> {
+        let dyn_defs = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        let defs = dyn_defs.as_deref().unwrap_or(&self.definitions);
+        self.language_with_defs(defs, name)
+    }
+
+    fn language_with_defs(&self, defs: &[LanguageDefinition], name: &str) -> Option<Arc<Language>> {
         let mut compiled = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = compiled.get(name) {
             return Some(Arc::clone(l));
         }
-        let d = self.definitions.iter().find(|d| d.name == name)?;
+        let d = defs.iter().find(|d| d.name == name)?;
         let l = Arc::new(Language::new(d.clone()));
         compiled.insert(name.to_string(), Arc::clone(&l));
         Some(l)
@@ -536,27 +584,52 @@ impl LanguageRegistry {
     /// Picks a language by file name, extension, shebang or XML declaration. Later
     /// (user) definitions win.
     pub fn detect(&self, filename: &str, first_line: &str) -> Option<Arc<Language>> {
+        let dyn_defs = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        let active = dyn_defs.as_deref().unwrap_or(&self.definitions);
         let lower = filename.to_lowercase();
         let ext = path_extension(&lower);
-        let defs = self.definitions.iter().rev();
+        let defs = active.iter().rev();
         if let Some(d) = defs.clone().find(|d| d.filenames.iter().flatten().any(|f| f.to_lowercase() == lower)) {
-            return self.language(&d.name);
+            return self.language_with_defs(active, &d.name);
         }
         if !ext.is_empty() {
             if let Some(d) = defs.clone().find(|d| d.extensions.contains(&ext)) {
-                return self.language(&d.name);
+                return self.language_with_defs(active, &d.name);
             }
         }
         if first_line.starts_with("#!") {
             if let Some(d) = defs.clone().find(|d| d.shebangs.iter().flatten().any(|s| first_line.contains(s.as_str()))) {
-                return self.language(&d.name);
+                return self.language_with_defs(active, &d.name);
             }
         }
         if first_line.starts_with("<?xml") {
-            return self.language("XML");
+            return self.language_with_defs(active, "XML");
         }
         None
     }
+}
+
+/// Reads all valid `*.json` language definition files in `dir` (sorted by path).
+/// Missing directories and invalid files are ignored (matching Swift `SettingsStore.loadUserSyntaxes`).
+pub fn load_language_definitions_from_dir(dir: &Path) -> Vec<LanguageDefinition> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")))
+        .collect();
+    paths.sort();
+
+    let mut defs = Vec::new();
+    for path in paths {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(def) = LanguageDefinition::from_json(&text) {
+                defs.push(def);
+            }
+        }
+    }
+    defs
 }
 
 /// Foundation's `NSString.pathExtension`: the part after the last dot of the last component

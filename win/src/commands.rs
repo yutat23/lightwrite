@@ -19,6 +19,7 @@ pub enum Command {
     Revert,
     Duplicate,
     RevealInExplorer,
+    Settings,
     Close,
     Exit,
     Undo = 200,
@@ -84,9 +85,9 @@ const MAX_THEMES: u16 = 99;
 /// Languages in the order of the Syntax submenu (by name, case ignored).
 pub fn language_names() -> Vec<String> {
     let mut names: Vec<String> = crate::file::language_registry()
-        .definitions()
-        .iter()
-        .map(|d| d.name.clone())
+        .all_definitions()
+        .into_iter()
+        .map(|d| d.name)
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
@@ -107,30 +108,30 @@ pub fn language_at(id: u16) -> Option<Option<String>> {
 }
 
 /// Themes in the order of the Theme submenu (light ones first).
-pub fn theme_list() -> Vec<(&'static str, bool)> {
-    let themes = lightwrite_editor::theme::Theme::builtins();
-    let mut v: Vec<(&'static str, bool)> = themes
+pub fn theme_list() -> Vec<(String, bool)> {
+    let themes = crate::settings::themes();
+    let mut v: Vec<(String, bool)> = themes
         .iter()
         .filter(|t| !t.is_dark)
-        .map(|t| (t.name.as_str(), false))
+        .map(|t| (t.name.clone(), false))
         .collect();
     v.extend(
         themes
             .iter()
             .filter(|t| t.is_dark)
-            .map(|t| (t.name.as_str(), true)),
+            .map(|t| (t.name.clone(), true)),
     );
     v.truncate(MAX_THEMES as usize);
     v
 }
 
 /// The theme chosen by a Theme submenu ID: its name and whether it is dark.
-pub fn theme_at(id: u16) -> Option<(&'static str, bool)> {
+pub fn theme_at(id: u16) -> Option<(String, bool)> {
     let i = id.checked_sub(ID_THEME_BASE)? as usize;
     if i >= MAX_THEMES as usize {
         return None;
     }
-    theme_list().get(i).copied()
+    theme_list().get(i).cloned()
 }
 
 pub fn recent_index(id: u16) -> Option<usize> {
@@ -236,6 +237,12 @@ pub const TABLE: &[Entry] = &[
     Entry { menu: 0, cmd: Command::Revert, title: "最後に保存した状態に戻す(&V)", keys: &[] },
     Entry { menu: 0, cmd: Command::Duplicate, title: "複製(&D)", keys: &[] },
     Entry { menu: 0, cmd: Command::RevealInExplorer, title: "エクスプローラーで表示(&L)", keys: &[] },
+    Entry {
+        menu: 0,
+        cmd: Command::Settings,
+        title: "設定(&P)...",
+        keys: &[Key { mods: C, vk: VK_OEM_COMMA.0, label: "Ctrl+," }],
+    },
     Entry {
         menu: 0,
         cmd: Command::Close,
@@ -451,6 +458,8 @@ pub fn build_menu() -> Result<MenuHandles> {
         append_sep(file_menu)?;
         append_cmd(file_menu, Command::RevealInExplorer)?;
         append_sep(file_menu)?;
+        append_cmd(file_menu, Command::Settings)?;
+        append_sep(file_menu)?;
         append_cmd(file_menu, Command::Close)?;
         append_cmd(file_menu, Command::Exit)?;
 
@@ -641,7 +650,7 @@ pub fn update_view_menu(handles: &MenuHandles, wrap: bool, language: Option<&str
             let w = wide(&format!("    {}", name.replace('&', "&&")));
             let _ = AppendMenuW(
                 tm,
-                flag(chosen == name),
+                flag(chosen.as_str() == name.as_str()),
                 ID_THEME_BASE as usize + i,
                 PCWSTR(w.as_ptr()),
             );

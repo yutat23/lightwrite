@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::{self, Command, MenuHandles};
 use crate::util::{set_state, take_state, wide, with_state};
-use crate::{app, file, findbar, grep, settings, statusbar, view};
+use crate::{app, file, findbar, grep, prefs, settings, statusbar, view};
 
 const CLASS: PCWSTR = w!("LightWriteFrame");
 
@@ -189,6 +189,7 @@ pub fn apply_settings(hwnd: HWND) {
     apply_theme(hwnd);
     if let Some(view) = view_of(hwnd) {
         view::apply_settings(view);
+        prefs::apply_view_settings(view);
     }
 }
 
@@ -257,6 +258,7 @@ fn command(hwnd: HWND, cmd: Command) {
         Command::Revert => file::revert(hwnd),
         Command::Duplicate => file::duplicate(hwnd),
         Command::RevealInExplorer => file::reveal_in_explorer(hwnd),
+        Command::Settings => prefs::open(),
         Command::ToggleLineNumbers => {
             settings::update(|s| s.show_line_numbers = !s.show_line_numbers);
         }
@@ -378,9 +380,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some((name, dark)) = commands::theme_at(id) {
                     settings::update(|s| {
                         if dark {
-                            s.dark_theme = name.to_string();
+                            s.dark_theme = name;
                         } else {
-                            s.light_theme = name.to_string();
+                            s.light_theme = name;
                         }
                     });
                     return LRESULT(0);

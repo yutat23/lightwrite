@@ -23,6 +23,7 @@ pub struct Fonts {
     pub symbol_format: IDWriteTextFormat,
     /// The ruler's column numbers.
     pub ruler_format: IDWriteTextFormat,
+    pub cjk_families: String,
     pub m: Metrics,
 }
 
@@ -70,8 +71,9 @@ impl Fonts {
             };
             let format = make()?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let cjk_families = crate::settings::cjk_font_families(cjk);
             if let Ok(dw2) = dw.cast::<IDWriteFactory2>() {
-                let fallback = cjk_fallback(&dw2, cjk)?;
+                let fallback = cjk_fallback(&dw2, &cjk_families)?;
                 format.cast::<IDWriteTextFormat1>()?.SetFontFallback(&fallback)?;
             }
             // The half-width advance and the natural line box, from "0".
@@ -110,7 +112,7 @@ impl Fonts {
                 w!("ja-jp"),
             )?;
             ruler_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            Ok(Fonts { format, gutter_format, symbol_format, ruler_format, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
+            Ok(Fonts { format, gutter_format, symbol_format, ruler_format, cjk_families, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
         }
     }
 }
