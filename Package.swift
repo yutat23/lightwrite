@@ -33,8 +33,7 @@ let package = Package(
         ),
         .target(
             name: "LightWriteCore",
-            dependencies: ["CPCRE2", "CLightWriteFFI"],
-            linkerSettings: [.linkedLibrary("iconv")]
+            dependencies: ["CPCRE2", "CLightWriteFFI"]
         ),
         // The original Swift core, frozen: the reference for differential tests, benchmarks and
         // fixture generators while LightWriteCore moves onto the Rust core (docs/WINDOWS-PORT.md, stage 3).
@@ -63,7 +62,6 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(["-L", rustLibDir]),
                 .linkedLibrary("lightwrite_ffi"),
-                .linkedLibrary("iconv"),
             ]
         ),
         .executableTarget(

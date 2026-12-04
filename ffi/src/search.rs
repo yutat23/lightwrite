@@ -31,6 +31,12 @@ pub struct LWCancel {
     token: CancelToken,
 }
 
+/// # Safety
+/// `c` must be a live cancel token or NULL.
+pub(crate) unsafe fn cancel_ref<'a>(c: *const LWCancel) -> Option<&'a CancelToken> {
+    unsafe { c.as_ref() }.map(|c| &c.token)
+}
+
 /// A byte range; a capture group that did not take part is `{SIZE_MAX, SIZE_MAX}`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

@@ -227,6 +227,35 @@ bench("syntax: states + tokens, all lines") {
     if n == -1 { print(n) }
 }
 
+// MARK: Grep
+
+/// Many small files: 2,000 source-like files of about 4 KB in nested folders, half Shift_JIS.
+let grepDir = dir.appendingPathComponent("grep-tree")
+if !FileManager.default.fileExists(atPath: grepDir.path) {
+    var r = Rng(s: 0x6E_E9)
+    for i in 0..<2000 {
+        let sub = grepDir.appendingPathComponent("d\(i % 40)/e\(i % 7)")
+        try! FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        var lines: [String] = []
+        for k in 0..<60 { lines.append(k % 2 == 0 ? asciiLine(&r) : japaneseLine(&r)) }
+        if i % 5 == 0 { lines[r.int(60)] += " needle\(i)" }
+        let t = PieceTable(string: lines.joined(separator: "\n"))
+        let enc: TextEncoding = i % 2 == 0 ? .utf8 : .shiftJIS
+        try! Data(try! TextWriter.data(t, encoding: enc, bom: false, lineEnding: .lf)).write(to: sub.appendingPathComponent("f\(i).txt"))
+    }
+}
+func grep(_ folder: URL, _ pattern: String, regex: Bool) -> Int {
+    var o = GrepOptions(folder: folder, search: SearchOptions(regex: regex))
+    o.excludePatterns = ["grep-tree", "out-*"]
+    let g = try! GrepSearch(options: o, pattern: pattern)
+    let lock = NSLock()
+    var n = 0
+    _ = g.run(cancel: CancelToken()) { h in lock.lock(); n += h.count; lock.unlock() }
+    return n
+}
+bench("grep 2000 small files (UTF-8 + SJIS)") { if grep(grepDir, "needle\\d+", regex: true) == -1 { print("") } }
+bench("grep large files (regex)") { if grep(dir, "needle\\d+", regex: true) == -1 { print("") } }
+
 // MARK: Layout
 
 let jaLines: [[UInt8]] = (0..<min(20_000, ja.table.lineCount)).map { ja.table.bytes(in: ja.table.lineRange($0)) }

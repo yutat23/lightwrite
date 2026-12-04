@@ -68,7 +68,7 @@ fn encoding_code(e: TextEncoding) -> u8 {
     ENCODINGS.iter().position(|&x| x == e).unwrap_or(0) as u8
 }
 
-fn encoding_from(code: u8) -> Option<TextEncoding> {
+pub(crate) fn encoding_from(code: u8) -> Option<TextEncoding> {
     ENCODINGS.get(code as usize).copied()
 }
 
@@ -79,7 +79,7 @@ fn save_options(o: &LWSaveOptions) -> Option<SaveOptions> {
 }
 
 /// A path from UTF-8 (Windows) or raw bytes (Unix).
-fn path_from(bytes: &[u8]) -> Option<PathBuf> {
+pub(crate) fn path_from(bytes: &[u8]) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

@@ -49,6 +49,9 @@
 // A cancellation flag (opaque, shareable). Free with `lw_cancel_free`.
 typedef struct LWCancel LWCancel;
 
+// A prepared folder search.
+typedef struct LWGrep LWGrep;
+
 // Per-document line-state cache and tokenizer. Use from one thread at a time.
 typedef struct LWHighlighter LWHighlighter;
 
@@ -71,6 +74,80 @@ typedef struct LWSnapshot LWSnapshot;
 typedef struct LWTable LWTable;
 
 typedef int32_t LWStatus;
+
+// Receives a borrowed byte view, valid only during the call.
+typedef void (*LWBytesCallback)(void *ctx, const uint8_t *bytes, size_t len);
+
+// A string or path given by the caller: `len` bytes at `ptr`.
+typedef struct LWStr {
+  const uint8_t *ptr;
+  size_t len;
+} LWStr;
+
+// How the find text is read.
+typedef struct LWSearchOptions {
+  bool regex;
+  bool case_sensitive;
+  bool whole_word;
+} LWSearchOptions;
+
+typedef struct LWGrepOptions {
+  // The folder (file system representation).
+  struct LWStr folder;
+  // Glob patterns for file names; none means every file.
+  const struct LWStr *file_patterns;
+  size_t file_pattern_count;
+  // Glob patterns for file or folder names to skip.
+  const struct LWStr *exclude_patterns;
+  size_t exclude_pattern_count;
+  bool recursive;
+  bool include_hidden;
+  struct LWSearchOptions search;
+  // `LW_ENCODING_*`, or `LW_ENCODING_DETECT` for each file.
+  uint8_t encoding;
+  size_t max_hits;
+} LWGrepOptions;
+
+// Receives the number of files searched so far.
+typedef void (*LWGrepProgressCallback)(void *ctx, size_t files_searched);
+
+// A byte range; a capture group that did not take part is `{SIZE_MAX, SIZE_MAX}`.
+typedef struct LWRange {
+  size_t start;
+  size_t end;
+} LWRange;
+
+// One matching line. `text` and `matches` are lent for the duration of the callback.
+typedef struct LWGrepHit {
+  // 1-based.
+  size_t line;
+  // 1-based, in UTF-16 code units.
+  size_t column;
+  // The line (UTF-8), cut at 2,000 bytes, without a trailing CR.
+  const uint8_t *text;
+  size_t text_len;
+  // Match ranges in `text`, in UTF-16 offsets.
+  const struct LWRange *matches;
+  size_t match_count;
+} LWGrepHit;
+
+// Receives the hits of one file (path in its file system representation).
+typedef void (*LWGrepHitsCallback)(void *ctx,
+                                   const uint8_t *path,
+                                   size_t path_len,
+                                   const struct LWGrepHit *hits,
+                                   size_t count);
+
+typedef struct LWGrepSummary {
+  size_t files_searched;
+  size_t files_matched;
+  size_t hits;
+  size_t skipped_binary;
+  // Messages passed to the error callback.
+  size_t error_count;
+  bool truncated;
+  bool cancelled;
+} LWGrepSummary;
 
 // Facts about a loaded file. Codes follow the order of the Swift `TextEncoding` / `LineEnding` cases.
 typedef struct LWLoadInfo {
@@ -95,9 +172,6 @@ typedef struct LWSaveOptions {
   // Save even when some characters become `?`.
   bool allow_lossy;
 } LWSaveOptions;
-
-// Receives a borrowed byte view, valid only during the call.
-typedef void (*LWBytesCallback)(void *ctx, const uint8_t *bytes, size_t len);
 
 // Counters and history flags of a model.
 typedef struct LWModelState {
@@ -130,21 +204,8 @@ typedef struct LWChange {
   size_t new_last_line;
 } LWChange;
 
-// How the find text is read.
-typedef struct LWSearchOptions {
-  bool regex;
-  bool case_sensitive;
-  bool whole_word;
-} LWSearchOptions;
-
 // Receives a group name (UTF-8, `len` bytes, valid only during the call) and its group number.
 typedef void (*LWGroupNameCallback)(void *ctx, const uint8_t *name, size_t len, size_t group);
-
-// A byte range; a capture group that did not take part is `{SIZE_MAX, SIZE_MAX}`.
-typedef struct LWRange {
-  size_t start;
-  size_t end;
-} LWRange;
 
 // Receives ranges, valid only during the call.
 typedef void (*LWRangesCallback)(void *ctx, const struct LWRange *ranges, size_t count);
@@ -206,6 +267,53 @@ const char *lw_last_error_message(void);
 
 // OS error code (`errno`, or the Win32 error on Windows) of the last failed call on this thread, or 0.
 int32_t lw_last_error_os_code(void);
+
+// Calls `cb` once per default exclude pattern.
+//
+// # Safety
+// `cb` must not keep the bytes.
+LWStatus lw_grep_default_excludes(void *ctx, LWBytesCallback cb);
+
+// Splits a "*.rs; *.txt" style list and calls `cb` once per pattern (`*` and `*.*` alone are dropped).
+//
+// # Safety
+// `(s, len)` must be readable UTF-8 or `(NULL, 0)`; `cb` must not keep the bytes.
+LWStatus lw_grep_parse_patterns(const uint8_t *s,
+                                size_t len,
+                                void *ctx,
+                                LWBytesCallback cb);
+
+// Prepares a search. On a bad pattern returns `LW_STATUS_INVALID_ARGUMENT` with PCRE2's message
+// and `*error_offset`.
+//
+// # Safety
+// `options` and everything it points to must be readable; `pattern` must point to `len` bytes of
+// UTF-8; `out` and `error_offset` writable (`error_offset` may be NULL).
+LWStatus lw_grep_new(const struct LWGrepOptions *options,
+                     const uint8_t *pattern,
+                     size_t len,
+                     struct LWGrep **out,
+                     size_t *error_offset);
+
+// # Safety
+// `g` must come from this library and not be used afterwards (NULL is allowed).
+void lw_grep_free(struct LWGrep *g);
+
+// Runs the search to the end, blocking (call it from a background thread). Workers search the
+// files; `on_hits` (one file at a time, in no particular file order), `on_progress` and
+// `on_error` (one message each, after the search) are called on this thread.
+// Run each search once.
+//
+// # Safety
+// `g` must be a live search not used elsewhere during the call; `cancel` a live token or NULL;
+// callbacks must not keep the pointers they receive; `summary` writable or NULL.
+LWStatus lw_grep_run(const struct LWGrep *g,
+                     const struct LWCancel *cancel,
+                     void *ctx,
+                     LWGrepProgressCallback on_progress,
+                     LWGrepHitsCallback on_hits,
+                     LWBytesCallback on_error,
+                     struct LWGrepSummary *summary);
 
 // Loads a file into a new table (decoded to UTF-8, line endings normalised to LF, BOM removed).
 // `path` is `path_len` bytes, not NUL-terminated (UTF-8 on Windows). `encoding` is `LW_ENCODING_DETECT` or a forced encoding.

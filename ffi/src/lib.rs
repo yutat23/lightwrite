@@ -16,12 +16,14 @@ use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
+mod grep;
 mod io;
 mod model;
 mod search;
 mod syntax;
 mod table;
 
+pub use grep::*;
 pub use io::*;
 pub use model::*;
 pub use search::*;

@@ -1148,6 +1148,100 @@ func runSyntaxChecks(seed: UInt64) {
     }
 }
 
+// MARK: - Grep
+
+func runGrepChecks(seed: UInt64) {
+    var rng = SplitMix64(seed: seed ^ 0x6E_E9_0000)
+    let fm = FileManager.default
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lw-diff-grep-\(seed)-\(getpid())")
+    try? fm.removeItem(at: dir)
+    defer { try? fm.removeItem(at: dir) }
+    let folders = ["", "sub", "sub/deep", ".hidden", "node_modules", "pkg.app", "日本"]
+    for f in folders { try! fm.createDirectory(at: dir.appendingPathComponent(f), withIntermediateDirectories: true) }
+
+    let jaTokens = ["あ", "い", "カナ", "日本語", "漢", "字", "needle", "Needle", "日本", " ", "\n", "a", "foo_bar", "123"]
+    let latinTokens = ["Café", "needle", "NEEDLE", "a", " ", "\n", "x1", "über"]
+    let anyTokens = jaTokens + latinTokens + ["😀", "𠮷", "e\u{0301}", "\t", "needle needle"]
+    let names = ["a.txt", "b.md", "c.swift", ".dot.txt", "d.TXT", "e.o", "f"]
+    var count = 0
+    for f in folders {
+        for name in names where rng.nextInt(3) != 0 {
+            let enc = rng.pick(LightWriteCoreSwift.TextEncoding.allCases)
+            let pool: [String]
+            switch enc {
+            case .utf8, .utf16LE, .utf16BE: pool = anyTokens
+            case .windows1252: pool = latinTokens
+            default: pool = jaTokens
+            }
+            let text = (0..<rng.nextInt(80)).map { _ in rng.pick(pool) }.joined()
+            let ending = rng.pick(LightWriteCoreSwift.LineEnding.allCases)
+            let bom = enc.supportsBOM && rng.nextBool()
+            var bytes = try! LightWriteCoreSwift.TextWriter.data(RefTable(string: text), encoding: enc, bom: bom, lineEnding: ending)
+            if rng.nextInt(10) == 0 { bytes.insert(0, at: min(bytes.count, rng.nextInt(16))) }  // binary
+            try! Data(bytes).write(to: dir.appendingPathComponent(f).appendingPathComponent(name))
+            count += 1
+        }
+    }
+
+    let patterns: [(String, LightWriteCore.SearchOptions)] = [
+        ("needle", .init()), ("needle", .init(caseSensitive: true)), ("needle", .init(wholeWord: true)),
+        ("日本", .init()), ("(?i)café|über", .init(regex: true)), ("^a", .init(regex: true)), ("\\d+", .init(regex: true)),
+        ("x*", .init(regex: true)), ("e\u{0301}", .init()), ("(", .init()),
+    ]
+    let fileSets: [[String]] = [[], ["*.txt"], ["*.md", "*.TXT"], ["?.swift"]]
+    let excludeSets: [[String]] = [LightWriteCoreSwift.GrepOptions.defaultExcludes, [], ["sub", "*.md"]]
+    for round in 0..<6 {
+        let (pattern, so) = rng.pick(patterns)
+        let files = rng.pick(fileSets), excludes = rng.pick(excludeSets)
+        let recursive = rng.nextInt(4) != 0, hidden = rng.nextBool()
+        let encoding: LightWriteCoreSwift.TextEncoding? = rng.nextInt(5) == 0 ? rng.pick([.utf8, .shiftJIS]) : nil
+        let op = "grep round \(round): \(pattern) \(so) files=\(files) excludes=\(excludes.count) recursive=\(recursive) hidden=\(hidden) encoding=\(encoding.map { "\($0)" } ?? "auto")"
+
+        var no = LightWriteCore.GrepOptions(folder: dir, filePatterns: files, excludePatterns: excludes, recursive: recursive,
+                                            search: so, encoding: encoding.map { LightWriteCore.TextEncoding(rawValue: $0.rawValue)! })
+        no.includeHidden = hidden
+        var ro = LightWriteCoreSwift.GrepOptions(folder: dir, filePatterns: files, excludePatterns: excludes, recursive: recursive,
+                                                 search: .init(regex: so.regex, caseSensitive: so.caseSensitive, wholeWord: so.wholeWord),
+                                                 encoding: encoding)
+        ro.includeHidden = hidden
+        let root = dir.resolvingSymlinksInPath().path + "/"
+        func rel(_ u: URL) -> String { String(u.resolvingSymlinksInPath().path.dropFirst(root.count)) }
+        // Known difference: in a line with invalid UTF-8 (shown as U+FFFD), Swift can count UTF-16
+        // positions inside a broken sequence differently, so only the line itself is compared.
+        func key(_ url: URL, _ line: Int, _ column: Int, _ matches: [Range<Int>], _ text: String) -> String {
+            text.contains("\u{FFFD}") ? "\(rel(url)):\(line) (invalid UTF-8) \(String(reflecting: text))"
+                : "\(rel(url)):\(line):\(column) \(matches) \(String(reflecting: text))"
+        }
+        let lock = NSLock()
+        var newHits: [String] = [], refHits: [String] = []
+        let ns: LightWriteCore.GrepSummary, rs: LightWriteCoreSwift.GrepSummary
+        do {
+            let ng = try LightWriteCore.GrepSearch(options: no, pattern: pattern)
+            let rg = try LightWriteCoreSwift.GrepSearch(options: ro, pattern: pattern)
+            ns = ng.run(cancel: LightWriteCore.CancelToken()) { h in
+                lock.withLock { newHits += h.map { key($0.url, $0.line, $0.column, $0.matches, $0.text) } }
+            }
+            rs = rg.run(cancel: LightWriteCoreSwift.CancelToken()) { h in
+                lock.withLock { refHits += h.map { key($0.url, $0.line, $0.column, $0.matches, $0.text) } }
+            }
+        } catch {
+            fail(seed: seed, step: round, op: op, check: "GrepSearch(pattern:)", newVal: error, refVal: "")
+        }
+        newHits.sort()
+        refHits.sort()
+        if newHits != refHits {
+            let i = zip(newHits, refHits).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? min(newHits.count, refHits.count)
+            fail(seed: seed, step: round, op: op, check: "hit \(i) of \(newHits.count)/\(refHits.count)",
+                 newVal: i < newHits.count ? newHits[i] : "<none>", refVal: i < refHits.count ? refHits[i] : "<none>")
+        }
+        assertMatch([ns.filesSearched, ns.filesMatched, ns.hits, ns.skippedBinary],
+                     [rs.filesSearched, rs.filesMatched, rs.hits, rs.skippedBinary], seed: seed, step: round, op: op,
+                     check: "summary (searched, matched, hits, binary) of \(count) files")
+        assertMatch([ns.truncated, ns.cancelled] + [ns.errors.isEmpty], [rs.truncated, rs.cancelled] + [rs.errors.isEmpty],
+                     seed: seed, step: round, op: op, check: "summary flags")
+    }
+}
+
 // MARK: - CLI Entrypoint
 
 struct Config {
@@ -1214,6 +1308,7 @@ runStaticChecks()
 for offset in 0..<config.seedCount {
     runSeed(seed: config.startSeed &+ UInt64(offset), steps: config.steps)
     runSyntaxChecks(seed: config.startSeed &+ UInt64(offset))
+    if offset % 10 == 0 { runGrepChecks(seed: config.startSeed &+ UInt64(offset)) }
 }
 
 print("\(config.seedCount) seeds, \(config.steps) steps, ALL MATCH")
