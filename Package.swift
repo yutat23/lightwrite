@@ -36,6 +36,13 @@ let package = Package(
             dependencies: ["CPCRE2"],
             linkerSettings: [.linkedLibrary("iconv")]
         ),
+        // The original Swift core, frozen: the reference for differential tests, benchmarks and
+        // fixture generators while LightWriteCore moves onto the Rust core (docs/WINDOWS-PORT.md, stage 3).
+        .target(
+            name: "LightWriteCoreSwift",
+            dependencies: ["CPCRE2"],
+            linkerSettings: [.linkedLibrary("iconv")]
+        ),
         .executableTarget(
             name: "LightWrite",
             dependencies: ["LightWriteCore"]
@@ -56,12 +63,12 @@ let package = Package(
         ),
         .executableTarget(
             name: "LightWriteFFICheck",
-            dependencies: ["LightWriteCore", "CLightWriteFFI"],
+            dependencies: ["LightWriteCoreSwift", "CLightWriteFFI"],
             path: "Tests/LightWriteFFICheck"
         ),
         .executableTarget(
             name: "SyntaxFixtures",
-            dependencies: ["LightWriteCore"],
+            dependencies: ["LightWriteCoreSwift"],
             path: "Tests/SyntaxFixtures"
         ),
         .executableTarget(
@@ -69,9 +76,16 @@ let package = Package(
             dependencies: ["LightWriteCore"],
             path: "Tests/LightWriteBench"
         ),
+        // Same source as LightWriteBench (a symlink), built against the frozen Swift core.
+        .executableTarget(
+            name: "LightWriteBenchSwift",
+            dependencies: ["LightWriteCoreSwift"],
+            path: "Tests/LightWriteBenchSwift",
+            swiftSettings: [.define("SWIFT_CORE")]
+        ),
         .executableTarget(
             name: "LayoutFixtures",
-            dependencies: ["LightWriteCore"],
+            dependencies: ["LightWriteCoreSwift"],
             path: "Tests/LayoutFixtures"
         ),
     ]

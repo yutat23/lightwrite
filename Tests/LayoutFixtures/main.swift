@@ -1,5 +1,5 @@
 import Foundation
-import LightWriteCore
+import LightWriteCoreSwift
 
 /// Deterministic SplitMix64 PRNG for reproducible layout parity fixtures.
 struct SplitMix64 {

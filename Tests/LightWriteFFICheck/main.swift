@@ -1,6 +1,6 @@
 import CLightWriteFFI
 import Foundation
-import LightWriteCore
+import LightWriteCoreSwift
 
 // Loads files with both the Swift core and the Rust core (through the C ABI) and compares the results.
 // With no arguments it checks a set of generated edge-case files; with paths it checks those files

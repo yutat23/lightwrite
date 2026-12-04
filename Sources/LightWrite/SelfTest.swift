@@ -300,6 +300,18 @@ enum SelfTest {
             }
             frames.sort()
             print(String(format: "scroll frame: median %.2f ms, p95 %.2f ms, max %.2f ms", frames[60], frames[114], frames[119]))
+            // Cold: no cached rows or line layouts, so every frame lays out and shapes its lines again.
+            frames.removeAll()
+            for _ in 0..<120 {
+                let s = Date()
+                ed.rowCache.removeAll()
+                ed.layout.clearCache()
+                ed.scrollRows(7)
+                ed.display()
+                frames.append(Date().timeIntervalSince(s) * 1000)
+            }
+            frames.sort()
+            print(String(format: "cold scroll frame: median %.2f ms, p95 %.2f ms, max %.2f ms", frames[60], frames[114], frames[119]))
             var keys: [Double] = []
             for _ in 0..<50 {
                 let s = Date()

@@ -3,7 +3,7 @@
 // reads core/tests/fixtures/syntax-corpus.txt and writes core/data/languages.json and
 // core/tests/fixtures/syntax.json.
 import Foundation
-import LightWriteCore
+import LightWriteCoreSwift
 
 let args = CommandLine.arguments
 guard args.count == 2 else {

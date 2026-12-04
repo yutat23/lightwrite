@@ -361,6 +361,90 @@ Windows のクラウド専用ファイル、長い行での二乗時間、ハイ
 レビュー(GPT-6.2-Sol)を受けて直した点: 上記の状態値と 256 個超のスパン、64 KiB の上限、拡張子の解析を Foundation に合わせた
 (`..md` や空白を含むものは拡張子なし)、大小無視の言語でキーワードを引くたびの文字列確保、行末の状態も Swift と比べる。
 
+## 段階 3: Mac アプリを Rust コアで動かす
+
+方針は Neon と GPT-6.2-Sol に相談して決めた(2026-12-04)。
+
+### 進め方
+
+- Swift のモジュール名 `LightWriteCore` と公開型の名前はそのまま残し、中身を `CLightWriteFFI` の薄いラッパーに置き換える(アプリ側の変更を減らす)。
+  実行時の切り替えはしない(描画のホットパスに間接呼び出しが入り、性能比較も歪むため)。
+- 旧 Swift 実装は `LightWriteCoreSwift` に移し、差分テスト・ベンチ・固定データ生成(`SyntaxFixtures` / `LayoutFixtures` / `LightWriteFFICheck`)だけが使う。
+  Swift 内部に触る白箱テスト(`@testable`)もそちらへ移す。公開 API のテスト(`LightWriteTests`)は Rust 版に対して毎段階で走らせる。
+- 段階ごとに: SelfTest(`scripts/bundle.sh` → `LIGHTWRITE_SELFTEST=1 build/LightWrite.app/Contents/MacOS/LightWrite`)、`swift run LightWriteTests`、
+  `cargo test`、ヘッダ検査を通してからコミットする。
+
+### 境界の決まり
+
+- 不透明ハンドル 1 つに Swift の final class 1 つ(`deinit` で解放)。ハンドルは `withExtendedLifetime` 越しにだけ渡す(ARC の早期解放対策)。
+- `PieceTable` は不変の `LWTable`(Rust の `PieceTable` の複製、`Send + Sync`)を包む値型。長さ・改行数・UTF-16 長は作成時に Swift 側へ持つ。
+  `TextModel.table` は Swift 側で変更のたびに捨て、次に読まれたときだけ複製し直す(毎回 FFI で世代を確かめない)。
+  古い `PieceTable` を持ち続けても読める(今の値型の意味と同じ)。
+- 編集: 挿入後の範囲は今どおり Swift で計算し、`selectionsAfter` も Swift で評価してから、編集と結果の選択範囲をまとめて Rust に渡す
+  (アプリの `selectionsAfter` はどれもモデルを読まないので順序を入れ替えて問題ない)。Rust は範囲外・重なり・UTF-8 の途中・不正な UTF-8 を
+  panic でなくエラーで返す。`selectionsAfter` なし(NULL)と空の結果は区別する。何も変えない編集は今どおり何もしない。
+- バイト列は Swift が確保したバッファに Rust が書く(`bytes(in:)` / `string(in:)` は 1 回のコピー)。行の範囲は 1 回の呼び出しで両端を返す。
+  `TextSnapshot` のバイト列だけはハンドルの寿命の間貸す。それ以外は同期コールバックの間だけ貸す。
+- 長さ 0 のスライスは NULL で来うるので、FFI 側で `(NULL, 0)` を空として扱う共通関数を通す。負の `Int` は Swift 側で弾く。
+- すべての入口で `catch_unwind`。Swift のコールバックは投げない形(結果コードで返す)。コールバック中の同じハンドルへの再入は FFI 側で検出してエラーにする。
+- Grep の結果は呼び出したスレッドでだけコールバックする(ワーカーは有界チャネルに送り、呼び出し側が取り出す)。1 ファイル分をまとめて渡す。
+- 構文トークンは 1 行分を 1 回のコールバックで渡す。描画の 1 行分の文字送り(今の `CellWalker.step` を 1 文字ずつ呼ぶ処理)は、
+  1 行(表示行)を 1 回の呼び出しで配列に書き出す API にする。ミニマップは Swift 側の小さな ASCII/全角判定を残してよい。
+- 文字幅(Mac): Rust の `CellWidthTable` に無いスカラーだけ、Swift のコールバックで CoreText 実測する(1 スカラーにつき最初の 1 回だけ、メインスレッド)。
+  時間制限つきの折り返し計測と相性がよく、行を 2 回なめずに済む。Windows 用のまとめて集める API(`MissingScalarCollector`)は残す。
+  あわせてコアを直す: 未登録だったスカラーの登録では幅表のリビジョンを上げない(既存の値の上書き・`clear_measured`・推定値を返した後の登録のときだけ上げる)。
+  今のままだと新しい漢字に出会うたびに `RowIndex` が全部計り直しになる。
+- ヘッダは cbindgen で生成してコミットし(バージョン固定)、検査スクリプトで生成し直した結果と一致するか確かめる。SwiftPM は `.a` の更新を追わないので、
+  `build-core.sh` は静的ライブラリが変わったら `Sources/CLightWriteFFI/shim.c` に触れて再リンクさせる。
+
+### 順番
+
+| 段 | 内容 |
+|---|---|
+| 3a | 土台: `LightWriteCoreSwift` への分離、ベンチ(`LightWriteBench`)を両実装に対して書き基準値を取る、cbindgen とヘッダ検査、ハンドルの共通部品 |
+| 3b1 | `PieceTable` / `TextModel` / `TextNavigation` と、ランダム編集列の差分テスト |
+| 3b2 | 読み込み・保存・文字コード(iconv のリンクをやめる) |
+| 3c | 検索(`Regex` / `Matcher` / `TextSnapshot` / `TextSearch` / `ReplacementTemplate` / `CancelToken`)。置換結果は `PieceTable` で返す |
+| 3d | 構文ハイライト(言語の登録表は FFI 側に 1 つ) |
+| 3e | Grep |
+| 3f0 | コアの修正: 幅表のリビジョン(上記) |
+| 3f1 | 文字幅・`LineLayout`・`CellWalker`(1 行分をまとめて書き出す API) |
+| 3f2 | `EditorLayout` の行索引を `RowIndex` に |
+| 3g | Swift コアの削除 |
+| 3h | PCRE2 を Rust の静的ライブラリ側だけに(SwiftPM の `CPCRE2` を外す) |
+
+### 3a: 土台(2026-12-04)
+
+- `Sources/LightWriteCoreSwift`: 旧 Swift コアの凍結コピー。`LightWriteFFICheck` / `SyntaxFixtures` / `LayoutFixtures` はこちらを使う。
+- ヘッダ: `scripts/gen-header.sh`(cbindgen 0.29.4、`ffi/cbindgen.toml`)。`--check` で差分検査。`build-core.sh` が毎回生成し直し、
+  静的ライブラリが変わったら `shim.c` に触れて SwiftPM に再リンクさせる。
+- ベンチ: `Tests/LightWriteBench`(`LightWriteCore` 版)と `LightWriteBenchSwift`(同じソースへのリンク、`LightWriteCoreSwift` 版)。
+  `swift run -c release LightWriteBench[Swift] [--quick] [--filter 名前]`。データは一時ディレクトリに作って再利用する。
+  アプリ全体の計測は SelfTest のベンチ(`LIGHTWRITE_SELFTEST=1 LIGHTWRITE_BENCH_FILE=… [LIGHTWRITE_BENCH_WRAP=1]`)。
+  行の描画結果とレイアウトのキャッシュを毎フレーム捨てる「cold scroll」を足した。
+
+基準値(Swift コア、M 系 Mac、release、中央値):
+
+| 項目 | ms |
+|---|---|
+| 読み込み 95MB ASCII LF / CRLF | 81 / 216 |
+| 読み込み 24MB Shift_JIS CRLF | 527 |
+| 保存 95MB UTF-8 LF / CRLF、24MB 相当 Shift_JIS | 28 / 61 / 179 |
+| 20 万行をランダムに: 範囲 + バイト列 | 910 |
+| 2 万回 `line(at:)` + UTF-16 往復 | 676 |
+| 60 行 × 2000 フレームの `string(in:)` | 520 |
+| 1 万字入力(毎回 `table` を読む) | 6.3 |
+| 1 万か所の編集 + 全部 Undo | 1202 |
+| 500 カーソル × 200 打鍵 | 126 |
+| 編集後のスナップショット(95MB) | 21 |
+| 正規表現で全件検索 / 全置換 | 106 / 133 |
+| 構文: 状態 + トークン(14 万行) | 818 |
+| `LineLayout` 日本語 2 万行(折り返し) / `CellWalker` | 28 / 22 |
+| `LineLayout` 1 MiB の 1 行 | 7.1 |
+
+アプリ(95MB ASCII、折り返しなし / あり): 開いて初回描画 0.23 s、スクロール中央値 1.05 / 0.82 ms、cold 1.75 / 1.28 ms、
+入力 + 描画 1.24 / 10.1 ms、折り返し計測 0.82 s。日本語 23MB: スクロール 1.11 ms、cold 1.83 ms、入力 1.42 / 2.59 ms、折り返し計測 0.17 s。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |
