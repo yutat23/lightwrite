@@ -886,7 +886,28 @@ IME(IMM32)の処理を `win/src/ime.rs` にまとめた。
 - 4c のレビューのうち直したもの: マウスや矩形での選択でステータスバーを更新、矩形の大きさを表示、読み込みで古い矩形とドラッグを解除。
 - Mac 版との違い: Mac は不可視文字の設定が既定値と同じときタブなどの印を描かない(`settings.invisibles != InvisibleSettings()` の判定)。
   Windows はどれかが有効なら描く。
-- 残り: 矩形が最も長い行より右にあるときの横スクロールの範囲(4i)。
+- 残り: 矩形が最も長い行より右にあるときの横スクロールの範囲(4i で対応済み)。
+
+### 4i の結果(途中、2026-12-05)
+
+- エクスプローラー連携(`win/src/shell.rs`): `lightwrite.exe --register` が `HKCU\Software\Classes` に書く(管理者権限なし)。
+  「プログラムから開く」(`Applications\lightwrite.exe` と `*\OpenWithList`)、ファイルの右クリック「LightWriteで開く」
+  (`*\shell\LightWrite.Open`、15 件の制限を外す `MultiSelectModel=Player`)、フォルダーとフォルダーの背景の「LightWriteでGrep」
+  (`--grep "%1"` / `"%V"`)。`--unregister` は自分の書いたキーだけを消す。どちらも結果をメッセージで出す(`--quiet` で出さない)。
+  Windows 11 では「その他のオプションを確認」の中に出る(新しいメニューに出すにはパッケージ化した `IExplorerCommand` が要る)。
+  実行ファイルを動かしたら登録し直す。自動テストは専用のキーの下で登録と解除を往復する。
+- マニフェスト(`win/res/lightwrite.manifest`、`build.rs` がリンカーに渡す): コモンコントロール 6、モニターごとの DPI(V2)、
+  長いパス、`asInvoker`。アイコンは Mac の `AppIcon.icns` から作った `win/res/lightwrite.ico`(`scripts/make-windows-icon.sh`)を、
+  `build.rs` が .res に組んでリンクする(リソースコンパイラーは使わない)。ウィンドウとエクスプローラーに出る。
+- 配布: `scripts/package-windows.ps1` が `build\LightWrite-1.0-windows-arm64.zip` と `-x64.zip` を作る(実行ファイルと README.txt)。
+  C ランタイムは静的にリンクする(Visual C++ 再頒布可能パッケージが要らない。依存はシステムの DLL だけ)。
+  VM の Rust には x64 のターゲットがないため、今は ARM64 だけ。x64 は `x86_64-pc-windows-msvc` を入れた環境で作る。
+- テキストのドラッグ & ドロップ(`win/src/dnd.rs`、OLE): 選択範囲を押してドラッグすると移動(Ctrl でコピー)。同じ文書の中の移動は
+  1 回の編集(1 回で取り消せる)。ほかのウィンドウやほかのアプリへも渡せ、移動なら元から消す(その間に文書が変わっていたら消さない)。
+  ほかのアプリからのテキストのドロップは、落とした位置に入れて選択する。ドラッグ中は落とす位置にキャレットを出し、上端・下端で
+  スクロールする。ファイルのドロップは開く。選択の上を押してそのまま離すとそこにキャレットを置く。`OleInitialize` にした。
+- 矩形が最も長い行より右にあるときも、横スクロールの範囲を矩形の右端まで広げ、動く角が見えるようにスクロールする。
+- 自動テストは 523 項目。
 
 ### 検証
 
