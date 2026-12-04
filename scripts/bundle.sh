@@ -15,6 +15,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/LightWrite" "$APP/Contents/MacOS/LightWrite"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/editor/data/themes.json" "$APP/Contents/Resources/themes.json"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 codesign --force --sign - "$APP"
