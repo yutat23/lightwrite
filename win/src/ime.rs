@@ -45,7 +45,7 @@ impl View {
         if let Some(r) = result {
             self.set_comp(None);
             if !r.is_empty() {
-                self.insert_text(&String::from_utf16_lossy(&r), EditKind::Typing);
+                self.type_text(&String::from_utf16_lossy(&r));
             }
         }
         match update {
@@ -113,7 +113,7 @@ impl View {
         let m = self.m();
         let s = self.scale();
         let y = TOP_INSET + (row as f64 - self.scroll_row as f64) as f32 * m.line_height - self.scroll_sub;
-        let x = self.origin_x() + x as f32 * m.cell;
+        let x = (self.origin_x() + x * m.cell as f64) as f32;
         // A caret scrolled out of view keeps the IME windows at the nearest edge of the text.
         let (w, h) = self.client_size();
         let x = x.clamp(self.gutter_width(), w.max(self.gutter_width()));
@@ -133,7 +133,7 @@ impl View {
     /// Composition marks on row `sub`: the target-clause background (drawn before the text) or the
     /// clause underlines (`underlines`, drawn after it).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_comp_marks(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, e: &LineEntry, sub: usize, c: &Comp, x0: f32, y: f32, params: LayoutParams, underlines: bool) {
+    pub(crate) fn draw_comp_marks(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, e: &LineEntry, sub: usize, c: &Comp, x0: f64, y: f32, params: LayoutParams, underlines: bool) {
         let m = self.m();
         let lh = m.line_height;
         let walker = CellWalker::with_params(&e.bytes, params, |v| self.widths.cells(v));
@@ -152,7 +152,7 @@ impl View {
                 let start = e.layout.rows()[sub];
                 let c0 = walker.cell_at_byte(b0.max(rr.start), start);
                 let c1 = walker.cell_at_byte(b1.min(rr.end), start);
-                let (x_a, x_b) = (x0 + c0 as f32 * m.cell, x0 + c1 as f32 * m.cell);
+                let (x_a, x_b) = ((x0 + c0 as f64 * m.cell as f64) as f32, (x0 + c1 as f64 * m.cell as f64) as f32);
                 let target = a == ATTR_TARGET_CONVERTED as u8 || a == ATTR_TARGET_NOTCONVERTED as u8;
                 unsafe {
                     if !underlines {

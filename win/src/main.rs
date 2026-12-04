@@ -17,9 +17,13 @@ mod clipboard;
 #[cfg(windows)]
 mod commands;
 #[cfg(windows)]
+mod edit;
+#[cfg(windows)]
 mod frame;
 #[cfg(windows)]
 mod ime;
+#[cfg(windows)]
+mod mouse;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]

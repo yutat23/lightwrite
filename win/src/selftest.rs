@@ -7,6 +7,8 @@ use std::time::Instant;
 
 use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection};
+use lightwrite_editor::commands::ClipboardKind;
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::Ime::{ATTR_INPUT, ATTR_TARGET_CONVERTED};
@@ -119,6 +121,148 @@ fn ime_checks(v: &mut View, c: &mut Checks) {
     c.eq("rows come back", v.total_rows(), rows);
     v.set_wrap(false);
     finish_measuring(v);
+}
+
+/// Client pixel of a document offset (middle of its row).
+fn point_of(v: &mut View, offset: usize) -> (i32, i32) {
+    let (row, x) = v.visual_of(offset);
+    let m = v.m();
+    let s = v.scale();
+    let px = (v.origin_x() + x * m.cell as f64) as f32 + m.cell / 2.0;
+    let py = crate::view::TOP_INSET + (row as f64 - v.scroll_row as f64) as f32 * m.line_height - v.scroll_sub + m.line_height / 2.0;
+    ((px * s) as i32, (py * s) as i32)
+}
+
+fn send_mouse(view: HWND, msg: u32, flags: usize, (x, y): (i32, i32)) {
+    let l = ((y as u32 as usize & 0xFFFF) << 16) | (x as u32 as usize & 0xFFFF);
+    unsafe {
+        SendMessageW(view, msg, Some(WPARAM(flags)), Some(LPARAM(l as isize)));
+    }
+}
+
+fn set_text(v: &mut View, t: &str) {
+    v.command(Command::SelectAll);
+    v.insert_text(t, EditKind::Other);
+    v.model.break_undo_coalescing();
+}
+
+fn sel(v: &View) -> Vec<(usize, usize)> {
+    v.model.selections().iter().map(|s| (s.anchor, s.head)).collect()
+}
+
+/// Editing commands, cursors and rectangles (stage 4d).
+fn edit_checks(view: HWND, c: &mut Checks) {
+    view::with_view(view, |v| {
+        set_text(v, "b\na\nb\n");
+        v.set_caret(0, false);
+        v.command(Command::DuplicateLine);
+        c.eq("duplicate line", text(v), "b\nb\na\nb\n".to_string());
+        v.command(Command::DeleteLine);
+        c.eq("delete line", text(v), "b\na\nb\n".to_string());
+        v.set_caret(0, false);
+        v.command(Command::MoveLineDown);
+        c.eq("move line down", text(v), "a\nb\nb\n".to_string());
+        v.command(Command::RemoveDuplicateLines);
+        c.eq("remove duplicate lines", text(v), "a\nb\n".to_string());
+        set_text(v, "c  \nb\na\t\n");
+        v.command(Command::SelectAll);
+        v.command(Command::SortLines);
+        c.eq("sort lines", text(v), "a\t\nb\nc  \n".to_string());
+        v.command(Command::SelectAll);
+        v.command(Command::TrimTrailingWhitespace);
+        c.eq("trim trailing whitespace", text(v), "a\nb\nc\n".to_string());
+        v.command(Command::SelectAll);
+        v.command(Command::Indent);
+        c.eq("indent", text(v), "\ta\n\tb\n\tc\n".to_string());
+        v.command(Command::Outdent);
+        c.eq("outdent", text(v), "a\nb\nc\n".to_string());
+        set_text(v, "abc ＡＢ");
+        v.command(Command::SelectAll);
+        v.command(Command::Uppercase);
+        c.eq("uppercase", text(v), "ABC ＡＢ".to_string());
+        v.command(Command::ToHalfWidth);
+        c.eq("to half width", text(v), "ABC AB".to_string());
+        v.command(Command::Lowercase);
+        c.eq("lowercase", text(v), "abc ab".to_string());
+
+        // Enter keeps the indentation; Tab and Backspace.
+        set_text(v, "\tx");
+        v.set_caret(2, false);
+        v.key(VK_RETURN, false, false);
+        c.eq("auto indent", text(v), "\tx\n\t".to_string());
+        v.key(VK_BACK, true, false);
+        c.eq("ctrl+backspace", text(v), "\tx\n".to_string());
+
+        // Next match adds cursors; typing goes to all of them; Esc goes back to one.
+        set_text(v, "ab ab ab");
+        v.set_caret(0, false);
+        v.command(Command::AddNextMatch);
+        v.command(Command::AddNextMatch);
+        c.eq("add next match", sel(v), vec![(0, 2), (3, 5)]);
+        v.type_text("X");
+        c.eq("type at every cursor", text(v), "X X ab".to_string());
+        c.check("escape drops extra cursors", v.escape() && v.model.selections().len() == 1);
+
+        // Rectangle: Alt+Shift+arrows, typing in each row, rectangular copy.
+        set_text(v, "abcd\nefgh\nijkl");
+        v.set_caret(1, false);
+        v.extend_rect(1, 0);
+        v.extend_rect(1, 0);
+        v.extend_rect(0, 1);
+        c.eq("rectangle rows", v.model.selections().len(), 3);
+        let p = v.copy_payload();
+        c.eq("rectangular copy", (p.text.as_str(), p.kind), ("b\nf\nj", ClipboardKind::Rectangular));
+        v.type_text("_");
+        c.eq("typing in a rectangle", text(v), "a_cd\ne_gh\ni_kl".to_string());
+        c.check("escape leaves the rectangle", v.escape() && v.rect.is_none());
+
+        // Copy without a selection takes the line.
+        set_text(v, "one\ntwo\n");
+        v.set_caret(5, false);
+        let p = v.copy_payload();
+        c.eq("line copy", (p.text.as_str(), p.kind), ("two\n", ClipboardKind::FullLine));
+    });
+
+    // Whole-line paste goes above the caret's line (through the clipboard and its marker).
+    view::command(view, Command::Copy);
+    view::with_view(view, |v| v.set_caret(0, false));
+    view::command(view, Command::Paste);
+    view::with_view(view, |v| c.eq("line paste", text(v), "two\none\ntwo\n".to_string()));
+
+    // Mouse: double click selects a word, a click right after it the line, the line numbers a
+    // line; Ctrl+click adds a cursor.
+    let (pt_word, pt_line2, gutter) = view::with_view(view, |v| {
+        set_text(v, "alpha beta\ngamma");
+        v.scroll_row = 0;
+        v.scroll_x = 0.0;
+        let p = point_of(v, 7);
+        let q = point_of(v, 13);
+        (p, q, (2, q.1))
+    })
+    .unwrap();
+    send_mouse(view, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, pt_word);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_word);
+    view::with_view(view, |v| c.eq("click", sel(v), vec![(7, 7)]));
+    send_mouse(view, WM_LBUTTONDBLCLK, MK_LBUTTON.0 as usize, pt_word);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_word);
+    view::with_view(view, |v| c.eq("double click", sel(v), vec![(6, 10)]));
+    send_mouse(view, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, pt_word);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_word);
+    view::with_view(view, |v| c.eq("triple click", sel(v), vec![(0, 11)]));
+    send_mouse(view, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, gutter);
+    send_mouse(view, WM_LBUTTONUP, 0, gutter);
+    view::with_view(view, |v| c.eq("line number click", sel(v), vec![(11, 16)]));
+    send_mouse(view, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, pt_word);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_word);
+    send_mouse(view, WM_LBUTTONDOWN, (MK_LBUTTON.0 | MK_CONTROL.0) as usize, pt_line2);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_line2);
+    view::with_view(view, |v| c.eq("ctrl+click", sel(v), vec![(7, 7), (13, 13)]));
+    // Shift+click extends.
+    send_mouse(view, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, pt_word);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_word);
+    send_mouse(view, WM_LBUTTONDOWN, (MK_LBUTTON.0 | MK_SHIFT.0) as usize, pt_line2);
+    send_mouse(view, WM_LBUTTONUP, 0, pt_line2);
+    view::with_view(view, |v| c.eq("shift+click", sel(v), vec![(7, 13)]));
 }
 
 pub fn start() -> Result<()> {
@@ -238,6 +382,8 @@ pub fn start() -> Result<()> {
     if clipboard::set_text(view, "x\ny") {
         c.eq("clipboard round trip", clipboard::get_text(view), Some("x\ny".to_string()));
     }
+
+    edit_checks(view, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });

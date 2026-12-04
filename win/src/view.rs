@@ -16,6 +16,7 @@ use lightwrite_core::model::{EditKind, Selection, TextChange, TextEdit, TextMode
 use lightwrite_core::nav::TextNavigation;
 use lightwrite_core::PieceTable;
 use lightwrite_editor::layout::{EditorLayout, LineEntry, Widths};
+use lightwrite_editor::rect::RectSelection;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -24,7 +25,6 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_SHIFT};
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -34,16 +34,18 @@ use windows_numerics::Vector2;
 use crate::app;
 use crate::clipboard;
 use crate::commands::Command;
+use crate::edit::beep;
 use crate::frame;
+use crate::mouse::{self, MouseState};
 use crate::ime::{self, complete_composition, has_comp, update_ime_windows, Comp};
 use crate::render::{DrawCtx, RowText};
 use crate::text::{self, Fonts, Metrics, CELLS_PER_HALF};
-use crate::util::{color, hi, lo, log, rect, set_state, take_state, with_state};
+use crate::util::{color, log, rect, set_state, take_state, with_state};
 
 const CLASS: PCWSTR = w!("LightWriteView");
 pub(crate) const TOP_INSET: f32 = 4.0;
 const TEXT_INSET: f32 = 8.0;
-const TAB_WIDTH: usize = 4;
+pub(crate) const TAB_WIDTH: usize = 4;
 const TIMER_MEASURE: usize = 2;
 const DEFAULT_FONT_SIZE: f32 = 15.0;
 
@@ -92,12 +94,17 @@ pub struct View {
     /// First visible row and the pixels (DIPs) of it scrolled above the top.
     pub(crate) scroll_row: usize,
     pub(crate) scroll_sub: f32,
-    pub(crate) scroll_x: f32,
+    /// Horizontal scroll in DIPs (f64: a 1 GB line is billions of DIPs wide).
+    pub(crate) scroll_x: f64,
     /// Column (cells from the row start) kept by vertical moves.
     pub(crate) goal_x: Option<f64>,
     pub(crate) comp: Option<Comp>,
+    /// Rectangular selection (its rows are also the model's selections).
+    pub(crate) rect: Option<RectSelection>,
+    /// Line comment of the document's language (set with syntax highlighting, 4g).
+    pub(crate) comment_prefix: Option<String>,
     pub(crate) high_surrogate: Option<u16>,
-    pub(crate) dragging: bool,
+    pub(crate) mouse: MouseState,
     pub(crate) measuring: bool,
     // Work left for after the state is released (it sends messages).
     pub(crate) title_changed: bool,
@@ -167,26 +174,27 @@ pub fn command(view: HWND, cmd: Command) {
         // The clipboard can send messages (delayed rendering by its owner): the state is not
         // borrowed while it is open, and the selection is checked again afterwards.
         Command::Copy | Command::Cut => {
-            let Some((text, sels, state)) =
-                with_state(view, |v: &mut View| (v.selected_text(), v.model.selections().to_vec(), v.model.state_id()))
-            else {
+            let Some((payload, sels, rect, state)) = with_state(view, |v: &mut View| {
+                (v.copy_payload(), v.model.selections().to_vec(), v.rect, v.model.state_id())
+            }) else {
                 return;
             };
             // CF_UNICODETEXT ends at a NUL: cutting such text would lose the rest.
-            if text.is_empty() || (cmd == Command::Cut && text.contains('\0')) {
+            if payload.text.is_empty() || (cmd == Command::Cut && payload.text.contains('\0')) {
+                beep();
                 return;
             }
-            if clipboard::set_text(view, &text) && cmd == Command::Cut {
+            if clipboard::set_payload(view, &payload) && cmd == Command::Cut {
                 with_state(view, |v: &mut View| {
-                    if v.model.state_id() == state && v.model.selections() == sels.as_slice() {
-                        v.insert_text("", EditKind::Other);
+                    if v.model.state_id() == state && v.model.selections() == sels.as_slice() && v.rect == rect {
+                        v.cut_selection();
                     }
                 });
             }
         }
         Command::Paste => {
-            if let Some(text) = clipboard::get_text(view) {
-                with_state(view, |v: &mut View| v.insert_text(&text, EditKind::Other));
+            if let Some((text, kind)) = clipboard::get_payload(view) {
+                with_state(view, |v: &mut View| v.paste_payload(&text, kind));
             }
         }
         _ => {
@@ -274,8 +282,10 @@ impl View {
             scroll_x: 0.0,
             goal_x: None,
             comp: None,
+            rect: None,
+            comment_prefix: None,
             high_surrogate: None,
-            dragging: false,
+            mouse: MouseState::default(),
             measuring: false,
             title_changed: true,
             scrollbars_changed: true,
@@ -311,8 +321,9 @@ impl View {
         (digits * m.half + m.half * 2.2).ceil()
     }
 
-    pub(crate) fn origin_x(&self) -> f32 {
-        self.gutter_width() + TEXT_INSET - self.scroll_x
+    /// x of cell 0 of an unwrapped line, in DIPs (far left of the window when scrolled).
+    pub(crate) fn origin_x(&self) -> f64 {
+        (self.gutter_width() + TEXT_INSET) as f64 - self.scroll_x
     }
 
     pub(crate) fn text_width(&self) -> f32 {
@@ -335,7 +346,10 @@ impl View {
     /// Lays out again after a change of parameters (window width while wrapping, fonts).
     pub(crate) fn reconfigure(&mut self, widths_changed: bool) {
         let params = self.params();
+        // Keep the text at the top in view: its row changes when lines rewrap.
+        let top = self.offset_at(self.scroll_row, 0.0);
         self.layout.configure(params, widths_changed, self.model.table(), &self.widths);
+        self.scroll_row = self.visual_of(top).0.min(self.max_top_row());
         self.schedule_measure();
         self.scrollbars_changed = true;
         self.invalidate();
@@ -406,6 +420,14 @@ impl View {
         table.line_start(pos.line) + rel.min(table.line_range(pos.line).len())
     }
 
+    /// Visual positions of the cursors on lines `first..=last`.
+    pub(crate) fn visible_carets(&mut self, first: usize, last: usize) -> Vec<(usize, f64)> {
+        let table = self.model.table();
+        let (lo, hi) = (table.line_start(first), table.line_end(last));
+        let heads: Vec<usize> = self.model.selections().iter().map(|s| s.head).filter(|&h| h >= lo && h <= hi).collect();
+        heads.into_iter().map(|h| self.visual_of(h)).collect()
+    }
+
     pub(crate) fn head(&self) -> usize {
         self.model.selections().last().map_or(0, |s| s.head)
     }
@@ -425,8 +447,17 @@ impl View {
         self.invalidate();
     }
 
-    pub(crate) fn scroll_x_by(&mut self, dx: f32) {
-        self.scroll_x = (self.scroll_x + dx).max(0.0);
+    /// Widest scroll: the widest line seen so far, past the right edge by a few characters.
+    pub(crate) fn max_scroll_x(&self) -> f64 {
+        if self.wrap {
+            return 0.0;
+        }
+        let m = self.m();
+        (self.layout.max_cells() as f64 * m.cell as f64 + m.half as f64 * 8.0 - self.text_width() as f64).max(0.0)
+    }
+
+    pub(crate) fn scroll_x_by(&mut self, dx: f64) {
+        self.scroll_x = (self.scroll_x + dx).clamp(0.0, self.max_scroll_x().max(self.scroll_x));
         self.scrollbars_changed = true;
         self.invalidate();
     }
@@ -443,18 +474,24 @@ impl View {
         }
         if !self.wrap {
             let m = self.m();
-            let px = x as f32 * m.cell;
-            let w = self.text_width();
+            let px = x * m.cell as f64;
+            let w = self.text_width() as f64;
+            let margin = m.half as f64 * 8.0;
             if px < self.scroll_x {
-                self.scroll_x = (px - m.half * 8.0).max(0.0);
+                self.scroll_x = (px - margin).max(0.0);
             } else if px > self.scroll_x + w {
-                self.scroll_x = px - w + m.half * 8.0;
+                self.scroll_x = px - w + margin;
             }
         } else {
             self.scroll_x = 0.0;
         }
         self.scrollbars_changed = true;
         self.invalidate();
+    }
+
+    /// DIPs per horizontal scroll bar unit (the bar's range is 32-bit).
+    fn h_unit(&self) -> f64 {
+        ((self.max_scroll_x() + self.text_width() as f64) / 1.0e9).max(1.0)
     }
 
     pub(crate) fn scroll_infos(&self) -> (SCROLLINFO, SCROLLINFO) {
@@ -469,16 +506,16 @@ impl View {
             nPos: self.scroll_row.min(i32::MAX as usize) as i32,
             nTrackPos: 0,
         };
-        let m = self.m();
         let w = self.text_width();
-        let content = if self.wrap { 0.0 } else { self.layout.max_cells() as f32 * m.cell };
+        let unit = self.h_unit();
+        let page = w as f64;
         let horz = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
             nMin: 0,
-            nMax: (content + w) as i32,
-            nPage: w as u32,
-            nPos: self.scroll_x as i32,
+            nMax: ((self.max_scroll_x().max(self.scroll_x) + page) / unit) as i32,
+            nPage: (page / unit).max(1.0) as u32,
+            nPos: (self.scroll_x / unit) as i32,
             nTrackPos: 0,
         };
         (vert, horz)
@@ -503,7 +540,7 @@ impl View {
                     self.scroll_row = (si.nTrackPos.max(0) as usize).min(self.max_top_row());
                     self.scroll_sub = 0.0;
                 } else {
-                    self.scroll_x = si.nTrackPos.max(0) as f32;
+                    self.scroll_x = (si.nTrackPos.max(0) as f64 * self.h_unit()).min(self.max_scroll_x());
                 }
                 self.scrollbars_changed = true;
                 self.invalidate();
@@ -511,14 +548,14 @@ impl View {
             }
             SB_TOP if vertical => f64::MIN / 4.0,
             SB_BOTTOM if vertical => f64::MAX / 4.0,
-            SB_LEFT => -(self.scroll_x as f64),
-            SB_RIGHT => (si.nMax - si.nPage as i32 + 1).max(0) as f64 - self.scroll_x as f64,
+            SB_LEFT => -self.scroll_x,
+            SB_RIGHT => self.max_scroll_x() - self.scroll_x,
             _ => return,
         };
         if vertical {
             self.scroll_by_rows(delta);
         } else {
-            self.scroll_x_by(delta as f32);
+            self.scroll_x_by(delta);
         }
     }
 
@@ -536,6 +573,7 @@ impl View {
 
     /// Replaces every selection with `text`.
     pub fn insert_text(&mut self, text: &str, kind: EditKind) {
+        self.rect = None;
         let mut edits: Vec<TextEdit> = self.model.selections().iter().map(|s| TextEdit::new(s.range(), text)).collect();
         edits.sort_by_key(|e| e.range.start);
         let r = self.model.apply(&edits, kind);
@@ -589,8 +627,7 @@ impl View {
             }
             Command::SelectAll => {
                 let len = self.model.table().len();
-                self.model.set_selections(vec![Selection::new(0, len)]);
-                self.invalidate();
+                self.set_selections(vec![Selection::new(0, len)]);
             }
             Command::ToggleWrap => self.set_wrap(!self.wrap),
             Command::FontBigger => self.set_font_size(self.font_size + 1.0),
@@ -599,6 +636,9 @@ impl View {
             // The clipboard is used with the state released (`view::command`).
             Command::Copy | Command::Cut | Command::Paste => {}
             Command::NewWindow | Command::Close | Command::Exit => {}
+            _ => {
+                self.edit_command(cmd);
+            }
         }
     }
 
@@ -632,6 +672,7 @@ impl View {
     pub(crate) fn set_caret(&mut self, offset: usize, extend: bool) {
         // Typing after moving away and back is a new undo step.
         self.model.break_undo_coalescing();
+        self.rect = None;
         let anchor = if extend { self.model.selections().last().map_or(offset, |s| s.anchor) } else { offset };
         self.model.set_selections(vec![Selection::new(anchor, offset)]);
         self.scroll_to_caret();
@@ -701,10 +742,15 @@ impl View {
                 self.set_caret(to, shift);
                 self.goal_x = None;
             }
-            VK_BACK => self.delete(false),
-            VK_DELETE => self.delete(true),
-            VK_RETURN => self.insert_text("\n", EditKind::Typing),
-            VK_TAB if !ctrl => self.insert_text("\t", EditKind::Typing),
+            VK_BACK => self.delete_key(false, ctrl),
+            VK_DELETE => self.delete_key(true, ctrl),
+            VK_RETURN => self.newline(),
+            VK_TAB if !ctrl => self.tab(shift),
+            VK_ESCAPE => {
+                if !self.escape() {
+                    return false;
+                }
+            }
             _ => return false,
         }
         self.invalidate();
@@ -725,38 +771,7 @@ impl View {
             return; // controls come as keys
         }
         let s = String::from_utf16_lossy(&units);
-        self.insert_text(&s, EditKind::Typing);
-    }
-
-    // MARK: Mouse
-
-    pub(crate) fn hit(&mut self, px: i32, py: i32) -> usize {
-        let s = self.scale();
-        let (x, y) = (px as f32 / s, py as f32 / s);
-        let m = self.m();
-        let rows_down = ((y - TOP_INSET + self.scroll_sub) / m.line_height).floor().max(0.0) as usize;
-        let row = self.scroll_row + rows_down;
-        if row >= self.total_rows() {
-            return self.model.table().len();
-        }
-        let cells = ((x - self.origin_x()) / m.cell) as f64;
-        self.offset_at(row, cells)
-    }
-
-    pub(crate) fn mouse_down(&mut self, px: i32, py: i32, shift: bool) {
-        let offset = self.hit(px, py);
-        self.set_caret(offset, shift);
-        self.goal_x = None;
-        self.dragging = true;
-        self.invalidate();
-    }
-
-    pub(crate) fn mouse_drag(&mut self, px: i32, py: i32) {
-        if self.dragging {
-            let offset = self.hit(px, py);
-            self.set_caret(offset, true);
-            self.invalidate();
-        }
+        self.type_text(&s);
     }
 
     // MARK: Drawing
@@ -828,8 +843,16 @@ impl View {
         let selections: Vec<std::ops::Range<usize>> =
             self.model.selections().iter().filter(|s| !s.is_empty()).map(|s| s.range()).collect();
         // Cells visible horizontally (with a margin for wide characters).
-        let first_cell = ((self.scroll_x / m.cell).floor() as usize).saturating_sub(CELLS_PER_HALF * 2);
-        let last_cell = ((self.scroll_x + w) / m.cell).ceil() as usize + CELLS_PER_HALF * 2;
+        let cellw = m.cell as f64;
+        let first_cell = ((self.scroll_x / cellw).floor() as usize).saturating_sub(CELLS_PER_HALF * 2);
+        let last_cell = ((self.scroll_x + w as f64) / cellw).ceil() as usize + CELLS_PER_HALF * 2;
+        let max_cells = self.layout.max_cells();
+        // The scroll position may be past the end after a rewrap or a deletion.
+        if self.scroll_row > self.max_top_row() {
+            self.scroll_row = self.max_top_row();
+            self.scroll_sub = 0.0;
+            self.scrollbars_changed = true;
+        }
 
         struct RowDraw {
             y: f32,
@@ -852,7 +875,7 @@ impl View {
             pos.line += 1;
             pos.sub = 0;
         }
-        let caret = self.visual_of(head);
+        let carets = self.visible_carets(rows.first().map_or(0, |r| r.line), rows.last().map_or(0, |r| r.line));
 
         let t = self.target.as_ref().unwrap();
         let rt: &ID2D1RenderTarget = &t.rt;
@@ -863,7 +886,18 @@ impl View {
             for r in &rows {
                 let start = EditorLayout::row_start(&r.entry, r.sub);
                 let row_range = r.entry.layout.row_range(r.sub);
-                let x0 = origin_x - start.cell as f32 * m.cell;
+                // x of the row's cell 0, in f64 (local coordinates are cast to f32 when drawn).
+                let x0 = origin_x - start.cell as f64 * cellw;
+                let xs = |c: usize| (x0 + c as f64 * cellw) as f32;
+                // The visible bytes of the row (cell positions are walked from `from` only).
+                let walker = CellWalker::with_params(&r.entry.bytes, params, |v| self.widths.cells(v));
+                let (from, to) = if self.wrap {
+                    (start, Mark { byte: row_range.end, cell: walker.cell_at_byte(row_range.end, start) })
+                } else {
+                    let from = walker.byte_at_or_after_cell(first_cell, r.entry.layout.mark_before_cell(first_cell).max_by_byte(start), row_range.end);
+                    let to = walker.byte_at_or_after_cell(last_cell, r.entry.layout.mark_before_cell(last_cell).max_by_byte(from), row_range.end);
+                    (from, to)
+                };
                 if r.line == caret_line && self.comp.is_none() && selections.is_empty() {
                     t.misc.SetColor(&color(CURRENT_LINE));
                     rt.FillRectangle(&rect(gutter, r.y, w, r.y + lh), &t.misc);
@@ -883,26 +917,31 @@ impl View {
                     if lo_b > hi_b || (lo_b == hi_b && !past_end) {
                         continue;
                     }
-                    let walker = CellWalker::with_params(&r.entry.bytes, params, |v| self.widths.cells(v));
-                    let c0 = walker.cell_at_byte(lo_b, start);
-                    let c1 = walker.cell_at_byte(hi_b, start);
+                    // Only the visible part: a selection over a long line is not walked from its start.
+                    if lo_b > to.byte && to.byte < row_range.end {
+                        continue;
+                    }
+                    let c0 = if lo_b <= from.byte { from.cell } else { walker.cell_at_byte(lo_b, from) };
+                    let c1 = if hi_b <= from.byte {
+                        from.cell
+                    } else if hi_b >= to.byte {
+                        if hi_b > to.byte { last_cell.max(to.cell) } else { to.cell }
+                    } else {
+                        walker.cell_at_byte(hi_b, from)
+                    };
+                    if c1 < c0 || (hi_b <= from.byte && !past_end && lo_b < from.byte) {
+                        continue;
+                    }
                     let extra = if past_end { m.half } else { 0.0 };
                     t.misc.SetColor(&color(SELECTION));
-                    rt.FillRectangle(&rect(x0 + c0 as f32 * m.cell, r.y, x0 + c1 as f32 * m.cell + extra, r.y + lh), &t.misc);
+                    rt.FillRectangle(&rect(xs(c0), r.y, xs(c1) + extra, r.y + lh), &t.misc);
                 }
                 let comp = self.comp.as_ref().filter(|c| c.line == r.line);
                 if let Some(c) = comp {
                     self.draw_comp_marks(rt, &t.misc, r.entry.as_ref(), r.sub, c, x0, r.y, params, false);
                 }
                 // Text: only the visible cells of the row.
-                let (from, end) = if self.wrap {
-                    (start, row_range.end)
-                } else {
-                    let walker = CellWalker::with_params(&r.entry.bytes, params, |v| self.widths.cells(v));
-                    let from = walker.byte_at_or_after_cell(first_cell, r.entry.layout.mark_before_cell(first_cell).max_by_byte(start), row_range.end);
-                    let to = walker.byte_at_or_after_cell(last_cell, r.entry.layout.mark_before_cell(last_cell).max_by_byte(from), row_range.end);
-                    (from, to.byte)
-                };
+                let end = to.byte;
                 if end > from.byte {
                     let run = RowText::new(&r.entry.bytes, params, &self.widths, from, end);
                     // Between BeginDraw and EndDraw nothing returns early: a failed row is skipped.
@@ -913,7 +952,7 @@ impl View {
                         color_brush: &t.color,
                         dw2: sh.dw2.as_ref(),
                         unit_cell: &run.unit_cell,
-                        origin_x: x0 + run.start_cell as f32 * m.cell,
+                        origin_x: xs(run.start_cell),
                         cell: m.cell,
                         pixels_per_dip: self.dpi / 96.0,
                     };
@@ -923,12 +962,14 @@ impl View {
                     self.draw_comp_marks(rt, &t.misc, r.entry.as_ref(), r.sub, c, x0, r.y, params, true);
                 }
             }
-            // Caret.
-            let cy = TOP_INSET + (caret.0 as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
-            if cy > -lh && cy < h {
-                let cx = (origin_x + caret.1 as f32 * m.cell).round();
-                t.misc.SetColor(&color(CARET));
-                rt.FillRectangle(&rect(cx - 1.0, cy, cx + 1.0, cy + lh), &t.misc);
+            // Carets (every cursor on the screen).
+            t.misc.SetColor(&color(CARET));
+            for (row, x) in &carets {
+                let cy = TOP_INSET + (*row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
+                if cy > -lh && cy < h {
+                    let cx = ((origin_x + *x * cellw) as f32).round();
+                    rt.FillRectangle(&rect(cx - 1.0, cy, cx + 1.0, cy + lh), &t.misc);
+                }
             }
             rt.PopAxisAlignedClip();
 
@@ -944,6 +985,10 @@ impl View {
                 rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
             self.build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            // Drawing found a wider line: the horizontal range grows.
+            if self.layout.max_cells() != max_cells {
+                self.scrollbars_changed = true;
+            }
             match rt.EndDraw(None, None) {
                 Ok(()) => self.lost_targets = 0,
                 Err(e) if e.code() == D2DERR_RECREATE_TARGET => {
@@ -1043,7 +1088,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                         v.set_font_size(v.font_size + delta.signum());
                     } else if msg == WM_MOUSEHWHEEL || shift {
                         let sign = if msg == WM_MOUSEHWHEEL { 1.0 } else { -1.0 };
-                        v.scroll_x_by(delta * v.m().half * 8.0 * sign);
+                        v.scroll_x_by((delta * v.m().half * 8.0 * sign) as f64);
                     } else {
                         v.scroll_by_rows(-(delta as f64) * 3.0);
                     }
@@ -1059,38 +1104,33 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 let _ = SetCursor(LoadCursorW(None, if in_gutter { IDC_ARROW } else { IDC_IBEAM }).ok());
                 LRESULT(1)
             }
-            WM_LBUTTONDOWN => {
-                let _ = SetFocus(Some(hwnd));
-                // Commit first: the result may rewrap the line, so hit-test afterwards.
-                if has_comp(hwnd) {
-                    complete_composition(hwnd);
-                }
-                let shift = wparam.0 & MK_SHIFT.0 as usize != 0;
-                with_state(hwnd, |v: &mut View| v.mouse_down(lo(lparam.0), hi(lparam.0), shift));
-                SetCapture(hwnd);
-                update_ime_windows(hwnd);
-                LRESULT(0)
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+                mouse::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
             }
-            WM_MOUSEMOVE => {
-                if wparam.0 & MK_LBUTTON.0 as usize != 0 {
-                    with_state(hwnd, |v: &mut View| v.mouse_drag(lo(lparam.0), hi(lparam.0)));
-                }
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED | WM_CANCELMODE => {
-                with_state(hwnd, |v: &mut View| v.dragging = false);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_LBUTTONUP => {
-                with_state(hwnd, |v: &mut View| v.dragging = false);
-                let _ = ReleaseCapture();
-                LRESULT(0)
-            }
+            WM_TIMER => mouse::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
             WM_KEYDOWN => {
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 if with_state(hwnd, |v: &mut View| v.key(vk, ctrl, shift)) == Some(true) {
+                    update_ime_windows(hwnd);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SYSKEYDOWN => {
+                // Alt+Shift+arrows grow a rectangular selection (Alt alone goes to the menu).
+                let vk = VIRTUAL_KEY(wparam.0 as u16);
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let (dl, dc) = match vk {
+                    VK_UP => (-1, 0),
+                    VK_DOWN => (1, 0),
+                    VK_LEFT => (0, -1),
+                    VK_RIGHT => (0, 1),
+                    _ => (0, 0),
+                };
+                if shift && (dl, dc) != (0, 0) {
+                    with_state(hwnd, |v: &mut View| v.extend_rect(dl, dc));
                     update_ime_windows(hwnd);
                     return LRESULT(0);
                 }

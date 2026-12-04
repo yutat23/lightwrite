@@ -1,12 +1,52 @@
 //! Plain-text clipboard (CF_UNICODETEXT). Text goes out with CRLF and comes in with LF, as the
-//! document keeps LF internally.
+//! document keeps LF internally. Whole-line and rectangular copies are marked with the formats
+//! Visual Studio uses (`MSDEVLineSelect`, `MSDEVColumnSelect`), so they paste the same way there.
+
+use lightwrite_editor::commands::{ClipboardKind, ClipboardPayload};
+use windows::core::w;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+fn marker(kind: ClipboardKind) -> Option<u32> {
+    let name = match kind {
+        ClipboardKind::Normal => return None,
+        ClipboardKind::FullLine => w!("MSDEVLineSelect"),
+        ClipboardKind::Rectangular => w!("MSDEVColumnSelect"),
+    };
+    match unsafe { RegisterClipboardFormatW(name) } {
+        0 => None,
+        f => Some(f),
+    }
+}
+
+/// Puts `payload` on the clipboard with its marker.
+pub fn set_payload(hwnd: HWND, payload: &ClipboardPayload) -> bool {
+    set_text_marked(hwnd, &payload.text, marker(payload.kind))
+}
+
+/// The clipboard's text and kind.
+pub fn get_payload(hwnd: HWND) -> Option<(String, ClipboardKind)> {
+    let text = get_text(hwnd)?;
+    let has = |k| marker(k).is_some_and(|f| unsafe { IsClipboardFormatAvailable(f) }.is_ok());
+    let kind = if has(ClipboardKind::Rectangular) {
+        ClipboardKind::Rectangular
+    } else if has(ClipboardKind::FullLine) {
+        ClipboardKind::FullLine
+    } else {
+        ClipboardKind::Normal
+    };
+    Some((text, kind))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_text(hwnd: HWND, text: &str) -> bool {
+    set_text_marked(hwnd, text, None)
+}
+
+fn set_text_marked(hwnd: HWND, text: &str, marker: Option<u32>) -> bool {
     let units: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
@@ -26,6 +66,14 @@ pub fn set_text(hwnd: HWND, text: &str) -> bool {
             if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_err() {
                 let _ = GlobalFree(Some(mem));
                 return None;
+            }
+            if let Some(f) = marker {
+                // The marker's content does not matter (Visual Studio puts an empty block).
+                if let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, 1) {
+                    if SetClipboardData(f, Some(HANDLE(m.0))).is_err() {
+                        let _ = GlobalFree(Some(m));
+                    }
+                }
             }
             Some(())
         })()
