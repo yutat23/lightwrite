@@ -127,14 +127,17 @@ impl GrepSearch {
             if batch.len() >= BATCH {
                 self.search(&batch, cancel, &on_hits);
                 batch.clear();
-                on_progress(self.summary().files_searched);
+                // Not under the summary lock: the callback may block.
+                let n = self.summary().files_searched;
+                on_progress(n);
             }
             !cancel.is_cancelled() && !self.limit_reached()
         });
         if walked {
             self.search(&batch, cancel, &on_hits);
         }
-        on_progress(self.summary().files_searched);
+        let n = self.summary().files_searched;
+        on_progress(n);
         let mut s = self.summary();
         s.cancelled = cancel.is_cancelled();
         if s.hits >= self.options.max_hits {

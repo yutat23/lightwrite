@@ -142,23 +142,32 @@ public enum LanguageRegistry {
     /// Adds user definitions (overriding built-ins with the same name).
     public static func register(_ defs: [LanguageDefinition]) {
         guard !defs.isEmpty, var json = try? JSONEncoder().encode(defs) else { return }
-        let status = json.withUnsafeMutableBytes { lw_languages_register_json($0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count) }
-        if status != LW_STATUS_OK { NSLog("LightWrite: %@", CoreError.last(status).message) }
-        lock.withLock { cachedDefinitions = nil }
+        // Registering and invalidating under the lock, so a reader cannot publish an older list afterwards.
+        lock.withLock {
+            let status = json.withUnsafeMutableBytes { lw_languages_register_json($0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count) }
+            if status != LW_STATUS_OK { NSLog("LightWrite: %@", CoreError.last(status).message) }
+            cachedDefinitions = nil
+        }
     }
 
     /// All definitions, built-in first.
     public static var definitions: [LanguageDefinition] {
-        if let d = lock.withLock({ cachedDefinitions }) { return d }
+        lock.withLock {
+            if let d = cachedDefinitions { return d }
+            let d = fetchDefinitions()
+            cachedDefinitions = d
+            return d
+        }
+    }
+
+    private static func fetchDefinitions() -> [LanguageDefinition] {
         var json = Data()
         withUnsafeMutablePointer(to: &json) { ctx in
             _ = lw_languages_json(ctx) { ctx, p, n in
                 ctx!.assumingMemoryBound(to: Data.self).pointee = Data(bytes: p!, count: n)
             }
         }
-        let d = (try? JSONDecoder().decode([LanguageDefinition].self, from: json)) ?? []
-        lock.withLock { cachedDefinitions = d }
-        return d
+        return (try? JSONDecoder().decode([LanguageDefinition].self, from: json)) ?? []
     }
 
     public static func language(named name: String) -> Language? {

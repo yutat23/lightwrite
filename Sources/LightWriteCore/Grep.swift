@@ -83,30 +83,31 @@ public final class GrepSearch: @unchecked Sendable {
     deinit { lw_grep_free(raw) }
 
     private static func withCOptions<R>(_ o: GrepOptions, _ body: (LWGrepOptions) -> R) -> R {
-        // Keep every string alive while the C view of it is used.
         let folder = o.folder.withUnsafeFileSystemRepresentation { p in
             p.map { Array(UnsafeBufferPointer(start: UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self), count: strlen($0))) } ?? []
         }
-        let files = o.filePatterns.map { Array($0.utf8) }
-        let excludes = o.excludePatterns.map { Array($0.utf8) }
-        func views(_ items: [[UInt8]]) -> [LWStr] {
-            items.map { $0.withUnsafeBufferPointer { LWStr(ptr: $0.baseAddress, len: $0.count) } }
+        // Every string in one buffer, so all the views are made (and used) inside a single borrow.
+        let patterns = o.filePatterns + o.excludePatterns
+        var storage: [UInt8] = folder
+        var spans: [Range<Int>] = []
+        for p in patterns {
+            let start = storage.count
+            storage.append(contentsOf: p.utf8)
+            spans.append(start..<storage.count)
         }
-        return withExtendedLifetime((folder, files, excludes)) {
-            let fileViews = views(files), excludeViews = views(excludes)
-            return folder.withUnsafeBufferPointer { f in
-                fileViews.withUnsafeBufferPointer { fp in
-                    excludeViews.withUnsafeBufferPointer { ep in
-                        body(LWGrepOptions(
-                            folder: LWStr(ptr: f.baseAddress, len: f.count),
-                            file_patterns: fp.baseAddress, file_pattern_count: fp.count,
-                            exclude_patterns: ep.baseAddress, exclude_pattern_count: ep.count,
-                            recursive: o.recursive, include_hidden: o.includeHidden,
-                            search: LWSearchOptions(regex: o.search.regex, case_sensitive: o.search.caseSensitive,
-                                                    whole_word: o.search.wholeWord),
-                            encoding: o.encoding?.code ?? UInt8(LW_ENCODING_DETECT), max_hits: cSize(o.maxHits)))
-                    }
-                }
+        return storage.withUnsafeBufferPointer { buf in
+            let views = spans.map { r in LWStr(ptr: buf.baseAddress.map { $0 + r.lowerBound }, len: r.count) }
+            return views.withUnsafeBufferPointer { v in
+                let files = UnsafeBufferPointer(rebasing: v[0..<o.filePatterns.count])
+                let excludes = UnsafeBufferPointer(rebasing: v[o.filePatterns.count...])
+                return body(LWGrepOptions(
+                    folder: LWStr(ptr: buf.baseAddress, len: folder.count),
+                    file_patterns: files.baseAddress, file_pattern_count: files.count,
+                    exclude_patterns: excludes.baseAddress, exclude_pattern_count: excludes.count,
+                    recursive: o.recursive, include_hidden: o.includeHidden,
+                    search: LWSearchOptions(regex: o.search.regex, case_sensitive: o.search.caseSensitive,
+                                            whole_word: o.search.wholeWord),
+                    encoding: o.encoding?.code ?? UInt8(LW_ENCODING_DETECT), max_hits: cSize(o.maxHits)))
             }
         }
     }

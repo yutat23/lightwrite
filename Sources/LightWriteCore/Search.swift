@@ -68,15 +68,16 @@ public enum TextSearch {
         var ranges: [Range<Int>] = []
         var total = 0
         var failed = false
-        withExtendedLifetime((regex, s, cancel)) {
+        let status = withExtendedLifetime((regex, s, cancel)) {
             withUnsafeMutablePointer(to: &ranges) { ctx in
-                _ = lw_find_all(regex.raw, s.raw, range != nil, cSize(range?.lowerBound ?? 0), cSize(range?.upperBound ?? 0),
+                lw_find_all(regex.raw, s.raw, range != nil, cSize(range?.lowerBound ?? 0), cSize(range?.upperBound ?? 0),
                                 cSize(limit), cancel?.raw, ctx, { ctx, p, n in
                     let out = ctx!.assumingMemoryBound(to: [Range<Int>].self)
                     out.pointee = UnsafeBufferPointer(start: p, count: n).map { $0.start..<$0.end }
                 }, &total, &failed)
             }
         }
+        if status != LW_STATUS_OK { return FindAllResult(ranges: [], total: 0, error: CoreError.last(status).message) }
         return FindAllResult(ranges: ranges, total: total, error: failed ? CoreError.last(LW_STATUS_REGEX).message : nil)
     }
 

@@ -61,7 +61,8 @@ pub type LWRangesCallback = Option<unsafe extern "C" fn(ctx: *mut c_void, ranges
 /// Receives the fraction of the work done (0…1).
 pub type LWProgressCallback = Option<unsafe extern "C" fn(ctx: *mut c_void, fraction: f64)>;
 
-/// A search was stopped by a matching error (match limit, …); the message says which.
+/// A pattern did not compile, or a search was stopped by a matching error (match limit, …);
+/// the message says which.
 pub const LW_STATUS_REGEX: LWStatus = 7;
 
 /// Result of `lw_matcher_find` / `lw_find_*`.
@@ -80,13 +81,14 @@ fn compiled(result: Result<Regex, RegexError>, out: *mut *mut LWRegex, error_off
         }
         Err(e) => {
             unsafe { put(error_offset, e.offset) };
-            invalid(e.message)
+            set_error(e.message);
+            LW_STATUS_REGEX
         }
     }
 }
 
 /// Compiles the find text: literal unless `options.regex`, whole words, case. On a bad pattern
-/// returns `LW_STATUS_INVALID_ARGUMENT` with PCRE2's message and `*error_offset` (byte offset in the pattern).
+/// returns `LW_STATUS_REGEX` with PCRE2's message and `*error_offset` (byte offset in the pattern).
 ///
 /// # Safety
 /// `pattern` must point to `len` bytes of UTF-8; `options` readable; `out` and `error_offset` writable.
@@ -154,7 +156,9 @@ pub unsafe extern "C" fn lw_regex_capture_count(r: *const LWRegex) -> usize {
 pub unsafe extern "C" fn lw_regex_group_names(r: *const LWRegex, ctx: *mut c_void, cb: LWGroupNameCallback) {
     guard_value((), || {
         let (Some(r), Some(cb)) = (unsafe { r.as_ref() }, cb) else { return };
-        for (name, &group) in r.regex.group_names() {
+        // Our own reference: the names stay valid even if the callback frees the handle.
+        let regex = Arc::clone(&r.regex);
+        for (name, &group) in regex.group_names() {
             // SAFETY: `name` outlives the call; the callback contract forbids keeping it.
             unsafe { cb(ctx, name.as_ptr(), name.len(), group) };
         }
@@ -203,13 +207,20 @@ pub unsafe extern "C" fn lw_matcher_find(
             set_error("null argument");
             return LW_MATCH_ERROR;
         };
-        let (Some(subject), Some(out)) = (unsafe { slice(subject, len) }, unsafe { out_slice(groups, capacity) }) else {
+        if capacity > 0 && (groups.is_null() || !groups.is_aligned()) {
+            set_error("invalid buffer");
+            return LW_MATCH_ERROR;
+        }
+        let Some(subject) = (unsafe { slice(subject, len) }) else {
             set_error("invalid buffer");
             return LW_MATCH_ERROR;
         };
         let limit = (start_limit != usize::MAX).then_some(start_limit);
-        match m.matcher.find_at(subject, from, limit, not_empty_at_start) {
+        let found = m.matcher.find_at(subject, from, limit, not_empty_at_start);
+        // The subject is no longer borrowed, so the output may even share its memory.
+        match found {
             Some(found) => {
+                let Some(out) = (unsafe { out_slice(groups, capacity) }) else { return LW_MATCH_ERROR };
                 for (o, g) in out.iter_mut().zip(&found.groups) {
                     o.write(g.as_ref().map_or(UNSET, |r| LWRange { start: r.start, end: r.end }));
                 }
@@ -331,7 +342,7 @@ unsafe fn find(
 /// `m` must be a live matcher used by no other thread; `s` a live snapshot; `start` / `end` writable.
 #[no_mangle]
 pub unsafe extern "C" fn lw_find_next(m: *mut LWMatcher, s: *const LWSnapshot, from: usize, wrap: bool, start: *mut usize, end: *mut usize) -> i32 {
-    unsafe { find(m, s, start, end, |m, s| search::find_next(m, s, from.min(s.len()), wrap)) }
+    unsafe { find(m, s, start, end, |m, s| search::find_next(m, s, from, wrap)) }
 }
 
 /// Last match starting before `before`; with `wrap`, then from the bottom. Results as `lw_find_next`.
@@ -372,7 +383,12 @@ pub unsafe extern "C" fn lw_find_all(
         let (Some(r), Some(s), Some(cb)) = (unsafe { r.as_ref() }, unsafe { s.as_ref() }, cb) else { return invalid("null argument") };
         let cancel = unsafe { cancel.as_ref() }.map(|c| &c.token);
         let len = s.snapshot.len();
-        let range = has_range.then(|| start.min(len)..end.min(len).max(start.min(len)));
+        if has_range && start > len {
+            // A scope past the end holds nothing (not even an empty match at the end).
+            unsafe { cb(ctx, std::ptr::null(), 0) };
+            return LW_STATUS_OK;
+        }
+        let range = has_range.then(|| start..end.min(len).max(start));
         let result = search::find_all(&r.regex, &s.snapshot, range, limit, cancel);
         let ranges: Vec<LWRange> = result.ranges.iter().map(|r| LWRange { start: r.start, end: r.end }).collect();
         // SAFETY: `ranges` outlives the call; the callback contract forbids keeping it.
@@ -390,6 +406,7 @@ pub unsafe extern "C" fn lw_find_all(
 /// (`$1`, `${name}`, `\n`… when `template_regex`; literal otherwise). On success `*out` is the new
 /// table and `*count` the number of replacements; `*out` stays NULL when cancelled or nothing matched.
 /// `LW_STATUS_REGEX` when a matching error stopped it. `progress` (may be NULL) gets the fraction done every 4 MiB.
+/// Callbacks must not free or use `r`, `s` or `cancel` (other than `lw_cancel`).
 ///
 /// # Safety
 /// `r` a live regex, `s` a live snapshot, `cancel` NULL or live, `template` `template_len` bytes of UTF-8; outputs writable.
@@ -422,7 +439,10 @@ pub unsafe extern "C" fn lw_replace_all(
         let template = ReplacementTemplate::new(t, template_regex);
         let cancel = unsafe { cancel.as_ref() }.map(|c| &c.token);
         let len = s.snapshot.len();
-        let range = has_range.then(|| start.min(len)..end.min(len).max(start.min(len)));
+        if has_range && start > len {
+            return LW_STATUS_OK;
+        }
+        let range = has_range.then(|| start..end.min(len).max(start));
         let report = |f: f64| {
             if let Some(p) = progress {
                 // SAFETY: plain callback.
@@ -469,7 +489,7 @@ mod tests {
             let mut r = ptr::null_mut();
             let mut off = 0;
             let o = LWSearchOptions { regex: true, case_sensitive: true, whole_word: false };
-            assert_eq!(lw_regex_new("(".as_ptr(), 1, &o, &mut r, &mut off), LW_STATUS_INVALID_ARGUMENT);
+            assert_eq!(lw_regex_new("(".as_ptr(), 1, &o, &mut r, &mut off), LW_STATUS_REGEX);
             assert!(r.is_null());
             let p = "(?<d>\\d+)";
             assert_eq!(lw_regex_new(p.as_ptr(), p.len(), &o, &mut r, &mut off), LW_STATUS_OK);

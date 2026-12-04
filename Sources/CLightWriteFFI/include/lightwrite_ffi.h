@@ -298,7 +298,8 @@ typedef bool (*LWSpanCallback)(void *ctx, const uint8_t *bytes, size_t len);
 
 #define LW_STATUS_PANIC 99
 
-// A search was stopped by a matching error (match limit, …); the message says which.
+// A pattern did not compile, or a search was stopped by a matching error (match limit, …);
+// the message says which.
 #define LW_STATUS_REGEX 7
 
 #ifdef __cplusplus
@@ -327,8 +328,8 @@ LWStatus lw_grep_parse_patterns(const uint8_t *s,
                                 void *ctx,
                                 LWBytesCallback cb);
 
-// Prepares a search. On a bad pattern returns `LW_STATUS_INVALID_ARGUMENT` with PCRE2's message
-// and `*error_offset`.
+// Prepares a search. On a bad pattern returns `LW_STATUS_REGEX` with PCRE2's message and
+// `*error_offset`.
 //
 // # Safety
 // `options` and everything it points to must be readable; `pattern` must point to `len` bytes of
@@ -705,7 +706,7 @@ LWStatus lw_model_undo(struct LWModel *m, struct LWChange *out, bool *changed);
 LWStatus lw_model_redo(struct LWModel *m, struct LWChange *out, bool *changed);
 
 // Compiles the find text: literal unless `options.regex`, whole words, case. On a bad pattern
-// returns `LW_STATUS_INVALID_ARGUMENT` with PCRE2's message and `*error_offset` (byte offset in the pattern).
+// returns `LW_STATUS_REGEX` with PCRE2's message and `*error_offset` (byte offset in the pattern).
 //
 // # Safety
 // `pattern` must point to `len` bytes of UTF-8; `options` readable; `out` and `error_offset` writable.
@@ -844,6 +845,7 @@ LWStatus lw_find_all(const struct LWRegex *r,
 // (`$1`, `${name}`, `\n`… when `template_regex`; literal otherwise). On success `*out` is the new
 // table and `*count` the number of replacements; `*out` stays NULL when cancelled or nothing matched.
 // `LW_STATUS_REGEX` when a matching error stopped it. `progress` (may be NULL) gets the fraction done every 4 MiB.
+// Callbacks must not free or use `r`, `s` or `cancel` (other than `lw_cancel`).
 //
 // # Safety
 // `r` a live regex, `s` a live snapshot, `cancel` NULL or live, `template` `template_len` bytes of UTF-8; outputs writable.

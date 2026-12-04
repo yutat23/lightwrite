@@ -1361,6 +1361,37 @@ func runLayoutChecks(seed: UInt64) {
     }
 }
 
+// MARK: - Search edge cases
+
+/// Scopes and starts past the end of the text (the differential runs only use valid offsets).
+func runSearchEdgeChecks() {
+    for (text, pattern, regex) in [("abc", "$", true), ("abc\n", "^", true), ("abc", "c", false), ("", "x*", true)] {
+        let nt = NewTable(string: text), rt = RefTable(string: text)
+        let ns = LightWriteCore.TextSnapshot(nt), rs = LightWriteCoreSwift.TextSnapshot(rt)
+        let nr = try! LightWriteCore.Regex(pattern, options: .init(regex: regex))
+        let rr = try! LightWriteCoreSwift.Regex(pattern, options: .init(regex: regex))
+        let len = rt.length
+        let op = "edge \(String(reflecting: text)) /\(pattern)/"
+        for range in [len + 1..<len + 2, len..<len + 5, len + 3..<len + 3] {
+            let a = LightWriteCore.TextSearch.findAll(nr, in: ns, range: range)
+            let b = LightWriteCoreSwift.TextSearch.findAll(rr, in: rs, range: range)
+            assertMatch(a.ranges, b.ranges, seed: 0, step: 0, op: op, check: "findAll(\(range)) ranges")
+            assertMatch(a.total, b.total, seed: 0, step: 0, op: op, check: "findAll(\(range)) total")
+            let tmpl = "!"
+            let x = try! LightWriteCore.TextSearch.replaceAll(nr, template: .init(tmpl, regex: regex), in: ns, range: range)
+            let y = try! LightWriteCoreSwift.TextSearch.replaceAll(rr, template: .init(tmpl, regex: regex), in: rs, range: range)
+            assertMatch(x?.count, y?.count, seed: 0, step: 0, op: op, check: "replaceAll(\(range)) count")
+        }
+        for from in [len + 1, len + 7] {
+            for wrap in [false, true] {
+                let a = LightWriteCore.TextSearch.findNext(nr.makeMatcher(), in: ns, from: from, wrap: wrap)
+                let b = LightWriteCoreSwift.TextSearch.findNext(rr.makeMatcher(), in: rs, from: from, wrap: wrap)
+                assertMatch(rangeText(a), rangeText(b), seed: 0, step: 0, op: op, check: "findNext(\(from), wrap: \(wrap))")
+            }
+        }
+    }
+}
+
 // MARK: - CLI Entrypoint
 
 struct Config {
@@ -1423,6 +1454,7 @@ func parseArgs() -> Config {
 
 let config = parseArgs()
 runStaticChecks()
+runSearchEdgeChecks()
 
 for offset in 0..<config.seedCount {
     runSeed(seed: config.startSeed &+ UInt64(offset), steps: config.steps)

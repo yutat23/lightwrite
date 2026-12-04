@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 
 use lightwrite_core::grep::{GrepHit, GrepOptions, GrepSearch};
@@ -69,6 +70,8 @@ pub struct LWGrepSummary {
 /// A prepared folder search.
 pub struct LWGrep {
     search: GrepSearch,
+    /// Set while `lw_grep_run` runs, to refuse a second run (from a callback or another thread).
+    running: AtomicBool,
 }
 
 /// Receives the hits of one file (path in its file system representation).
@@ -132,8 +135,8 @@ pub unsafe extern "C" fn lw_grep_parse_patterns(s: *const u8, len: usize, ctx: *
     })
 }
 
-/// Prepares a search. On a bad pattern returns `LW_STATUS_INVALID_ARGUMENT` with PCRE2's message
-/// and `*error_offset`.
+/// Prepares a search. On a bad pattern returns `LW_STATUS_REGEX` with PCRE2's message and
+/// `*error_offset`.
 ///
 /// # Safety
 /// `options` and everything it points to must be readable; `pattern` must point to `len` bytes of
@@ -181,12 +184,13 @@ pub unsafe extern "C" fn lw_grep_new(
         };
         match GrepSearch::new(options, &pattern) {
             Ok(search) => {
-                unsafe { put(out, into_handle(LWGrep { search })) };
+                unsafe { put(out, into_handle(LWGrep { search, running: AtomicBool::new(false) })) };
                 LW_STATUS_OK
             }
             Err(e) => {
                 unsafe { put(error_offset, e.offset) };
-                invalid(e.message)
+                set_error(e.message);
+                LW_STATUS_REGEX
             }
         }
     })
@@ -246,6 +250,16 @@ pub unsafe extern "C" fn lw_grep_run(
     guard(|| {
         let Some(g) = (unsafe { g.as_ref() }) else { return invalid("null search") };
         let Some(on_hits) = on_hits else { return invalid("no hits callback") };
+        if g.running.swap(true, Ordering::Acquire) {
+            return invalid("this search is already running");
+        }
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done(&g.running);
         let own_cancel;
         let cancel = match unsafe { cancel_ref(cancel) } {
             Some(c) => c,
@@ -281,10 +295,12 @@ pub unsafe extern "C" fn lw_grep_run(
             }
             worker.join()
         });
-        let s = match result {
+        let mut s = match result {
             Ok(s) => s,
             Err(payload) => std::panic::resume_unwind(payload),
         };
+        // A callback may have cancelled after the worker last looked (as Swift read the token last).
+        s.cancelled |= cancel.is_cancelled();
         if let Some(cb) = on_error {
             for e in &s.errors {
                 unsafe { cb(ctx, e.as_ptr(), e.len()) };
@@ -398,7 +414,7 @@ mod tests {
             let mut off = 0;
             let mut o2 = o;
             o2.search.regex = true;
-            assert_eq!(lw_grep_new(&o2, bad.as_ptr(), bad.len(), &mut g, &mut off), LW_STATUS_INVALID_ARGUMENT);
+            assert_eq!(lw_grep_new(&o2, bad.as_ptr(), bad.len(), &mut g, &mut off), LW_STATUS_REGEX);
             assert!(g.is_null());
         }
         fs::remove_dir_all(&dir).unwrap();
