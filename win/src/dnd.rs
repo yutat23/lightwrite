@@ -290,7 +290,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
             What::Files => {
                 let frame = unsafe { GetAncestor(self.hwnd, GA_ROOT) };
                 for p in read_files(data).into_iter().filter(|p| p.is_file()) {
-                    crate::file::open_path_in_app(frame, p);
+                    let _ = crate::file::open_path_in_app(Some(frame), p);
                 }
                 unsafe { *effect = DROPEFFECT_COPY };
             }

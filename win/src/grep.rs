@@ -1334,7 +1334,7 @@ pub fn activate_row(hwnd: HWND, row_idx: usize) -> Option<HWND> {
 }
 
 fn open_path_and_maybe_jump(path: PathBuf, jump: Option<PendingJump>) -> Option<HWND> {
-    if let Some(existing_frame) = find_open_frame_for_path(&path) {
+    if let Some(existing_frame) = crate::file::find_open_frame_for_path(&path) {
         bring_frame_to_front(existing_frame);
         if let Some(view_hwnd) = frame::view_of(existing_frame) {
             if let Some(j) = jump {
@@ -1367,30 +1367,6 @@ fn open_path_and_maybe_jump(path: PathBuf, jump: Option<PendingJump>) -> Option<
         }
     }
     Some(frame_hwnd)
-}
-
-fn find_open_frame_for_path(target: &Path) -> Option<HWND> {
-    let target_norm = normalize_path_key(target);
-    let target_canon = fs::canonicalize(target).ok().map(|p| normalize_path_key(&p));
-    for frame_hwnd in app::open_frames() {
-        let Some(view_hwnd) = frame::view_of(frame_hwnd) else { continue };
-        let Some(existing) = view::path_of(view_hwnd) else { continue };
-        if normalize_path_key(&existing) == target_norm {
-            return Some(frame_hwnd);
-        }
-        if let Some(ref tc) = target_canon {
-            if let Ok(ec) = fs::canonicalize(&existing) {
-                if normalize_path_key(&ec) == *tc {
-                    return Some(frame_hwnd);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn normalize_path_key(path: &Path) -> String {
-    strip_verbatim_prefix(path).replace('/', "\\").to_lowercase()
 }
 
 fn bring_frame_to_front(frame_hwnd: HWND) {

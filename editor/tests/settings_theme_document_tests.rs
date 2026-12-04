@@ -306,6 +306,30 @@ fn document_state_warnings_large_file_and_status_bar() {
         reopen_dirty_warning_message(TextEncoding::EucJp),
         "変更を破棄して EUC-JP で開き直しますか？"
     );
+
+    // Populated duplicates stay dirty (even across edit + undo) until first save; empty ones start clean.
+    let mut dup_populated = doc.duplicated(0, true);
+    let mut dup_model = TextModel::new(PieceTable::from_string("copied"));
+    assert!(dup_populated.is_dirty(&dup_model));
+    assert_eq!(dup_populated.disk_encoding(), None);
+    dup_model.apply(&[lightwrite_core::TextEdit::new(6..6, "!")], lightwrite_core::EditKind::Typing);
+    assert!(dup_populated.is_dirty(&dup_model));
+    dup_model.undo();
+    assert!(dup_populated.is_dirty(&dup_model));
+    dup_populated.apply_saved(TextEncoding::Utf16Le, false, LineEnding::Crlf, dup_model.state_id());
+    assert!(!dup_populated.is_dirty(&dup_model));
+    assert_eq!(dup_populated.disk_encoding(), Some(TextEncoding::Utf16Le));
+    assert!(!dup_populated.disk_has_bom());
+
+    let dup_empty = doc.duplicated(0, false);
+    let empty_model = TextModel::empty();
+    assert!(!dup_empty.is_dirty(&empty_model));
+
+    // Unsaved format changes do not overwrite the last confirmed on-disk encoding/BOM used by Revert.
+    assert!(dup_populated.set_encoding(TextEncoding::Utf8));
+    assert!(dup_populated.set_bom(true));
+    assert_eq!(dup_populated.disk_encoding(), Some(TextEncoding::Utf16Le));
+    assert!(!dup_populated.disk_has_bom());
 }
 
 #[test]

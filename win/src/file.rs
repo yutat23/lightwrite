@@ -1,14 +1,14 @@
 //! File operations: IFileDialog (open / save-as with encoding, EOL, BOM), core::save_file,
-//! background loading via channel + PostMessage, recent files, revert, duplicate, reopen with
-//! encoding, Explorer reveal, drag & drop, unsaved-changes confirmation, and WM_COPYDATA
-//! forwarding to an existing instance.
+//! background loading via channel + process-lifetime message-only window (`HWND_MESSAGE`),
+//! recent files, revert, duplicate, reopen with encoding, Explorer reveal, drag & drop,
+//! unsaved-changes confirmation, and single-instance `WM_COPYDATA` forwarding.
 
 use std::cell::RefCell;
-use std::ffi::{c_void, OsString};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -25,17 +25,30 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::util::{env_flag, log, wide};
+use crate::view::LoadMatch;
 use crate::{app, frame, settings, view};
 
 pub const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 pub const WM_APP_OPEN_PATHS: u32 = WM_APP + 2;
 pub const COPYDATA_OPEN_FILES: usize = 0x4C57_4F50; // "LWOP"
+
+/// Upper bound on `WM_COPYDATA` payload bytes (4 MiB) to reject malformed or abusive payloads.
+const MAX_COPYDATA_BYTES: usize = 4 * 1024 * 1024;
+const MSG_WINDOW_CLASS: PCWSTR = w!("LightWriteMessageWindow");
+const MSG_WINDOW_TITLE: PCWSTR = w!("LightWriteIPC");
+const MSG_WINDOW_TITLE_AUTO: PCWSTR = w!("LightWriteIPCAuto");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\LightWriteSingleInstanceMutex");
+/// Prefix used in `recent.json` only when a Windows path contains unpaired UTF-16 surrogates
+/// (NUL is never valid in a Windows path, so this cannot collide with any real path).
+const RECENT_UTF16_PREFIX: &str = "\0utf16:";
 
 // Control IDs inside the Save As IFileDialogCustomize.
 const ID_GROUP_ENCODING: u32 = 1001;
@@ -59,6 +72,7 @@ pub struct LoadedDocument {
 struct LoadResult {
     doc_id: u64,
     req_id: u64,
+    base_state_id: u64,
     path: PathBuf,
     result: std::result::Result<LoadedDocument, String>,
 }
@@ -67,10 +81,14 @@ type LoadChannel = (Mutex<Sender<LoadResult>>, Mutex<Receiver<LoadResult>>);
 
 static LOAD_CHANNEL: OnceLock<LoadChannel> = OnceLock::new();
 static LANG_REGISTRY: OnceLock<LanguageRegistry> = OnceLock::new();
+/// Process-lifetime message-only window (`HWND_MESSAGE`) for load completions and `WM_COPYDATA`.
+static MSG_HWND: AtomicUsize = AtomicUsize::new(0);
+static QUEUED_LOAD_RESULTS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static RECENT: RefCell<RecentFiles> = RefCell::new(RecentFiles::new());
-    static QUEUED_OPEN_PATHS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// Each entry is one `WM_COPYDATA` open request (empty `Vec` means activate / open a window).
+    static QUEUED_OPEN_REQUESTS: RefCell<Vec<Vec<PathBuf>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn load_channel() -> &'static LoadChannel {
@@ -88,10 +106,297 @@ fn is_automated_run() -> bool {
     env_flag("LIGHTWRITE_SELFTEST") || std::env::var_os("LIGHTWRITE_BENCH_FILE").is_some()
 }
 
+/// Benchmarks do not redirect `%APPDATA%`, so skip touching `recent.json` during benchmarks.
+/// Self-tests redirect `%APPDATA%` to a temporary directory (`app.rs`), so they exercise recent files.
+fn is_bench_run() -> bool {
+    !env_flag("LIGHTWRITE_SELFTEST") && std::env::var_os("LIGHTWRITE_BENCH_FILE").is_some()
+}
+
+// MARK: Process-lifetime message-only window (`HWND_MESSAGE`)
+
+pub fn register_message_window() -> Result<()> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(message_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: MSG_WINDOW_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(Error::from_thread());
+        }
+        Ok(())
+    }
+}
+
+pub fn create_message_window() -> Result<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let title = if is_automated_run() { MSG_WINDOW_TITLE_AUTO } else { MSG_WINDOW_TITLE };
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            MSG_WINDOW_CLASS,
+            title,
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        MSG_HWND.store(hwnd.0 as usize, Ordering::Release);
+        Ok(hwnd)
+    }
+}
+
+pub fn message_window() -> HWND {
+    HWND(MSG_HWND.load(Ordering::Acquire) as *mut c_void)
+}
+
+pub fn destroy_message_window() {
+    let raw = MSG_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(raw as *mut c_void));
+        }
+    }
+    drop_queued_load_results();
+}
+
+fn drop_queued_load_results() {
+    if let Ok(rx) = load_channel().1.lock() {
+        while rx.try_recv().is_ok() {
+            QUEUED_LOAD_RESULTS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+pub fn queued_load_results() -> usize {
+    QUEUED_LOAD_RESULTS.load(Ordering::Acquire)
+}
+
+pub fn has_pending_open_requests() -> bool {
+    QUEUED_OPEN_REQUESTS.with(|q| !q.borrow().is_empty())
+}
+
+extern "system" fn message_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COPYDATA => {
+                if receive_copydata(hwnd, lparam) {
+                    LRESULT(1)
+                } else {
+                    LRESULT(0)
+                }
+            }
+            WM_APP_LOAD_DONE => {
+                drain_load_results();
+                LRESULT(0)
+            }
+            WM_APP_OPEN_PATHS => {
+                process_queued_open_requests();
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// MARK: Lossless path helpers & normalization
+
+/// True if `path` starts with the Win32 verbatim prefix `\\?\`.
+pub fn is_verbatim_path(path: &Path) -> bool {
+    let mut it = path.as_os_str().encode_wide();
+    matches!(
+        (it.next(), it.next(), it.next(), it.next()),
+        (Some(0x5C), Some(0x5C), Some(0x3F), Some(0x5C))
+    )
+}
+
+/// Resolves `path` against the current working directory into an absolute path without
+/// stripping verbatim (`\\?\`) prefixes or requiring the target to exist.
+pub fn resolve_absolute_path(path: &Path) -> PathBuf {
+    if is_verbatim_path(path) {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolves command-line path arguments against the launching process's working directory.
+pub fn resolve_cli_paths<I, S>(args: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    args.into_iter()
+        .filter(|a| !a.as_ref().is_empty())
+        .map(|a| resolve_absolute_path(Path::new(a.as_ref())))
+        .collect()
+}
+
+/// Formats `path` for human-facing UI (menu labels, dialogs, shell commands), stripping `\\?\`
+/// only when followed by a drive letter or `UNC\` so `\\?\Volume{GUID}\...` stays intact.
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim_for_display(&path.to_string_lossy())
+}
+
+pub fn strip_verbatim_for_display(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            rest.to_string()
+        } else {
+            s.to_string()
+        }
+    } else {
+        s.to_string()
+    }
+}
+
+/// Case-folded, slash-normalized UTF-16 comparison key that preserves unpaired surrogates and
+/// keeps `\\?\Volume{GUID}\...` distinct from relative paths.
+fn lexical_path_key(path: &Path) -> Vec<u16> {
+    let abs = resolve_absolute_path(path);
+    let raw: Vec<u16> = abs
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+
+    let stripped: Vec<u16> = if raw.len() >= 8
+        && raw[0] == b'\\' as u16
+        && raw[1] == b'\\' as u16
+        && raw[2] == b'?' as u16
+        && raw[3] == b'\\' as u16
+        && (raw[4] == b'U' as u16 || raw[4] == b'u' as u16)
+        && (raw[5] == b'N' as u16 || raw[5] == b'n' as u16)
+        && (raw[6] == b'C' as u16 || raw[6] == b'c' as u16)
+        && raw[7] == b'\\' as u16
+    {
+        let mut out = Vec::with_capacity(raw.len() - 6);
+        out.push(b'\\' as u16);
+        out.push(b'\\' as u16);
+        out.extend_from_slice(&raw[8..]);
+        out
+    } else if raw.len() >= 6
+        && raw[0] == b'\\' as u16
+        && raw[1] == b'\\' as u16
+        && raw[2] == b'?' as u16
+        && raw[3] == b'\\' as u16
+        && (raw[4] <= 0x7F && (raw[4] as u8).is_ascii_alphabetic())
+        && raw[5] == b':' as u16
+    {
+        raw[4..].to_vec()
+    } else {
+        raw
+    };
+
+    let mut folded = Vec::with_capacity(stripped.len());
+    for item in char::decode_utf16(stripped.iter().copied()) {
+        match item {
+            Ok(ch) => {
+                for lc in ch.to_lowercase() {
+                    let mut buf = [0u16; 2];
+                    folded.extend_from_slice(lc.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => folded.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    folded
+}
+
+/// Finds an already-open frame whose committed or pending-load path matches `target`.
+pub fn find_open_frame_for_path(target: &Path) -> Option<HWND> {
+    let target_lex = lexical_path_key(target);
+    let target_canon = fs::canonicalize(target).ok().map(|p| lexical_path_key(&p));
+    for frame_hwnd in app::open_frames() {
+        let Some(view_hwnd) = frame::view_of(frame_hwnd) else { continue };
+        for existing in view::open_paths(view_hwnd) {
+            if lexical_path_key(&existing) == target_lex {
+                return Some(frame_hwnd);
+            }
+            if let Some(ref tc) = target_canon {
+                if let Ok(ec) = fs::canonicalize(&existing) {
+                    if lexical_path_key(&ec) == *tc {
+                        return Some(frame_hwnd);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn bring_frame_to_front(frame_hwnd: HWND) {
+    unsafe {
+        if IsIconic(frame_hwnd).as_bool() {
+            let _ = ShowWindow(frame_hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(frame_hwnd);
+        if let Some(view_hwnd) = frame::view_of(frame_hwnd) {
+            let _ = SetFocus(Some(view_hwnd));
+        }
+    }
+}
+
 // MARK: Recent files
 
+fn encode_recent_entry(path: &Path) -> String {
+    let abs = resolve_absolute_path(path);
+    if let Some(s) = abs.to_str() {
+        if !s.contains('\0') {
+            return s.to_string();
+        }
+    }
+    let mut out = String::from(RECENT_UTF16_PREFIX);
+    for (i, unit) in abs.as_os_str().encode_wide().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(out, "{unit:04x}");
+    }
+    out
+}
+
+fn decode_recent_entry(entry: &str) -> Option<PathBuf> {
+    if let Some(rest) = entry.strip_prefix(RECENT_UTF16_PREFIX) {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut units = Vec::new();
+        for part in rest.split(',') {
+            let u = u16::from_str_radix(part, 16).ok()?;
+            if u == 0 {
+                return None;
+            }
+            units.push(u);
+        }
+        if units.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(OsString::from_wide(&units)));
+    }
+    if entry.is_empty() || entry.contains('\0') {
+        return None;
+    }
+    Some(PathBuf::from(entry))
+}
+
 pub fn init_recent() {
-    if is_automated_run() {
+    if is_bench_run() {
         return;
     }
     if let Some(p) = settings::recent_path() {
@@ -100,18 +405,30 @@ pub fn init_recent() {
     }
 }
 
-pub fn recent_entries() -> Vec<String> {
-    RECENT.with(|r| r.borrow().entries().to_vec())
+/// Lossless stored recent paths (preserving `\\?\` prefixes and unpaired UTF-16 code units).
+pub fn recent_paths() -> Vec<PathBuf> {
+    RECENT.with(|r| {
+        r.borrow()
+            .entries()
+            .iter()
+            .filter_map(|e| decode_recent_entry(e))
+            .collect()
+    })
+}
+
+/// Display labels for the Recent Files submenu (`\\?\C:\` stripped for readability only).
+pub fn recent_display_entries() -> Vec<String> {
+    recent_paths().iter().map(|p| display_path(p)).collect()
 }
 
 pub fn record_recent(path: &Path) {
-    if is_automated_run() {
+    if is_bench_run() {
         return;
     }
-    let normalized = strip_verbatim_prefix(path);
+    let encoded = encode_recent_entry(path);
     RECENT.with(|r| {
         let mut list = r.borrow_mut();
-        list.add(&normalized, true);
+        list.add(&encoded, true);
         if let Some(p) = settings::recent_path() {
             if let Err(e) = list.save_to_file(&p) {
                 log(&format!("failed to save recent.json: {e}"));
@@ -124,7 +441,7 @@ pub fn clear_recent() {
     RECENT.with(|r| {
         let mut list = r.borrow_mut();
         list.clear();
-        if !is_automated_run() {
+        if !is_bench_run() {
             if let Some(p) = settings::recent_path() {
                 let _ = list.save_to_file(&p);
             }
@@ -133,14 +450,12 @@ pub fn clear_recent() {
 }
 
 pub fn open_recent(frame_hwnd: HWND, index: usize) {
-    let entry = RECENT.with(|r| r.borrow().entries().get(index).cloned());
-    let Some(path_str) = entry else { return };
-    let path = PathBuf::from(&path_str);
+    let Some(path) = recent_paths().into_iter().nth(index) else { return };
     if !path.is_file() {
-        show_error(frame_hwnd, &format!("ファイルが見つかりません:\n{path_str}"));
+        show_error(frame_hwnd, &format!("ファイルが見つかりません:\n{}", display_path(&path)));
         return;
     }
-    open_path_in_app(frame_hwnd, path);
+    let _ = open_path_in_app(Some(frame_hwnd), path);
 }
 
 // MARK: Loading (background worker + sync helper for selftest)
@@ -152,7 +467,7 @@ pub fn load_path_blocking(
 ) -> std::result::Result<LoadedDocument, String> {
     let opts = LoadOptions { forced_encoding, ..LoadOptions::default() };
     let loaded = load_file_with_options(path, opts)
-        .map_err(|e| format!("「{}」を開けませんでした:\n{e}", path.display()))?;
+        .map_err(|e| format!("「{}」を開けませんでした:\n{e}", display_path(path)))?;
     let file_size = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(loaded.buffer.len());
     let table = if loaded.buffer.is_empty() {
         PieceTable::new()
@@ -173,49 +488,92 @@ pub fn load_path_blocking(
     })
 }
 
+fn enqueue_load_result(item: LoadResult) -> bool {
+    let msg_raw = MSG_HWND.load(Ordering::Acquire);
+    if msg_raw == 0 {
+        return false;
+    }
+    let sent = {
+        let tx = load_channel().0.lock().unwrap();
+        tx.send(item).is_ok()
+    };
+    if !sent {
+        return false;
+    }
+    QUEUED_LOAD_RESULTS.fetch_add(1, Ordering::AcqRel);
+    let posted = unsafe {
+        PostMessageW(Some(HWND(msg_raw as *mut c_void)), WM_APP_LOAD_DONE, WPARAM(0), LPARAM(0))
+    };
+    if let Err(e) = posted {
+        log(&format!("PostMessageW(WM_APP_LOAD_DONE) failed: {e}"));
+        if MSG_HWND.load(Ordering::Acquire) == 0 {
+            drop_queued_load_results();
+        }
+        return false;
+    }
+    true
+}
+
+/// Test helper: injects a completed load result into the global channel and wakes `HWND_MESSAGE`.
+pub fn enqueue_load_result_for_test(
+    doc_id: u64,
+    req_id: u64,
+    base_state_id: u64,
+    path: PathBuf,
+    result: std::result::Result<LoadedDocument, String>,
+) -> bool {
+    enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, result })
+}
+
 /// Starts loading `path` on a background thread; when done, pushes the result to the channel
-/// and wakes the UI thread via `PostMessageW(WM_APP_LOAD_DONE)`.
+/// and wakes the UI thread via the process-lifetime `HWND_MESSAGE` window.
 pub fn start_async_load(frame_hwnd: HWND, path: PathBuf, forced_encoding: Option<TextEncoding>) {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return };
-    let Some((doc_id, req_id, alive)) = view::begin_load(view_hwnd, path.clone()) else { return };
-    let tx = {
-        let lock = load_channel().0.lock().unwrap();
-        lock.clone()
+    let path = resolve_absolute_path(&path);
+    let Some((doc_id, req_id, base_state_id, alive)) = view::begin_load(view_hwnd, path.clone())
+    else {
+        return;
     };
-    let hwnd_raw = frame_hwnd.0 as usize;
     std::thread::spawn(move || {
         let result = load_path_blocking(&path, forced_encoding);
         if !alive.load(Ordering::Acquire) {
             return;
         }
-        let _ = tx.send(LoadResult { doc_id, req_id, path, result });
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut c_void)), WM_APP_LOAD_DONE, WPARAM(0), LPARAM(0));
-        }
+        let _ = enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, result });
     });
 }
 
-/// Drains completed background loads on the UI thread, discarding results for closed windows
-/// or superseded requests.
+/// Drains completed background loads on the UI thread, discarding results for closed windows,
+/// superseded requests, or documents that were edited while the load was running.
 pub fn drain_load_results() {
     let mut ready = Vec::new();
     {
         let rx = load_channel().1.lock().unwrap();
         while let Ok(item) = rx.try_recv() {
+            QUEUED_LOAD_RESULTS.fetch_sub(1, Ordering::AcqRel);
             ready.push(item);
         }
     }
     for item in ready {
         let Some(frame_hwnd) = app::frame_by_doc_id(item.doc_id) else {
-            // Window was closed while loading: discard.
+            // Window was closed while loading: drop buffer immediately.
             continue;
         };
         let Some(view_hwnd) = frame::view_of(frame_hwnd) else {
             continue;
         };
-        if !view::matches_load_req(view_hwnd, item.req_id) {
-            // Superseded by a newer load request: discard.
-            continue;
+        match view::check_load_result(view_hwnd, item.req_id, item.base_state_id) {
+            LoadMatch::Stale => continue,
+            LoadMatch::DocumentChanged => {
+                crate::grep::clear_pending_jump(item.doc_id);
+                view::cancel_load(view_hwnd);
+                frame::flash_status(
+                    frame_hwnd,
+                    "読み込み中に文書が変更されたため、読み込み結果を破棄しました",
+                );
+                continue;
+            }
+            LoadMatch::Ready => {}
         }
         match item.result {
             Ok(loaded) => {
@@ -244,16 +602,17 @@ pub fn load_view_sync(
     path: &Path,
     forced_encoding: Option<TextEncoding>,
 ) -> std::result::Result<Option<String>, String> {
-    let loaded = load_path_blocking(path, forced_encoding)?;
-    Ok(view::apply_loaded_doc(view_hwnd, path.to_path_buf(), loaded))
+    let abs = resolve_absolute_path(path);
+    let loaded = load_path_blocking(&abs, forced_encoding)?;
+    Ok(view::apply_loaded_doc(view_hwnd, abs, loaded))
 }
 
-/// Synchronous revert helper for selftest (no dialogs).
+/// Synchronous revert helper for selftest (no dialogs), using the last confirmed on-disk encoding.
 pub fn revert_view_sync(view_hwnd: HWND) -> std::result::Result<Option<String>, String> {
-    let Some(path) = view::path_of(view_hwnd) else {
+    let Some((path, disk_enc)) = view::revert_target(view_hwnd) else {
         return Err("no file path".to_string());
     };
-    load_view_sync(view_hwnd, &path, None)
+    load_view_sync(view_hwnd, &path, disk_enc)
 }
 
 // MARK: Open / Save / Save As dialogs
@@ -267,18 +626,32 @@ pub fn open_dialog(frame_hwnd: HWND) {
         }
     };
     for p in paths {
-        open_path_in_app(frame_hwnd, p);
+        let _ = open_path_in_app(Some(frame_hwnd), p);
     }
 }
 
-pub fn open_path_in_app(frame_hwnd: HWND, path: PathBuf) {
-    if let Some(view_hwnd) = frame::view_of(frame_hwnd) {
-        if view::is_reusable_empty(view_hwnd) {
-            start_async_load(frame_hwnd, path, None);
-            return;
-        }
+/// Opens `path`, bringing an existing window to front if the same file (committed or currently
+/// loading) is already open, otherwise reusing a clean empty window or opening a new frame.
+pub fn open_path_in_app(preferred_frame: Option<HWND>, path: PathBuf) -> Result<HWND> {
+    let path = resolve_absolute_path(&path);
+    if let Some(existing) = find_open_frame_for_path(&path) {
+        bring_frame_to_front(existing);
+        return Ok(existing);
     }
-    let _ = frame::open(Some(path));
+    let reuse = match preferred_frame {
+        Some(fh) => {
+            frame::view_of(fh).filter(|&v| view::is_reusable_empty(v)).map(|_| fh)
+        }
+        None => app::open_frames()
+            .into_iter()
+            .find(|&fh| frame::view_of(fh).is_some_and(view::is_reusable_empty)),
+    };
+    if let Some(fh) = reuse {
+        start_async_load(fh, path, None);
+        bring_frame_to_front(fh);
+        return Ok(fh);
+    }
+    frame::open(Some(path))
 }
 
 fn run_open_dialog(owner: HWND) -> Result<Vec<PathBuf>> {
@@ -406,7 +779,7 @@ fn run_save_as_dialog(
         dialog.SetFileTypes(&specs)?;
         if let Some(p) = current_path {
             if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
-                let dir_w = wide(&strip_verbatim_prefix(parent));
+                let dir_w = wide(&display_path(parent));
                 if let Ok(folder) =
                     SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
                 {
@@ -502,8 +875,13 @@ unsafe fn shell_item_path(item: &IShellItem) -> Option<PathBuf> {
 // MARK: Save
 
 /// Saves the frame's document (prompting with Save As if untitled). Returns `true` on success.
+/// Refuses to save while a background load is in progress.
 pub fn save(frame_hwnd: HWND) -> bool {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return false };
+    if view::is_loading(view_hwnd) {
+        frame::flash_status(frame_hwnd, "読み込み中は保存できません");
+        return false;
+    }
     let Some((path, opts)) = view::save_target(view_hwnd) else { return false };
     match path {
         Some(p) => save_interactive(frame_hwnd, view_hwnd, &p, opts),
@@ -512,8 +890,13 @@ pub fn save(frame_hwnd: HWND) -> bool {
 }
 
 /// Prompts for destination, encoding, line ending and BOM, then saves. Returns `true` on success.
+/// Refuses to save while a background load is in progress.
 pub fn save_as(frame_hwnd: HWND) -> bool {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return false };
+    if view::is_loading(view_hwnd) {
+        frame::flash_status(frame_hwnd, "読み込み中は保存できません");
+        return false;
+    }
     let Some((path, opts)) = view::save_target(view_hwnd) else { return false };
     let choice = match run_save_as_dialog(
         frame_hwnd,
@@ -568,15 +951,19 @@ pub fn save_view_to_path(
     path: &Path,
     options: SaveOptions,
 ) -> std::result::Result<(), SaveError> {
+    if view::is_loading(view_hwnd) {
+        return Err(std::io::Error::other("cannot save while loading").into());
+    }
     let Some((table, state_id)) = view::snapshot_for_save(view_hwnd) else {
         return Err(std::io::Error::other("view unavailable").into());
     };
-    save_file(&table, path, &options)?;
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let abs = resolve_absolute_path(path);
+    save_file(&table, &abs, &options)?;
+    let filename = abs.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let detected_lang = DocumentState::detect_language(&table, filename, language_registry());
     view::mark_saved(
         view_hwnd,
-        path.to_path_buf(),
+        abs,
         options.encoding,
         options.bom,
         options.line_ending,
@@ -590,7 +977,7 @@ pub fn save_view_to_path(
 
 pub fn revert(frame_hwnd: HWND) {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return };
-    let Some(path) = view::path_of(view_hwnd) else { return };
+    let Some((path, disk_enc)) = view::revert_target(view_hwnd) else { return };
     let (name, dirty) = view::title_info(view_hwnd).unwrap_or_else(|| ("名称未設定".into(), false));
     if dirty {
         let msg = format!("「{name}」への変更を破棄して、最後に保存した状態に戻しますか？");
@@ -598,7 +985,7 @@ pub fn revert(frame_hwnd: HWND) {
             return;
         }
     }
-    start_async_load(frame_hwnd, path, None);
+    start_async_load(frame_hwnd, path, disk_enc);
 }
 
 pub fn duplicate(frame_hwnd: HWND) {
@@ -625,7 +1012,7 @@ pub fn reopen_with_encoding(frame_hwnd: HWND, encoding: TextEncoding) {
 pub fn reveal_in_explorer(frame_hwnd: HWND) {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return };
     let Some(path) = view::path_of(view_hwnd) else { return };
-    let clean = strip_verbatim_prefix(&path);
+    let clean = display_path(&path);
     let args = wide(&format!("/select,\"{clean}\""));
     unsafe {
         ShellExecuteW(
@@ -662,7 +1049,7 @@ pub fn handle_drop_files(frame_hwnd: HWND, hdrop: HDROP) {
         DragFinish(hdrop);
     }
     for p in paths {
-        open_path_in_app(frame_hwnd, p);
+        let _ = open_path_in_app(Some(frame_hwnd), p);
     }
 }
 
@@ -693,45 +1080,94 @@ pub fn confirm_close(frame_hwnd: HWND) -> bool {
     }
 }
 
-// MARK: Single-instance WM_COPYDATA forwarding
+// MARK: Single-instance mutex & WM_COPYDATA forwarding
 
-/// Checks if another LightWrite instance is running. If so, forwards `paths` via `WM_COPYDATA`
-/// and returns `None` (caller should exit 0). Otherwise returns the held mutex handle.
-pub fn acquire_single_instance_or_forward(paths: &[PathBuf]) -> Option<HANDLE> {
-    if is_automated_run() {
-        return Some(HANDLE::default());
+/// RAII holder for the single-instance mutex handle, releasing ownership cleanly on drop.
+pub struct SingleInstanceGuard {
+    mutex: HANDLE,
+    owned: bool,
+}
+
+impl SingleInstanceGuard {
+    pub fn unowned() -> Self {
+        Self { mutex: HANDLE::default(), owned: false }
     }
+
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
+
+    pub fn release(&mut self) {
+        if !self.mutex.is_invalid() {
+            unsafe {
+                if self.owned {
+                    let _ = ReleaseMutex(self.mutex);
+                }
+                let _ = CloseHandle(self.mutex);
+            }
+            self.mutex = HANDLE::default();
+            self.owned = false;
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Outcome of attempting to acquire ownership of a named Win32 mutex without blocking.
+pub enum MutexAcquire {
+    Acquired(SingleInstanceGuard),
+    HeldByOther(HANDLE),
+    Failed(Error),
+}
+
+/// Attempts to create or acquire ownership of the named mutex `name` without blocking.
+pub fn try_acquire_named_mutex(name: PCWSTR) -> MutexAcquire {
     unsafe {
-        let Ok(mutex) = CreateMutexW(None, false, w!("Local\\LightWriteSingleInstanceMutex"))
-        else {
-            return Some(HANDLE::default());
+        let mutex = match CreateMutexW(None, true, name) {
+            Ok(h) => h,
+            Err(e) => return MutexAcquire::Failed(e),
         };
         if GetLastError() != ERROR_ALREADY_EXISTS {
-            return Some(mutex);
+            // We created the mutex with `bInitialOwner = true`, so we own it now.
+            return MutexAcquire::Acquired(SingleInstanceGuard { mutex, owned: true });
         }
-        // Another instance owns the mutex; locate its top-level frame window.
-        let mut target = HWND::default();
-        for _ in 0..10 {
-            if let Ok(hwnd) = FindWindowW(w!("LightWriteFrame"), PCWSTR::null()) {
-                if !hwnd.is_invalid() {
-                    target = hwnd;
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        // The mutex already existed (`bInitialOwner` was ignored): try a non-blocking wait to
+        // take ownership if the previous owner released it or exited abnormally (`WAIT_ABANDONED`).
+        let wait = WaitForSingleObject(mutex, 0);
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            MutexAcquire::Acquired(SingleInstanceGuard { mutex, owned: true })
+        } else {
+            MutexAcquire::HeldByOther(mutex)
         }
-        if target.is_invalid() {
-            // Existing instance has no frame yet or exited; continue starting up.
-            return Some(mutex);
-        }
+    }
+}
 
+fn find_primary_message_window() -> Option<HWND> {
+    unsafe {
+        let hwnd = FindWindowExW(Some(HWND_MESSAGE), None, MSG_WINDOW_CLASS, MSG_WINDOW_TITLE).ok()?;
+        if hwnd.is_invalid() {
+            None
+        } else {
+            Some(hwnd)
+        }
+    }
+}
+
+fn forward_paths_to_window(target: HWND, paths: &[PathBuf]) -> bool {
+    let Some(payload) = encode_paths_payload(paths) else {
+        log("WM_COPYDATA handoff skipped: paths payload could not be encoded");
+        return false;
+    };
+    unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(target, Some(&mut pid));
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-
-        let payload = encode_paths_payload(paths);
         let cds = COPYDATASTRUCT {
             dwData: COPYDATA_OPEN_FILES,
             cbData: payload.len() as u32,
@@ -751,30 +1187,149 @@ pub fn acquire_single_instance_or_forward(paths: &[PathBuf]) -> Option<HANDLE> {
             5000,
             Some(&mut sent),
         );
-        if ok.0 != 0 && sent != 0 {
-            let _ = CloseHandle(mutex);
+        if ok.0 == 0 {
+            log(&format!("WM_COPYDATA handoff failed: {:?}", GetLastError()));
+            return false;
+        }
+        sent != 0
+    }
+}
+
+/// Checks if another LightWrite instance owns the single-instance mutex. If so, forwards `paths`
+/// via `WM_COPYDATA` to its `HWND_MESSAGE` window and returns `None` (caller should exit 0).
+/// If handoff fails (timeout or access denied), opens in this process as a fallback.
+pub fn acquire_single_instance_or_forward(paths: &[PathBuf]) -> Option<SingleInstanceGuard> {
+    if is_automated_run() {
+        return Some(SingleInstanceGuard::unowned());
+    }
+    match try_acquire_named_mutex(SINGLE_INSTANCE_MUTEX) {
+        MutexAcquire::Acquired(guard) => Some(guard),
+        MutexAcquire::HeldByOther(mutex) => {
+            // Wait briefly for the primary instance's message-only window to come up, while
+            // also taking over ownership if the primary exits before creating it.
+            let mut target = None;
+            for _ in 0..40 {
+                if let Some(hwnd) = find_primary_message_window() {
+                    target = Some(hwnd);
+                    break;
+                }
+                let wait = unsafe { WaitForSingleObject(mutex, 0) };
+                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                    return Some(SingleInstanceGuard { mutex, owned: true });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if let Some(hwnd) = target {
+                if forward_paths_to_window(hwnd, paths) {
+                    unsafe {
+                        let _ = CloseHandle(mutex);
+                    }
+                    return None;
+                }
+            } else {
+                log("single-instance handoff timed out waiting for message window");
+            }
+            // Check once more if the primary released the mutex while we were trying to hand off.
+            let wait = unsafe { WaitForSingleObject(mutex, 0) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Some(SingleInstanceGuard { mutex, owned: true })
+            } else {
+                unsafe {
+                    let _ = CloseHandle(mutex);
+                }
+                Some(SingleInstanceGuard::unowned())
+            }
+        }
+        MutexAcquire::Failed(err) => {
+            log(&format!("single-instance mutex failed: {err}"));
+            if let Some(hwnd) = find_primary_message_window() {
+                if forward_paths_to_window(hwnd, paths) {
+                    return None;
+                }
+            }
+            Some(SingleInstanceGuard::unowned())
+        }
+    }
+}
+
+/// Encodes absolute paths into a bounded, length-prefixed UTF-16LE payload, preserving verbatim
+/// (`\\?\`) prefixes and unpaired UTF-16 surrogates losslessly.
+pub fn encode_paths_payload(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let abs = resolve_absolute_path(p);
+        if !abs.is_absolute() {
             return None;
         }
-        Some(mutex)
-    }
-}
-
-fn encode_paths_payload(paths: &[PathBuf]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (i, p) in paths.iter().enumerate() {
-        let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
-        let s = strip_verbatim_prefix(&abs);
-        if i > 0 {
-            out.push(0);
+        let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        if units.is_empty() || units.contains(&0) {
+            return None;
         }
-        out.extend_from_slice(s.as_bytes());
+        let byte_len = units.len().checked_mul(2)?;
+        let record_len = byte_len.checked_add(4)?;
+        if out.len().checked_add(record_len)? > MAX_COPYDATA_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&(byte_len as u32).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
     }
-    out
+    Some(out)
 }
 
-/// Handles `WM_COPYDATA` in `frame::wndproc`: copies paths out immediately and posts
-/// `WM_APP_OPEN_PATHS` so the sender never blocks on file loading or dialogs.
-pub fn receive_copydata(frame_hwnd: HWND, lparam: LPARAM) -> bool {
+/// Validates and decodes a `WM_COPYDATA` UTF-16LE path payload. Rejects null buffers with
+/// nonzero length, odd byte counts, oversize or truncated buffers, interior NULs, and relative paths.
+pub fn decode_paths_payload(cb_data: u32, lp_data: *const c_void) -> Option<Vec<PathBuf>> {
+    if cb_data == 0 {
+        return Some(Vec::new());
+    }
+    if lp_data.is_null() {
+        return None;
+    }
+    let total = cb_data as usize;
+    if total > MAX_COPYDATA_BYTES || !total.is_multiple_of(2) {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(lp_data as *const u8, total) };
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < bytes.len() {
+        if bytes.len() - pos < 4 {
+            return None;
+        }
+        let byte_len =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        pos += 4;
+        if byte_len == 0 || !byte_len.is_multiple_of(2) || byte_len > bytes.len() - pos {
+            return None;
+        }
+        let slice = &bytes[pos..pos + byte_len];
+        pos += byte_len;
+        let mut units = Vec::with_capacity(byte_len / 2);
+        for chunk in slice.chunks_exact(2) {
+            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if u == 0 {
+                return None;
+            }
+            units.push(u);
+        }
+        let path = PathBuf::from(OsString::from_wide(&units));
+        if !path.is_absolute() {
+            return None;
+        }
+        out.push(path);
+    }
+    Some(out)
+}
+
+/// Handles `WM_COPYDATA` on the process-lifetime `HWND_MESSAGE` window: validates and copies
+/// paths immediately, then posts `WM_APP_OPEN_PATHS` and checks its return value before acknowledging.
+pub fn receive_copydata(msg_hwnd: HWND, lparam: LPARAM) -> bool {
+    if app::is_shutting_down() {
+        return false;
+    }
     let ptr = lparam.0 as *const COPYDATASTRUCT;
     if ptr.is_null() {
         return false;
@@ -783,38 +1338,38 @@ pub fn receive_copydata(frame_hwnd: HWND, lparam: LPARAM) -> bool {
     if cds.dwData != COPYDATA_OPEN_FILES {
         return false;
     }
-    let paths: Vec<PathBuf> = if cds.cbData > 0 && !cds.lpData.is_null() {
-        let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
-        bytes
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| PathBuf::from(String::from_utf8_lossy(s).into_owned()))
-            .collect()
-    } else {
-        Vec::new()
+    let Some(paths) = decode_paths_payload(cds.cbData, cds.lpData) else {
+        log("WM_COPYDATA rejected: malformed payload");
+        return false;
     };
-    QUEUED_OPEN_PATHS.with(|q| q.borrow_mut().extend(paths));
-    unsafe {
-        if IsIconic(frame_hwnd).as_bool() {
-            let _ = ShowWindow(frame_hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(frame_hwnd);
-        let _ = PostMessageW(Some(frame_hwnd), WM_APP_OPEN_PATHS, WPARAM(0), LPARAM(0));
+    QUEUED_OPEN_REQUESTS.with(|q| q.borrow_mut().push(paths));
+    let posted = unsafe { PostMessageW(Some(msg_hwnd), WM_APP_OPEN_PATHS, WPARAM(0), LPARAM(0)) };
+    if let Err(e) = posted {
+        QUEUED_OPEN_REQUESTS.with(|q| {
+            let _ = q.borrow_mut().pop();
+        });
+        log(&format!("PostMessageW(WM_APP_OPEN_PATHS) failed: {e}"));
+        return false;
     }
     true
 }
 
-pub fn process_queued_open_paths(frame_hwnd: HWND) {
-    let paths = QUEUED_OPEN_PATHS.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    for p in paths {
-        open_path_in_app(frame_hwnd, p);
-    }
-    unsafe {
-        if IsIconic(frame_hwnd).as_bool() {
-            let _ = ShowWindow(frame_hwnd, SW_RESTORE);
+pub fn process_queued_open_requests() {
+    let requests = QUEUED_OPEN_REQUESTS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for paths in requests {
+        if paths.is_empty() {
+            if let Some(target) = app::open_frames().last().copied() {
+                bring_frame_to_front(target);
+            } else {
+                let _ = frame::open(None);
+            }
+        } else {
+            for p in paths {
+                let _ = open_path_in_app(None, p);
+            }
         }
-        let _ = SetForegroundWindow(frame_hwnd);
     }
+    app::quit_if_no_windows();
 }
 
 // MARK: Helpers
@@ -837,16 +1392,5 @@ fn confirm_yes_no(owner: HWND, message: &str) -> bool {
             PCWSTR(caption.as_ptr()),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDYES
-    }
-}
-
-fn strip_verbatim_prefix(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        s.into_owned()
     }
 }

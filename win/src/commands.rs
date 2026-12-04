@@ -456,9 +456,11 @@ pub fn build_menu() -> Result<MenuHandles> {
 }
 
 /// Refreshes File menu item states and rebuilds the Recent Files submenu.
-pub fn update_file_menu(handles: &MenuHandles, has_path: bool, recent: &[String]) {
+pub fn update_file_menu(handles: &MenuHandles, has_path: bool, loading: bool, recent: &[String]) {
     let flag = |enabled: bool| MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
     unsafe {
+        let _ = EnableMenuItem(handles.file_menu, Command::Save as u32, flag(!loading));
+        let _ = EnableMenuItem(handles.file_menu, Command::SaveAs as u32, flag(!loading));
         let _ = EnableMenuItem(handles.file_menu, Command::Revert as u32, flag(has_path));
         let _ = EnableMenuItem(handles.file_menu, Command::RevealInExplorer as u32, flag(has_path));
         // Enable or gray out every item in the Reopen with Encoding submenu.

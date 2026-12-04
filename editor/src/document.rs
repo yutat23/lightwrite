@@ -75,6 +75,8 @@ pub struct DocumentState {
     pub language_name: Option<String>,
     saved_state_id: u64,
     metadata_dirty: bool,
+    disk_encoding: Option<TextEncoding>,
+    disk_has_bom: bool,
 }
 
 impl Default for DocumentState {
@@ -96,6 +98,8 @@ impl DocumentState {
             language_name: None,
             saved_state_id: 0,
             metadata_dirty: false,
+            disk_encoding: None,
+            disk_has_bom: false,
         }
     }
 
@@ -103,6 +107,18 @@ impl DocumentState {
     #[inline]
     pub fn saved_state_id(&self) -> u64 {
         self.saved_state_id
+    }
+
+    /// Last encoding confirmed on disk (from load or save), independent of unsaved format choices.
+    #[inline]
+    pub fn disk_encoding(&self) -> Option<TextEncoding> {
+        self.disk_encoding
+    }
+
+    /// Whether the last on-disk version had a BOM.
+    #[inline]
+    pub fn disk_has_bom(&self) -> bool {
+        self.disk_has_bom
     }
 
     /// True if the document has unsaved text edits or unsaved encoding/EOL/BOM changes.
@@ -201,10 +217,13 @@ impl DocumentState {
         self.language_name = language_name;
         self.saved_state_id = state_id;
         self.metadata_dirty = false;
+        self.disk_encoding = Some(encoding);
+        self.disk_has_bom = has_bom && encoding.supports_bom();
     }
 
-    /// Creates a clean untitled duplicate preserving encoding, BOM, line ending and language.
-    pub fn duplicated(&self, state_id: u64) -> Self {
+    /// Creates an untitled duplicate preserving encoding, BOM, line ending and language.
+    /// When `has_content` is true, the duplicate stays dirty until its first successful save.
+    pub fn duplicated(&self, state_id: u64, has_content: bool) -> Self {
         Self {
             encoding: self.encoding,
             has_bom: self.has_bom && self.encoding.supports_bom(),
@@ -214,7 +233,9 @@ impl DocumentState {
             file_size: 0,
             language_name: self.language_name.clone(),
             saved_state_id: state_id,
-            metadata_dirty: false,
+            metadata_dirty: has_content,
+            disk_encoding: None,
+            disk_has_bom: false,
         }
     }
 
@@ -229,6 +250,8 @@ impl DocumentState {
         self.encoding = encoding;
         self.has_bom = has_bom && encoding.supports_bom();
         self.line_ending = line_ending;
+        self.disk_encoding = Some(encoding);
+        self.disk_has_bom = self.has_bom;
         self.mark_saved(state_id);
     }
 

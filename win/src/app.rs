@@ -33,6 +33,7 @@ thread_local! {
     /// An IME composition is in progress in some editor (accelerators must not take its keys).
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
     static EXIT_CODE: Cell<i32> = const { Cell::new(0) };
+    static SHUTTING_DOWN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn next_doc_id() -> u64 {
@@ -61,18 +62,29 @@ pub fn window_opened(doc_id: u64, hwnd: HWND) {
     FRAMES.with(|f| f.borrow_mut().push((doc_id, hwnd)));
 }
 
-/// Quits after the last window closes.
+/// True once the last window has closed with no pending open requests and shutdown has begun.
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.with(|s| s.get())
+}
+
+/// Quits after the last window closes, unless a `WM_COPYDATA` open request is still pending.
 pub fn window_closed(hwnd: HWND) {
-    let (removed_id, left) = FRAMES.with(|f| {
+    let removed_id = FRAMES.with(|f| {
         let mut list = f.borrow_mut();
         let id = list.iter().find(|&&(_, h)| h == hwnd).map(|&(id, _)| id);
         list.retain(|&(_, h)| h != hwnd);
-        (id, list.len())
+        id
     });
     if let Some(doc_id) = removed_id {
         grep::clear_pending_jump(doc_id);
     }
-    if left == 0 {
+    quit_if_no_windows();
+}
+
+pub fn quit_if_no_windows() {
+    let left = FRAMES.with(|f| f.borrow().len());
+    if left == 0 && !file::has_pending_open_requests() {
+        SHUTTING_DOWN.with(|s| s.set(true));
         grep::shutdown();
         unsafe { PostQuitMessage(EXIT_CODE.with(|c| c.get())) };
     }
@@ -124,8 +136,8 @@ fn start() -> Result<i32> {
             Some(shell::Cli::Unregister { quiet }) => return Ok(shell::run_registration(false, quiet)),
             _ => {}
         }
-        let paths: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
-        let Some(instance_mutex) = file::acquire_single_instance_or_forward(&paths) else {
+        let paths = file::resolve_cli_paths(args);
+        let Some(mut instance_guard) = file::acquire_single_instance_or_forward(&paths) else {
             return Ok(0);
         };
 
@@ -150,16 +162,18 @@ fn start() -> Result<i32> {
         view::register()?;
         statusbar::register()?;
         grep::register()?;
+        file::register_message_window()?;
+        file::create_message_window()?;
 
         if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
             selftest::start()?;
         } else if let Ok(path) = std::env::var("LIGHTWRITE_BENCH_FILE") {
-            selftest::start_bench(PathBuf::from(path))?;
+            selftest::start_bench(file::resolve_absolute_path(&PathBuf::from(path)))?;
         } else if paths.is_empty() {
             frame::open(None)?;
         } else {
             for p in paths {
-                frame::open(Some(p))?;
+                file::open_path_in_app(None, p)?;
             }
         }
 
@@ -175,16 +189,16 @@ fn start() -> Result<i32> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        SHUTTING_DOWN.with(|s| s.set(true));
         grep::shutdown();
+        file::destroy_message_window();
         let _ = DestroyAcceleratorTable(accel);
         // Release the COM objects now: thread-local destructors would run during process exit,
         // after Direct2D and DirectWrite may have been unloaded.
         SHARED.with(|s| s.borrow_mut().take());
         log("exit");
         OleUninitialize();
-        if !instance_mutex.is_invalid() {
-            let _ = CloseHandle(instance_mutex);
-        }
+        instance_guard.release();
         Ok(msg.wParam.0 as i32)
     }
 }

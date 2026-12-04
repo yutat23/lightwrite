@@ -292,8 +292,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some((menus, view)) = with_state(hwnd, |f: &mut Frame| (f.menus, f.view)) {
                     if popup == menus.file_menu || popup == menus.recent_menu || popup == menus.reopen_menu {
                         let has_path = view::path_of(view).is_some();
-                        let recent = file::recent_entries();
-                        commands::update_file_menu(&menus, has_path, &recent);
+                        let loading = view::is_loading(view);
+                        let recent = file::recent_display_entries();
+                        commands::update_file_menu(&menus, has_path, loading, &recent);
                     }
                     if popup == menus.view_menu
                         || popup == menus.lang_menu
@@ -344,21 +345,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_DROPFILES => {
                 file::handle_drop_files(hwnd, HDROP(wparam.0 as *mut c_void));
-                LRESULT(0)
-            }
-            WM_COPYDATA => {
-                if file::receive_copydata(hwnd, lparam) {
-                    LRESULT(1)
-                } else {
-                    LRESULT(0)
-                }
-            }
-            file::WM_APP_LOAD_DONE => {
-                file::drain_load_results();
-                LRESULT(0)
-            }
-            file::WM_APP_OPEN_PATHS => {
-                file::process_queued_open_paths(hwnd);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {

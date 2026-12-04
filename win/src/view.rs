@@ -66,12 +66,25 @@ pub(crate) struct Target {
     size: (u32, u32),
 }
 
+/// Result of matching a completed background load against the view's current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadMatch {
+    /// Request ID does not match (superseded by a newer load or no load in progress).
+    Stale,
+    /// Request ID matches and the document has not changed since the load began.
+    Ready,
+    /// Request ID matches, but the document was modified while the load was running.
+    DocumentChanged,
+}
+
 pub struct View {
     pub(crate) hwnd: HWND,
     pub(crate) doc_id: u64,
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) load_req_id: u64,
     pub(crate) loading: bool,
+    pub(crate) pending_load_path: Option<PathBuf>,
+    pub(crate) load_base_state_id: u64,
     /// Where dragged text would be dropped (drawn as a caret while a drag is over the window).
     pub(crate) drop_caret: Option<usize>,
     pub model: TextModel,
@@ -193,7 +206,8 @@ fn create_inner(
 /// File name and whether there are unsaved changes, for the window title.
 pub fn title_info(view: HWND) -> Option<(String, bool)> {
     with_state(view, |v: &mut View| {
-        let name = v.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let display_path = v.path.as_ref().or(v.pending_load_path.as_ref());
+        let name = display_path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         (name.unwrap_or_else(|| "名称未設定".into()), v.is_dirty())
     })
 }
@@ -211,6 +225,25 @@ pub fn path_of(view: HWND) -> Option<PathBuf> {
     with_state(view, |v: &mut View| v.path.clone()).flatten()
 }
 
+pub fn pending_load_path(view: HWND) -> Option<PathBuf> {
+    with_state(view, |v: &mut View| v.pending_load_path.clone()).flatten()
+}
+
+/// Committed and/or currently loading paths associated with this view.
+pub fn open_paths(view: HWND) -> Vec<PathBuf> {
+    with_state(view, |v: &mut View| {
+        let mut out = Vec::new();
+        if let Some(p) = &v.path {
+            out.push(p.clone());
+        }
+        if let Some(p) = &v.pending_load_path {
+            out.push(p.clone());
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
 pub fn is_loading(view: HWND) -> bool {
     with_state(view, |v: &mut View| v.loading) == Some(true)
 }
@@ -218,20 +251,23 @@ pub fn is_loading(view: HWND) -> bool {
 /// True if this view is an untouched, empty, untitled document that can host a newly opened file.
 pub fn is_reusable_empty(view: HWND) -> bool {
     with_state(view, |v: &mut View| {
-        v.path.is_none() && !v.loading && v.model.table().is_empty() && !v.is_dirty()
+        v.path.is_none()
+            && v.pending_load_path.is_none()
+            && !v.loading
+            && v.model.table().is_empty()
+            && !v.is_dirty()
     }) == Some(true)
 }
 
-pub fn begin_load(view: HWND, path: PathBuf) -> Option<(u64, u64, Arc<AtomicBool>)> {
+pub fn begin_load(view: HWND, path: PathBuf) -> Option<(u64, u64, u64, Arc<AtomicBool>)> {
     let ids = with_state(view, |v: &mut View| {
         v.load_req_id = v.load_req_id.wrapping_add(1);
         v.loading = true;
-        if v.path.is_none() {
-            v.path = Some(path);
-        }
+        v.pending_load_path = Some(path);
+        v.load_base_state_id = v.model.state_id();
         v.title_changed = true;
         v.status_changed = true;
-        (v.doc_id, v.load_req_id, Arc::clone(&v.alive))
+        (v.doc_id, v.load_req_id, v.load_base_state_id, Arc::clone(&v.alive))
     });
     finish(view);
     ids
@@ -243,16 +279,23 @@ pub fn mark_closing(view: HWND) {
     });
 }
 
-pub fn matches_load_req(view: HWND, req_id: u64) -> bool {
-    with_state(view, |v: &mut View| v.loading && v.load_req_id == req_id) == Some(true)
+pub fn check_load_result(view: HWND, req_id: u64, base_state_id: u64) -> LoadMatch {
+    with_state(view, |v: &mut View| {
+        if !v.loading || v.load_req_id != req_id {
+            LoadMatch::Stale
+        } else if v.model.state_id() != base_state_id || v.comp.is_some() {
+            LoadMatch::DocumentChanged
+        } else {
+            LoadMatch::Ready
+        }
+    })
+    .unwrap_or(LoadMatch::Stale)
 }
 
 pub fn cancel_load(view: HWND) {
     with_state(view, |v: &mut View| {
         v.loading = false;
-        if v.model.table().is_empty() && !v.is_dirty() {
-            v.path = None;
-        }
+        v.pending_load_path = None;
         v.title_changed = true;
         v.status_changed = true;
     });
@@ -267,11 +310,32 @@ pub fn apply_loaded_doc(view: HWND, path: PathBuf, loaded: LoadedDocument) -> Op
 }
 
 pub fn save_target(view: HWND) -> Option<(Option<PathBuf>, SaveOptions)> {
-    with_state(view, |v: &mut View| (v.path.clone(), v.doc.save_options()))
+    with_state(view, |v: &mut View| {
+        if v.loading {
+            None
+        } else {
+            Some((v.path.clone(), v.doc.save_options()))
+        }
+    })
+    .flatten()
 }
 
 pub fn snapshot_for_save(view: HWND) -> Option<(PieceTable, u64)> {
-    with_state(view, |v: &mut View| (v.model.table().clone(), v.model.state_id()))
+    with_state(view, |v: &mut View| {
+        if v.loading {
+            None
+        } else {
+            Some((v.model.table().clone(), v.model.state_id()))
+        }
+    })
+    .flatten()
+}
+
+pub fn revert_target(view: HWND) -> Option<(PathBuf, Option<TextEncoding>)> {
+    with_state(view, |v: &mut View| {
+        v.path.clone().map(|p| (p, v.doc.disk_encoding()))
+    })
+    .flatten()
 }
 
 pub fn mark_saved(
@@ -300,7 +364,7 @@ pub fn mark_saved(
 pub fn snapshot_for_duplicate(view: HWND) -> Option<(PieceTable, DocumentState)> {
     with_state(view, |v: &mut View| {
         let table = v.model.table().clone();
-        let doc = v.doc.duplicated(0);
+        let doc = v.doc.duplicated(0, !table.is_empty());
         (table, doc)
     })
 }
@@ -417,12 +481,14 @@ impl View {
         initial: Option<(PieceTable, DocumentState)>,
     ) -> Result<View> {
         let s = settings::current();
-        let (table, mut doc) = match initial {
-            Some((t, d)) => (t, d),
-            None => (PieceTable::new(), DocumentState::new(&s)),
+        let (table, mut doc, mark_clean) = match initial {
+            Some((t, d)) => (t, d, false),
+            None => (PieceTable::new(), DocumentState::new(&s), true),
         };
         let model = TextModel::new(table);
-        doc.mark_saved(model.state_id());
+        if mark_clean {
+            doc.mark_saved(model.state_id());
+        }
         let tab_width = s.tab_width_for(doc.language_name.as_deref());
         let soft_tabs = s.soft_tabs_for(doc.language_name.as_deref());
         let font_size = (s.font_size as f32).clamp(6.0, 72.0);
@@ -444,6 +510,8 @@ impl View {
             alive: Arc::new(AtomicBool::new(true)),
             load_req_id: 0,
             loading: false,
+            pending_load_path: None,
+            load_base_state_id: 0,
             drop_caret: None,
             model,
             path: None,
@@ -521,6 +589,7 @@ impl View {
     pub(crate) fn apply_loaded(&mut self, path: PathBuf, loaded: LoadedDocument) -> Option<String> {
         let s = settings::current();
         self.loading = false;
+        self.pending_load_path = None;
         self.comp = None;
         // The old text's rectangle and drag do not apply to the new one.
         self.rect = None;

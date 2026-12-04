@@ -2,13 +2,17 @@
 //! Both run in a real window on the UI thread, log to `LIGHTWRITE_LOG`, close their windows and
 //! leave the result in the process exit code.
 
+use std::ffi::{c_void, OsString};
 use std::fs;
-use std::path::PathBuf;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lightwrite_core::load::{LineEnding, TextEncoding};
 use lightwrite_core::model::{EditKind, Selection};
+use lightwrite_core::PieceTable;
 use lightwrite_editor::commands::ClipboardKind;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT};
 use lightwrite_core::save::{encode_to_vec, SaveError, SaveOptions};
 use lightwrite_editor::document::{
@@ -22,10 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::Command;
+use crate::file::{LoadedDocument, MutexAcquire, COPYDATA_OPEN_FILES};
 use crate::grep::{TestFormValues, TestResultRow};
 use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
-use crate::util::log;
+use crate::util::{log, wide};
 use crate::view::View;
 use crate::{app, clipboard, file, frame, grep, statusbar, view};
 
@@ -413,15 +418,23 @@ pub fn start() -> Result<()> {
 
     edit_checks(view, &mut c);
     file_and_status_checks(hwnd, view, &mut c);
+    file_review_fix_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
     dnd_checks(view, &mut c);
     shell_checks(&mut c);
     manifest_checks(&mut c);
+    let final_frame = last_window_copydata_check(hwnd, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
-    close(hwnd);
+    if let Some(f) = final_frame {
+        close(f);
+    }
+    for f in app::open_frames() {
+        close(f);
+    }
+    app::quit_if_no_windows();
     Ok(())
 }
 
@@ -811,21 +824,46 @@ fn file_and_status_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         Some(LoadWarning::LargeFile),
     );
 
-    // 5. Duplicate creates a clean untitled window with copied text and metadata.
+    // 5. Populated duplicate stays dirty until its first save; empty duplicate starts clean.
     if let Some((dup_table, dup_doc)) = view::snapshot_for_duplicate(view) {
         if let Ok(dup_frame) = frame::open_duplicated(dup_table, dup_doc) {
             if let Some(dup_view) = frame::view_of(dup_frame) {
                 view::with_view(dup_view, |v| {
                     c.check("duplicate has no path", v.path.is_none());
-                    c.check("duplicate is clean", !v.is_dirty());
+                    c.check("populated duplicate is dirty until saved", v.is_dirty());
                     c.eq("duplicate text", text(v), "a\nb\nc\n".to_string());
                     c.eq("duplicate line ending", v.doc.line_ending, LineEnding::Crlf);
+                    // Editing and undoing still keeps the populated duplicate dirty until saved.
+                    v.insert_text("x", EditKind::Typing);
+                    v.command(Command::Undo);
+                    c.check("populated duplicate stays dirty after undo", v.is_dirty());
                 });
+                let dup_save_path = dir.join("dup_saved.txt");
+                let dup_saved = file::save_view_to_path(
+                    dup_view,
+                    &dup_save_path,
+                    SaveOptions::new(TextEncoding::Utf8, false, LineEnding::Crlf),
+                );
+                c.check("populated duplicate saves cleanly", dup_saved.is_ok());
+                c.check("populated duplicate is clean after first save", !view::is_dirty(dup_view));
             }
             frame::force_close(dup_frame);
         } else {
             c.check("open_duplicated succeeds", false);
         }
+    }
+    if let Ok(empty_src_frame) = frame::open(None) {
+        if let Some(empty_src_view) = frame::view_of(empty_src_frame) {
+            if let Some((dup_table, dup_doc)) = view::snapshot_for_duplicate(empty_src_view) {
+                if let Ok(dup_empty_frame) = frame::open_duplicated(dup_table, dup_doc) {
+                    if let Some(dup_empty_view) = frame::view_of(dup_empty_frame) {
+                        c.check("empty duplicate starts clean", !view::is_dirty(dup_empty_view));
+                    }
+                    frame::force_close(dup_empty_frame);
+                }
+            }
+        }
+        frame::force_close(empty_src_frame);
     }
 
     // 6. Status bar formatting and Direct2D rendering.
@@ -843,6 +881,530 @@ fn file_and_status_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn make_test_loaded(content: &str) -> LoadedDocument {
+    LoadedDocument {
+        table: PieceTable::from_string(content),
+        encoding: TextEncoding::Utf8,
+        has_bom: false,
+        line_ending: LineEnding::Lf,
+        mixed_line_endings: false,
+        invalid_sequences: 0,
+        file_size: content.len(),
+        language_name: None,
+    }
+}
+
+fn encode_raw_utf16_record(units: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + units.len() * 2);
+    out.extend_from_slice(&((units.len() * 2) as u32).to_le_bytes());
+    for &u in units {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+/// Checks for the 4c review fixes (items 1-5, 7-12).
+fn file_review_fix_checks(_frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    let dir = std::env::temp_dir().join(format!("lw-selftest-4cfix-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+
+    // Item 1: Pending load path stays separate from committed path; Save and Save As are blocked.
+    let protected_path = dir.join("protected.txt");
+    let _ = fs::write(&protected_path, "do-not-overwrite");
+    if let Ok(f1) = frame::open(None) {
+        if let Some(v1) = frame::view_of(f1) {
+            let began = view::begin_load(v1, protected_path.clone());
+            c.check("item1: begin_load succeeds", began.is_some());
+            c.check("item1: loading flag set", view::is_loading(v1));
+            c.check("item1: committed path stays None while loading", view::path_of(v1).is_none());
+            c.eq(
+                "item1: pending path recorded separately",
+                view::pending_load_path(v1),
+                Some(protected_path.clone()),
+            );
+            c.check("item1: save_target blocked while loading", view::save_target(v1).is_none());
+            c.check("item1: save() blocked while loading", !file::save(f1));
+            c.check("item1: save_as() blocked while loading", !file::save_as(f1));
+            let direct = file::save_view_to_path(
+                v1,
+                &protected_path,
+                SaveOptions::new(TextEncoding::Utf8, false, LineEnding::Crlf),
+            );
+            c.check("item1: save_view_to_path blocked while loading", direct.is_err());
+            c.eq(
+                "item1: file on disk untouched",
+                fs::read_to_string(&protected_path).unwrap_or_default(),
+                "do-not-overwrite".to_string(),
+            );
+            view::cancel_load(v1);
+            c.check("item1: cancel clears loading", !view::is_loading(v1));
+            c.check("item1: cancel clears pending path", view::pending_load_path(v1).is_none());
+            c.check("item1: committed path still None", view::path_of(v1).is_none());
+        }
+        frame::force_close(f1);
+    } else {
+        c.check("item1: open frame", false);
+    }
+
+    // Item 2: Edits made after a load request cause the completed load result to be discarded.
+    let doc_a = dir.join("doc_a.txt");
+    let doc_b = dir.join("doc_b.txt");
+    let _ = fs::write(&doc_a, "initial");
+    let _ = fs::write(&doc_b, "from-disk");
+    if let Ok(f2) = frame::open(None) {
+        if let Some(v2) = frame::view_of(f2) {
+            c.check("item2: load doc_a", file::load_view_sync(v2, &doc_a, None).is_ok());
+            if let Some((doc_id, req_id, base_state_id, _alive)) = view::begin_load(v2, doc_b.clone())
+            {
+                view::with_view(v2, |v| {
+                    v.insert_text(" user-edit", EditKind::Typing);
+                });
+                let queued = file::enqueue_load_result_for_test(
+                    doc_id,
+                    req_id,
+                    base_state_id,
+                    doc_b.clone(),
+                    Ok(make_test_loaded("from-disk")),
+                );
+                c.check("item2: enqueue load result", queued);
+                pump_messages_once();
+                view::with_view(v2, |v| {
+                    c.eq("item2: user edit preserved", text(v), " user-editinitial".to_string());
+                    c.check("item2: document remains dirty", v.is_dirty());
+                    c.check("item2: loading cleared", !v.loading);
+                    c.check("item2: pending path cleared", v.pending_load_path.is_none());
+                });
+                c.eq(
+                    "item2: committed path kept as doc_a",
+                    view::path_of(v2),
+                    Some(file::resolve_absolute_path(&doc_a)),
+                );
+            } else {
+                c.check("item2: begin_load", false);
+            }
+        }
+        frame::force_close(f2);
+    }
+
+    // Item 3: Opening an already-open file (committed or pending load, via normalized path)
+    // brings the existing window to front without creating a duplicate window.
+    if let Ok(f3a) = frame::open(None) {
+        if let Some(v3a) = frame::view_of(f3a) {
+            c.check("item3: load doc_a", file::load_view_sync(v3a, &doc_a, None).is_ok());
+            let frames_before = app::open_frames().len();
+            let alt_case_a = PathBuf::from(
+                doc_a.to_string_lossy().replace('\\', "/").to_uppercase(),
+            );
+            let reopened_a = file::open_path_in_app(None, alt_case_a);
+            c.eq("item3: committed path reuses existing frame", reopened_a.ok(), Some(f3a));
+            c.eq("item3: no extra frame for committed path", app::open_frames().len(), frames_before);
+
+            // Also test a window that is still loading doc_b (pending_load_path only).
+            if let Ok(f3b) = frame::open(None) {
+                if let Some(v3b) = frame::view_of(f3b) {
+                    let _ = view::begin_load(v3b, doc_b.clone());
+                    let frames_with_b = app::open_frames().len();
+                    let verbatim_b =
+                        PathBuf::from(format!(r"\\?\{}", file::resolve_absolute_path(&doc_b).display()));
+                    let reopened_b = file::open_path_in_app(None, verbatim_b);
+                    c.eq("item3: pending load reuses existing frame", reopened_b.ok(), Some(f3b));
+                    c.eq(
+                        "item3: no extra frame for pending load",
+                        app::open_frames().len(),
+                        frames_with_b,
+                    );
+                    view::cancel_load(v3b);
+                }
+                frame::force_close(f3b);
+            }
+        }
+        frame::force_close(f3a);
+    }
+
+    // Item 5: Revert uses the last confirmed on-disk encoding (and BOM), not autodetection.
+    // "日本" in UTF-16LE without BOM is E5 65 2C 67 (no NULs -> autodetect misdetects as Shift_JIS).
+    let utf16_nobom = dir.join("utf16le_nobom.txt");
+    view::with_view(view, |v| {
+        set_text(v, "日本");
+    });
+    let saved_u16 = file::save_view_to_path(
+        view,
+        &utf16_nobom,
+        SaveOptions::new(TextEncoding::Utf16Le, false, LineEnding::Crlf),
+    );
+    c.check("item5: save UTF-16LE no-BOM", saved_u16.is_ok());
+    c.eq("item5: raw UTF-16LE bytes", fs::read(&utf16_nobom).unwrap_or_default(), vec![0xE5, 0x65, 0x2C, 0x67]);
+    view::with_view(view, |v| {
+        v.insert_text("編集", EditKind::Typing);
+        let _ = v.doc.set_encoding(TextEncoding::Utf8);
+        let _ = v.doc.set_bom(true);
+        c.eq("item5: disk_encoding stays UTF-16LE", v.doc.disk_encoding(), Some(TextEncoding::Utf16Le));
+    });
+    c.check("item5: revert UTF-16LE no-BOM succeeds", file::revert_view_sync(view).is_ok());
+    view::with_view(view, |v| {
+        c.eq("item5: reverted UTF-16LE text exact", text(v), "日本".to_string());
+        c.eq("item5: reverted encoding UTF-16LE", v.doc.encoding, TextEncoding::Utf16Le);
+        c.check("item5: reverted BOM false", !v.doc.has_bom);
+        c.check("item5: clean after revert", !v.is_dirty());
+    });
+
+    // Also verify BOM restoration when BOM was toggled off before Revert.
+    let utf8_bom = dir.join("utf8_bom.txt");
+    view::with_view(view, |v| set_text(v, "hello bom"));
+    let _ = file::save_view_to_path(
+        view,
+        &utf8_bom,
+        SaveOptions::new(TextEncoding::Utf8, true, LineEnding::Lf),
+    );
+    view::with_view(view, |v| {
+        let _ = v.doc.set_bom(false);
+        c.check("item5: toggling BOM marks dirty", v.is_dirty());
+    });
+    c.check("item5: revert UTF-8 BOM succeeds", file::revert_view_sync(view).is_ok());
+    view::with_view(view, |v| {
+        c.eq("item5: reverted UTF-8 text", text(v), "hello bom".to_string());
+        c.check("item5: reverted BOM restored", v.doc.has_bom);
+        c.check("item5: clean after BOM revert", !v.is_dirty());
+    });
+
+    // Item 7: Single-instance mutex ownership (contention, release, and WAIT_ABANDONED takeover).
+    let mutex_name_str = format!("Local\\LightWriteSelftestMutex-{}", std::process::id());
+    let mutex_name_w = wide(&mutex_name_str);
+    let first = file::try_acquire_named_mutex(PCWSTR(mutex_name_w.as_ptr()));
+    let mut guard1 = match first {
+        MutexAcquire::Acquired(g) => {
+            c.check("item7: initial mutex acquired and owned", g.is_owned());
+            Some(g)
+        }
+        MutexAcquire::HeldByOther(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            c.check("item7: initial mutex acquired", false);
+            None
+        }
+        MutexAcquire::Failed(_) => {
+            c.check("item7: initial mutex acquired", false);
+            None
+        }
+    };
+    // Another thread must NOT steal ownership while guard1 holds the mutex.
+    let name_for_t1 = mutex_name_str.clone();
+    let contended = std::thread::spawn(move || {
+        let w = wide(&name_for_t1);
+        match file::try_acquire_named_mutex(PCWSTR(w.as_ptr())) {
+            MutexAcquire::HeldByOther(h) => {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                true
+            }
+            _ => false,
+        }
+    })
+    .join()
+    .unwrap_or(false);
+    c.check("item7: second thread sees mutex held by owner", contended);
+
+    // Dropping guard1 releases ownership so another thread can acquire it cleanly.
+    if let Some(ref mut g) = guard1 {
+        g.release();
+    }
+    let name_for_t2 = mutex_name_str.clone();
+    let acquired_after_release = std::thread::spawn(move || {
+        let w = wide(&name_for_t2);
+        match file::try_acquire_named_mutex(PCWSTR(w.as_ptr())) {
+            MutexAcquire::Acquired(g) => g.is_owned(),
+            MutexAcquire::HeldByOther(h) => {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                false
+            }
+            MutexAcquire::Failed(_) => false,
+        }
+    })
+    .join()
+    .unwrap_or(false);
+    c.check("item7: mutex acquired after owner releases", acquired_after_release);
+
+    // Abandoned mutex (owner thread exits without ReleaseMutex): next acquirer takes ownership.
+    let abandon_name = format!("Local\\LightWriteSelftestAbandon-{}", std::process::id());
+    let abandon_for_t = abandon_name.clone();
+    let _ = std::thread::spawn(move || {
+        let w = wide(&abandon_for_t);
+        if let MutexAcquire::Acquired(g) = file::try_acquire_named_mutex(PCWSTR(w.as_ptr())) {
+            std::mem::forget(g);
+        }
+    })
+    .join();
+    let abandon_w = wide(&abandon_name);
+    let took_abandoned = match file::try_acquire_named_mutex(PCWSTR(abandon_w.as_ptr())) {
+        MutexAcquire::Acquired(g) => g.is_owned(),
+        MutexAcquire::HeldByOther(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            false
+        }
+        MutexAcquire::Failed(_) => false,
+    };
+    c.check("item7: abandoned mutex ownership taken over", took_abandoned);
+
+    // Item 8 (part 1): Process-lifetime HWND_MESSAGE exists & PostMessageW failure rolls back queue.
+    let msg_hwnd = file::message_window();
+    c.check("item8: message-only window created", !msg_hwnd.is_invalid());
+    if let Ok(dummy_frame) = frame::open(None) {
+        frame::force_close(dummy_frame); // dummy_frame is now a destroyed (invalid) HWND.
+        let valid_payload = file::encode_paths_payload(std::slice::from_ref(&doc_a)).unwrap_or_default();
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_OPEN_FILES,
+            cbData: valid_payload.len() as u32,
+            lpData: valid_payload.as_ptr() as *mut c_void,
+        };
+        let accepted = file::receive_copydata(dummy_frame, LPARAM(&cds as *const _ as isize));
+        c.check("item8: PostMessageW failure rejects copydata", !accepted);
+        c.check("item8: PostMessageW failure rolls back queue", !file::has_pending_open_requests());
+    }
+
+    // Item 9: Verbatim `\\?\` preservation, display-only stripping, lossless Recent, and strict
+    // WM_COPYDATA payload validation.
+    c.eq(
+        "item9: display strips verbatim drive prefix",
+        file::display_path(Path::new(r"\\?\C:\dir\file.txt")),
+        r"C:\dir\file.txt".to_string(),
+    );
+    c.eq(
+        "item9: display formats verbatim UNC",
+        file::display_path(Path::new(r"\\?\UNC\server\share\file.txt")),
+        r"\\server\share\file.txt".to_string(),
+    );
+    let vol_path = PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\file.txt");
+    c.eq(
+        "item9: display preserves verbatim Volume GUID path",
+        file::display_path(&vol_path),
+        vol_path.to_string_lossy().into_owned(),
+    );
+    let verbatim_drive = PathBuf::from(r"\\?\C:\dir\long_path.txt");
+    let unpaired_units: Vec<u16> = [b'C' as u16, b':' as u16, b'\\' as u16, 0xD800, b'.' as u16, b't' as u16].to_vec();
+    let unpaired_path = PathBuf::from(OsString::from_wide(&unpaired_units));
+
+    // Lossless Recent persistence round-trip (inside selftest's temporary %APPDATA%).
+    file::clear_recent();
+    file::record_recent(&verbatim_drive);
+    file::record_recent(&vol_path);
+    file::record_recent(&unpaired_path);
+    file::init_recent();
+    let stored_recent = file::recent_paths();
+    c.eq("item9: recent count after reload", stored_recent.len(), 3);
+    if stored_recent.len() == 3 {
+        let got_unpaired: Vec<u16> = stored_recent[0].as_os_str().encode_wide().collect();
+        c.eq("item9: recent preserves unpaired UTF-16", got_unpaired, unpaired_units.clone());
+        c.eq("item9: recent preserves Volume GUID verbatim path", stored_recent[1].clone(), vol_path.clone());
+        c.eq("item9: recent preserves verbatim drive prefix", stored_recent[2].clone(), verbatim_drive.clone());
+    }
+    let display_recent = file::recent_display_entries();
+    if display_recent.len() == 3 {
+        c.eq("item9: recent menu keeps Volume GUID", display_recent[1].clone(), vol_path.to_string_lossy().into_owned());
+        c.eq("item9: recent menu strips verbatim drive only", display_recent[2].clone(), r"C:\dir\long_path.txt".to_string());
+    }
+    file::clear_recent();
+
+    // WM_COPYDATA payload round-trip and malformed input rejection.
+    let roundtrip_inputs = vec![verbatim_drive.clone(), vol_path.clone(), unpaired_path.clone()];
+    let encoded = file::encode_paths_payload(&roundtrip_inputs);
+    c.check("item9: encode lossless payload", encoded.is_some());
+    if let Some(buf) = encoded {
+        let decoded = file::decode_paths_payload(buf.len() as u32, buf.as_ptr() as *const c_void);
+        c.check("item9: decode lossless payload", decoded.is_some());
+        if let Some(got) = decoded {
+            c.eq("item9: decoded count", got.len(), 3);
+            if got.len() == 3 {
+                c.eq("item9: copydata preserves verbatim drive", got[0].clone(), verbatim_drive.clone());
+                c.eq("item9: copydata preserves Volume GUID", got[1].clone(), vol_path.clone());
+                let got_u: Vec<u16> = got[2].as_os_str().encode_wide().collect();
+                c.eq("item9: copydata preserves unpaired UTF-16", got_u, unpaired_units.clone());
+            }
+        }
+    }
+    c.eq("item9: empty copydata valid", file::decode_paths_payload(0, std::ptr::null()), Some(Vec::new()));
+    c.check("item9: reject nonzero len with null buffer", file::decode_paths_payload(8, std::ptr::null()).is_none());
+    let odd_buf = [1u8, 2, 3];
+    c.check(
+        "item9: reject odd byte length",
+        file::decode_paths_payload(odd_buf.len() as u32, odd_buf.as_ptr() as *const c_void).is_none(),
+    );
+    let rel_buf = encode_raw_utf16_record(&units("notes.txt"));
+    c.check(
+        "item9: reject relative path",
+        file::decode_paths_payload(rel_buf.len() as u32, rel_buf.as_ptr() as *const c_void).is_none(),
+    );
+    let rooted_rel_buf = encode_raw_utf16_record(&units(r"\notes.txt"));
+    c.check(
+        "item9: reject drive-relative rooted path",
+        file::decode_paths_payload(rooted_rel_buf.len() as u32, rooted_rel_buf.as_ptr() as *const c_void).is_none(),
+    );
+    let drive_rel_buf = encode_raw_utf16_record(&units("C:notes.txt"));
+    c.check(
+        "item9: reject drive-relative path",
+        file::decode_paths_payload(drive_rel_buf.len() as u32, drive_rel_buf.as_ptr() as *const c_void).is_none(),
+    );
+    let nul_units = [b'C' as u16, b':' as u16, b'\\' as u16, b'a' as u16, 0, b'b' as u16];
+    let nul_buf = encode_raw_utf16_record(&nul_units);
+    c.check(
+        "item9: reject interior NUL in path",
+        file::decode_paths_payload(nul_buf.len() as u32, nul_buf.as_ptr() as *const c_void).is_none(),
+    );
+    // Also verify message_wndproc returns 0 for malformed WM_COPYDATA.
+    let bad_cds = COPYDATASTRUCT {
+        dwData: COPYDATA_OPEN_FILES,
+        cbData: rel_buf.len() as u32,
+        lpData: rel_buf.as_ptr() as *mut c_void,
+    };
+    let bad_res = unsafe {
+        SendMessageW(
+            msg_hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&bad_cds as *const _ as isize)),
+        )
+    };
+    c.eq("item9: HWND_MESSAGE rejects malformed WM_COPYDATA", bad_res.0, 0);
+
+    // Item 10: CLI relative paths are resolved against the process working directory.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+    let resolved = file::resolve_cli_paths([
+        "notes.txt",
+        r"sub\file.rs",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\v.txt",
+    ]);
+    c.eq("item10: resolved CLI count", resolved.len(), 3);
+    if resolved.len() == 3 {
+        c.check("item10: relative arg becomes absolute", resolved[0].is_absolute());
+        c.eq("item10: relative arg matches cwd", resolved[0].clone(), cwd.join("notes.txt"));
+        c.eq("item10: nested relative arg matches cwd", resolved[1].clone(), cwd.join("sub").join("file.rs"));
+        c.eq(
+            "item10: verbatim CLI path kept intact",
+            resolved[2].clone(),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\v.txt"),
+        );
+    }
+
+    // Item 11: Failed reload preserves committed path and metadata even for a saved empty file.
+    let empty_saved = dir.join("empty_saved.txt");
+    view::with_view(view, |v| set_text(v, ""));
+    let saved_empty = file::save_view_to_path(
+        view,
+        &empty_saved,
+        SaveOptions::new(TextEncoding::Utf8, true, LineEnding::Lf),
+    );
+    c.check("item11: save empty file", saved_empty.is_ok());
+    let abs_empty = file::resolve_absolute_path(&empty_saved);
+    let _ = fs::remove_file(&empty_saved);
+    if let Some((doc_id, req_id, base_state_id, _alive)) = view::begin_load(view, abs_empty.clone()) {
+        let _ = file::enqueue_load_result_for_test(
+            doc_id,
+            req_id,
+            base_state_id,
+            abs_empty.clone(),
+            Err("simulated disconnect".to_string()),
+        );
+        pump_messages_once();
+        c.check("item11: loading cleared after failed reload", !view::is_loading(view));
+        c.check("item11: pending path cleared", view::pending_load_path(view).is_none());
+        c.eq("item11: committed path preserved on empty doc", view::path_of(view), Some(abs_empty));
+        view::with_view(view, |v| {
+            c.check("item11: BOM metadata preserved", v.doc.has_bom);
+            c.eq("item11: line ending preserved", v.doc.line_ending, LineEnding::Lf);
+            c.check("item11: empty doc remains clean", !v.is_dirty());
+        });
+    } else {
+        c.check("item11: begin_load", false);
+    }
+
+    // Item 12: Closing a loading window still drains its load buffer immediately via HWND_MESSAGE.
+    if let Ok(f_close) = frame::open(None) {
+        if let Some(v_close) = frame::view_of(f_close) {
+            if let Some((doc_id, req_id, base_state_id, _alive)) =
+                view::begin_load(v_close, doc_a.clone())
+            {
+                frame::force_close(f_close);
+                // Simulate a worker that passed `alive` right before the frame closed.
+                let queued = file::enqueue_load_result_for_test(
+                    doc_id,
+                    req_id,
+                    base_state_id,
+                    doc_a.clone(),
+                    Ok(make_test_loaded("large-buffer-payload")),
+                );
+                c.check("item12: late load result posted to HWND_MESSAGE", queued);
+                c.check("item12: result queued before pump", file::queued_load_results() >= 1);
+                pump_messages_once();
+                c.eq("item12: HWND_MESSAGE drained closed window buffer", file::queued_load_results(), 0);
+            } else {
+                frame::force_close(f_close);
+                c.check("item12: begin_load", false);
+            }
+        } else {
+            frame::force_close(f_close);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Item 8 (part 2): A `WM_COPYDATA` open request accepted right before the last window closes
+/// must NOT be lost — closing the last window defers quit and processes the request instead.
+fn last_window_copydata_check(last_frame: HWND, c: &mut Checks) -> Option<HWND> {
+    let dir = std::env::temp_dir().join(format!("lw-selftest-4c-lastwin-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    let target_file = file::resolve_absolute_path(&dir.join("copydata_after_close.txt"));
+    let _ = fs::write(&target_file, "opened-after-last-close");
+
+    let msg_hwnd = file::message_window();
+    let payload = file::encode_paths_payload(std::slice::from_ref(&target_file)).unwrap_or_default();
+    let cds = COPYDATASTRUCT {
+        dwData: COPYDATA_OPEN_FILES,
+        cbData: payload.len() as u32,
+        lpData: payload.as_ptr() as *mut c_void,
+    };
+    let ack = unsafe {
+        SendMessageW(
+            msg_hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const _ as isize)),
+        )
+    };
+    c.eq("item8: WM_COPYDATA acknowledged on HWND_MESSAGE", ack.0, 1);
+    c.check("item8: open request queued", file::has_pending_open_requests());
+
+    // Close the last open window BEFORE pumping `WM_APP_OPEN_PATHS`.
+    frame::force_close(last_frame);
+    c.check("item8: all previous frames closed", app::open_frames().is_empty());
+    c.check("item8: shutdown deferred while open request pending", !app::is_shutting_down());
+
+    // Pump messages so `HWND_MESSAGE` processes `WM_APP_OPEN_PATHS` and opens the new frame.
+    pump_messages_once();
+    let new_frames = app::open_frames();
+    c.eq("item8: new frame opened for queued copydata", new_frames.len(), 1);
+    let opened = new_frames.first().copied();
+    if let Some(nf) = opened {
+        if let Some(nv) = frame::view_of(nf) {
+            c.check("item8: queued copydata file finishes loading", wait_view_loaded(nv, Duration::from_secs(10)));
+            c.eq("item8: queued copydata file path matches", view::path_of(nv), Some(target_file.clone()));
+            view::with_view(nv, |v| {
+                c.eq("item8: queued copydata file text matches", text(v), "opened-after-last-close".to_string());
+            });
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    opened
 }
 
 fn pump_messages_once() {
