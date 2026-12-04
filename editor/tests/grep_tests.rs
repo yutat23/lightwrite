@@ -70,6 +70,7 @@ fn grep_results_grouping_sorting_and_folding() {
             text: "    let foo = 2;".into(),
             matches: Vec::from([8..11]),
             match_len: 3,
+            match_text: String::new(),
         },
         GrepHit {
             path: root.join("src/z.rs"),
@@ -78,6 +79,7 @@ fn grep_results_grouping_sorting_and_folding() {
             text: "foo()".into(),
             matches: Vec::from([0..3]),
             match_len: 3,
+            match_text: String::new(),
         },
     ]);
     results.push_hits(vec![GrepHit {
@@ -87,6 +89,7 @@ fn grep_results_grouping_sorting_and_folding() {
         text: "foo".into(),
         matches: Vec::from([0..3]),
         match_len: 3,
+        match_text: String::new(),
     }]);
 
     assert_eq!(results.file_count(), 2);
@@ -133,6 +136,7 @@ fn hit_display_trims_leading_whitespace_preserves_utf16_matches_and_truncates() 
         text: " \tあ😀xtarget\tend".into(),
         matches: Vec::from([6..12]), // "target"
         match_len: 6,
+        match_text: String::new(),
     };
     let disp = format_hit_display(&hit, 300);
     assert_eq!(disp.line_prefix, "    42  ");
@@ -152,6 +156,7 @@ fn hit_display_trims_leading_whitespace_preserves_utf16_matches_and_truncates() 
         text: "あ😀".repeat(20), // 60 UTF-16 units
         matches: vec![3..9, 40..50],
         match_len: 3,
+        match_text: String::new(),
     };
     let cut = format_hit_display(&long_hit, 10);
     assert!(cut.truncated);
@@ -166,6 +171,7 @@ fn hit_display_trims_leading_whitespace_preserves_utf16_matches_and_truncates() 
 fn relative_path_and_status_formatting() {
     assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\work\a.txt")), r"C:\work\a.txt");
     assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\a.txt")), r"\\srv\share\a.txt");
+    assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\Volume{1234}\logs")), r"\\?\Volume{1234}\logs");
     assert_eq!(
         relative_display_path(Path::new(r"\\?\C:\Work\Sub\file.rs"), Some(Path::new(r"c:\work"))),
         r"Sub\file.rs"

@@ -218,12 +218,16 @@ pub fn format_hit_display(hit: &GrepHit, max_utf16: usize) -> HitDisplay {
     HitDisplay { line_prefix, text: shown, matches_utf16, truncated }
 }
 
-/// Strips Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) for clean UI display and comparison.
+/// Strips Windows verbatim prefixes (`\\?\C:` and `\\?\UNC\`) for clean UI display and comparison.
+/// Other verbatim paths (`\\?\Volume{…}\`) have no other spelling and are kept as they are.
 pub fn strip_verbatim_prefix(path: &Path) -> String {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+    } else if let Some(rest) = s.strip_prefix(r"\\?\").filter(|r| {
+        let b = r.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    }) {
         rest.to_string()
     } else {
         s.into_owned()

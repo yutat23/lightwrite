@@ -1815,6 +1815,23 @@ fn shell_checks(c: &mut Checks) {
         c.check(&format!("unregistered {key}"), !shell::exists(&format!(r"{root}\{key}")));
     }
     c.check("other keys kept", shell::exists(&format!(r"{root}\Other\Applications\lightwrite.exe")));
+    // Renamed executable: the earlier name's entry goes; another program's entry stays.
+    let renamed = std::path::PathBuf::from(r"C:\Tools\lw2.exe");
+    c.check("register", shell::register(&root, &exe).is_ok());
+    c.check("register renamed", shell::register(&root, &renamed).is_ok());
+    c.check("earlier name removed", !shell::exists(&format!(r"{root}\Applications\lightwrite.exe")));
+    c.check("unregister another name", shell::unregister(&root, &std::path::PathBuf::from(r"C:\Tools\lw3.exe")).is_ok());
+    c.check("registered name removed", !shell::exists(&format!(r"{root}\Applications\lw2.exe")));
+    let foreign = format!(r"{root}\Applications\editor.exe");
+    // An entry that is not LightWrite's.
+    shell::set_for_test(&foreign, Some("FriendlyAppName"), "Other");
+    c.check("foreign entry kept by register", shell::register(&root, &std::path::PathBuf::from(r"C:\x\editor.exe")).is_err());
+    let _ = shell::unregister(&root, &std::path::PathBuf::from(r"C:\x\editor.exe"));
+    c.eq("foreign entry kept by unregister", shell::read(&foreign, Some("FriendlyAppName")), Some("Other".to_string()));
+    c.check(
+        "grep at a drive root",
+        matches!(shell::parse_cli(&["--grep".into(), "C:\"".into()]), Some(shell::Cli::Grep(p)) if p == std::path::Path::new(r"C:\")),
+    );
     shell::remove(&root);
     c.check("scratch root removed", !shell::exists(&root));
 }
@@ -1859,21 +1876,25 @@ fn dnd_checks(view: HWND, c: &mut Checks) {
         // Moving within the document is one edit, and the moved text stays selected.
         set_text(v, "alpha beta\ngamma");
         let end = point_of(v, 16);
-        c.check("move the text", v.move_ranges(std::slice::from_ref(&(0..6)), "alpha ", end.0 + 50, end.1));
+        c.check("move the text", v.move_ranges(std::slice::from_ref(&(0..6)), v.model.generation(), "alpha ", end.0 + 50, end.1));
         c.eq("moved text", text(v), "beta\ngammaalpha ".to_string());
         c.eq("moved text selected", sel(v), vec![(10, 16)]);
         v.command(Command::Undo);
         c.eq("undo the move", text(v), "alpha beta\ngamma".to_string());
         // Backwards, from two selections.
         let start = point_of(v, 0);
-        c.check("move two ranges back", v.move_ranges(&[6..10, 11..16], "beta\ngamma", start.0 - 5, start.1));
+        c.check("move two ranges back", v.move_ranges(&[6..10, 11..16], v.model.generation(), "beta\ngamma", start.0 - 5, start.1));
         c.eq("moved back", text(v), "beta\ngammaalpha \n".to_string());
         c.eq("moved back selected", sel(v), vec![(0, 10)]);
         // Onto itself: nothing happens.
         set_text(v, "alpha beta");
         let inside = point_of(v, 2);
-        c.check("drop on itself", !v.move_ranges(std::slice::from_ref(&(0..5)), "alpha", inside.0, inside.1));
+        c.check("drop on itself", !v.move_ranges(std::slice::from_ref(&(0..5)), v.model.generation(), "alpha", inside.0, inside.1));
         c.eq("drop on itself keeps the text", text(v), "alpha beta".to_string());
+        // The document changed since the drag began: the old ranges are not used.
+        let stale = v.model.generation().wrapping_sub(1);
+        let end = point_of(v, 10);
+        c.check("stale move refused", !v.move_ranges(std::slice::from_ref(&(0..5)), stale, "alpha", end.0 + 50, end.1));
         // What a move to another place leaves behind.
         v.delete_ranges(&[6..10, 0..1]);
         c.eq("moved away", text(v), "lpha ".to_string());
@@ -1938,7 +1959,7 @@ fn grep_request_checks(c: &mut Checks) {
 /// A Grep hit whose text moved (the file changed since the search) is found again on its line.
 fn grep_jump_checks(view: HWND, c: &mut Checks) {
     use crate::grep::PendingJump;
-    let jump = |column| PendingJump { line: 1, column, utf16_len: 6, expected: Some("needle".to_string()), req_id: 0 };
+    let jump = |column| PendingJump { line: 1, column, utf16_len: 6, expected: Some("needle".to_string()), partial: false, req_id: 0 };
     view::with_view(view, |v| {
         set_text(v, "xx needle\nyy");
         c.check("grep jump", v.go_to_grep_hit(&jump(4)));
@@ -1954,5 +1975,15 @@ fn grep_jump_checks(view: HWND, c: &mut Checks) {
         let unknown = PendingJump { expected: None, ..jump(4) };
         c.check("grep jump without the text", v.go_to_grep_hit(&unknown));
         c.eq("grep jump without the text selects by length", sel(v), vec![(3, 9)]);
+        // Only the start of a long match is known: checked, not looked for elsewhere.
+        let partial = PendingJump { expected: Some("nee".to_string()), partial: true, ..jump(4) };
+        c.check("grep jump to a long match", v.go_to_grep_hit(&partial));
+        set_text(v, "xx xxxxxx");
+        c.check("grep jump to a replaced long match", !v.go_to_grep_hit(&partial));
+        // Overlapping occurrences count: "aa" wanted at column 3 of "aaa" is the one at column 2.
+        let overlap = PendingJump { line: 1, column: 3, utf16_len: 2, expected: Some("aa".to_string()), partial: false, req_id: 0 };
+        set_text(v, "aaa");
+        c.check("grep jump to an overlapping match", v.go_to_grep_hit(&overlap));
+        c.eq("grep jump picks the overlapping occurrence", sel(v), vec![(1, 3)]);
     });
 }

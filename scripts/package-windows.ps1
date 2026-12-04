@@ -13,6 +13,8 @@ $Out = Join-Path $Root "build"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 # The C runtime is linked in statically, so the zip runs without the Visual C++ redistributable.
+# CARGO_ENCODED_RUSTFLAGS would take precedence over RUSTFLAGS: it must not be set.
+Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
 $Sysroot = (& rustc --print sysroot).Trim()
 $Built = @()
@@ -27,32 +29,24 @@ foreach ($arch in $Targets) {
     & cargo build --release -p lightwrite-win --manifest-path (Join-Path $Root "Cargo.toml") --target $triple --target-dir $TargetDir
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $triple" }
     $exe = Join-Path $TargetDir "$triple\release\lightwrite.exe"
+    # Check the result: no Visual C++ runtime DLL among the imports.
+    $bytes = [System.IO.File]::ReadAllBytes($exe)
+    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    if ($ascii -match '(?i)vcruntime\d+\.dll|msvcp\d+\.dll|ucrtbase\.dll|api-ms-win-crt-') {
+        throw "$exe links the C runtime dynamically ($($Matches[0]))"
+    }
 
     $stage = Join-Path $Out "LightWrite-windows-$name"
-    Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $stage | Out-Null
-    Copy-Item $exe $stage
-    $readme = @"
-LightWrite $Version for Windows ($name)
-
-Unzip anywhere and run lightwrite.exe. Nothing is installed; settings and recent files are kept
-in %APPDATA%\LightWrite.
-
-Explorer integration ("Open with", and the context menu items "LightWriteで開く" and
-"LightWriteでGrep"; on Windows 11 they are under "Show more options"):
-
-    lightwrite.exe --register      add the entries for the current user (no administrator rights)
-    lightwrite.exe --unregister    remove them
-
-Run --register again after moving lightwrite.exe. Add --quiet to skip the confirmation message.
-"@
-    # CRLF for Notepad users.
-    Set-Content -Path (Join-Path $stage "README.txt") -Value ($readme -replace "`r?`n", "`r`n") -Encoding utf8 -NoNewline
+    Copy-Item -LiteralPath $exe -Destination $stage
+    # UTF-8 with a BOM and CRLF (this script itself stays ASCII: Windows PowerShell reads it in the ANSI code page).
+    Copy-Item -LiteralPath (Join-Path $Root "win\res\README.txt") -Destination $stage
 
     $zip = Join-Path $Out "LightWrite-$Version-windows-$name.zip"
-    Remove-Item -Force $zip -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
-    Remove-Item -Recurse -Force $stage
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    Compress-Archive -LiteralPath (Join-Path $stage "lightwrite.exe"), (Join-Path $stage "README.txt") -DestinationPath $zip
+    Remove-Item -LiteralPath $stage -Recurse -Force
     $Built += $zip
 }
 

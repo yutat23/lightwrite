@@ -96,9 +96,11 @@ pub(crate) struct PendingJump {
     /// 1-based, in UTF-16 code units.
     pub(crate) column: usize,
     pub(crate) utf16_len: usize,
-    /// The matched text when the preview holds all of it: checked against the document, which may
-    /// have changed since the search or been decoded differently.
+    /// The matched text, checked against the document (which may have changed since the search or
+    /// been decoded differently).
     pub(crate) expected: Option<String>,
+    /// `expected` is only the start of a longer match.
+    pub(crate) partial: bool,
     /// The load the jump waits for: a later load (reopened with another encoding) drops it.
     pub(crate) req_id: u64,
 }
@@ -149,21 +151,20 @@ impl View {
             j.utf16_len,
         );
         let mut found = true;
-        if let Some(expected) = &j.expected {
+        if let Some(expected) = j.expected.as_deref().filter(|e| !e.is_empty()) {
             let table = self.model.table();
-            if table.string_in(sel.range()) != *expected {
+            let there = if j.partial {
+                let r = sel.range();
+                table.string_in(r.start..(r.start + expected.len()).min(r.end)) == expected
+            } else {
+                table.string_in(sel.range()) == expected
+            };
+            if !there {
                 let line = j.line.saturating_sub(1).min(table.line_count().saturating_sub(1));
                 let range = table.line_range(line);
-                // A very long line is not searched again.
-                let best = (range.len() <= 64 << 20)
-                    .then(|| {
-                        let text = table.string_in(range.clone());
-                        let want = j.column.saturating_sub(1);
-                        text.match_indices(expected.as_str())
-                            .map(|(i, _)| (text[..i].encode_utf16().count().abs_diff(want), i))
-                            .min()
-                            .map(|(_, i)| i)
-                    })
+                // Only a whole match is looked for elsewhere on the line, and not on a very long line.
+                let best = (!j.partial && range.len() <= 64 << 20)
+                    .then(|| nearest(&table.string_in(range.clone()), expected, j.column.saturating_sub(1)))
                     .flatten();
                 sel = match best {
                     Some(i) => Selection::new(range.start + i, range.start + i + expected.len()),
@@ -204,10 +205,23 @@ impl View {
 /// The message when a hit's text is no longer where the search found it.
 const STALE_HIT: &str = "該当箇所が見つかりません(ファイルが変更された可能性があります)";
 
-/// The UTF-16 range `r` of `text`, if it falls on character boundaries.
-fn utf16_slice(text: &str, r: std::ops::Range<usize>) -> Option<String> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    String::from_utf16(units.get(r)?).ok()
+/// The byte offset of the occurrence of `needle` in `text` (overlapping ones included) whose
+/// UTF-16 column is nearest to `want`. One pass: the columns are counted as it goes.
+fn nearest(text: &str, needle: &str, want: usize) -> Option<usize> {
+    let (mut best, mut from, mut counted, mut units) = (None::<(usize, usize)>, 0, 0, 0);
+    while let Some(k) = text[from..].find(needle) {
+        let i = from + k;
+        units += text[counted..i].encode_utf16().count();
+        counted = i;
+        let d = units.abs_diff(want);
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, i));
+        } else if units > want {
+            break; // further ones are only farther
+        }
+        from = i + text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    best.map(|(_, i)| i)
 }
 
 // MARK: Window state and types
@@ -1437,13 +1451,10 @@ pub fn activate_row(hwnd: HWND, row_idx: usize) -> Option<HWND> {
         }
         ResultRow::Hit { file_idx, hit_idx } => {
             let hit = s.results.hit(file_idx, hit_idx)?;
-            // The preview may hold only part of the match: then only its position is known.
-            let expected = hit
-                .matches
-                .first()
-                .filter(|r| hit.match_len > 0 && r.end - r.start == hit.match_len)
-                .and_then(|r| utf16_slice(&hit.text, r.clone()));
-            let jump = PendingJump { line: hit.line, column: hit.column, utf16_len: hit.match_len, expected, req_id: 0 };
+            // A long match is kept only in part: then only its start is checked.
+            let partial = hit.match_text.encode_utf16().count() < hit.match_len;
+            let expected = (!hit.match_text.is_empty()).then(|| hit.match_text.clone());
+            let jump = PendingJump { line: hit.line, column: hit.column, utf16_len: hit.match_len, expected, partial, req_id: 0 };
             Some((hit.path.clone(), Some(jump)))
         }
     })

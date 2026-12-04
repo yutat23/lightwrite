@@ -91,6 +91,7 @@ fn utf16_columns_and_long_lines() {
     assert_eq!(hits[1].matches, vec![2000..2000]);
     // The first match's own length is kept for selecting it.
     assert_eq!((hits[0].match_len, hits[1].match_len), (6, 6));
+    assert_eq!((hits[0].match_text.as_str(), hits[1].match_text.as_str()), ("needle", "needle"));
     assert_eq!(hits[3].text, "b needle");
 }
 

@@ -74,7 +74,12 @@ pub struct GrepHit {
     pub matches: Vec<Range<usize>>,
     /// Length of the first match in UTF-16 code units, not cut at the preview (to select it).
     pub match_len: usize,
+    /// The first match's text, cut at [`MAX_MATCH_TEXT`] bytes (to check it is still there).
+    pub match_text: String,
 }
+
+/// How much of a match [`GrepHit::match_text`] keeps.
+pub const MAX_MATCH_TEXT: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrepSummary {
@@ -351,7 +356,7 @@ impl GrepSearch {
                 let shown_len = shown.encode_utf16().count();
                 last_prefix = utf16_len(&data[ls..r.start]);
                 last_pos = r.start;
-                hits.push(GrepHit { path: path.to_path_buf(), line, column: last_prefix + 1, text: shown, matches: Vec::new(), match_len: 0 });
+                hits.push(GrepHit { path: path.to_path_buf(), line, column: last_prefix + 1, text: shown, matches: Vec::new(), match_len: 0, match_text: String::new() });
                 cur = Some((ls, le, shown_len));
             } else {
                 last_prefix += utf16_len(&data[last_pos..r.start]);
@@ -365,6 +370,12 @@ impl GrepSearch {
             let hit = hits.last_mut().expect("pushed above");
             if hit.matches.is_empty() {
                 hit.match_len = matched;
+                let mut end = r.end.min(le).min(r.start + MAX_MATCH_TEXT);
+                // Not inside a UTF-8 sequence.
+                while end > r.start && end < data.len() && (data[end] & 0xC0) == 0x80 {
+                    end -= 1;
+                }
+                hit.match_text = String::from_utf8_lossy(&data[r.start..end]).into_owned();
             }
             hit.matches.push(start..end);
             hits.len() < max_hits

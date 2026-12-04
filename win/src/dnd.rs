@@ -29,6 +29,8 @@ use crate::view::{with_view, View};
 struct Drag {
     source: HWND,
     ranges: Vec<Range<usize>>,
+    /// The dragged text, whole (CF_UNICODETEXT ends at a NUL).
+    text: String,
     generation: u64,
     /// The drop moved the text within the source document itself (nothing left to delete).
     moved_inside: bool,
@@ -91,9 +93,11 @@ pub fn press(hwnd: HWND, px: i32, py: i32, flags: usize) -> bool {
     };
     let Some(data) = data_object(&text) else { return true };
     let source: IDropSource = DropSource.into();
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { source: hwnd, ranges, generation, moved_inside: false }));
+    // Another program reads the text only up to a NUL: moving it there would lose the rest.
+    let allowed = if text.contains('\0') { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE };
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { source: hwnd, ranges, text, generation, moved_inside: false }));
     let mut effect = DROPEFFECT_NONE;
-    let hr = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect) };
+    let hr = unsafe { DoDragDrop(&data, &source, allowed, &mut effect) };
     let drag = DRAG.with(|d| d.borrow_mut().take());
     if let Some(drag) = drag {
         if hr == DRAGDROP_S_DROP && effect == DROPEFFECT_MOVE && !drag.moved_inside {
@@ -295,13 +299,19 @@ impl IDropTarget_Impl for DropTarget_Impl {
                 unsafe { *effect = DROPEFFECT_COPY };
             }
             What::Text => {
-                let Some(text) = read_text(data) else { return Ok(()) };
-                let (px, py) = self.client_point(pt);
                 let hwnd = self.hwnd;
+                // A composition is committed first: it would otherwise land on the dropped text.
+                if crate::ime::has_comp(hwnd) {
+                    crate::ime::complete_composition(hwnd);
+                }
+                // Text dragged from this program is used whole (the data object's ends at a NUL).
+                let own = DRAG.with(|d| d.borrow().as_ref().map(|d| (d.source, d.ranges.clone(), d.text.clone(), d.generation)));
+                let Some(text) = own.as_ref().map(|o| o.2.clone()).or_else(|| read_text(data)) else { return Ok(()) };
+                let (px, py) = self.client_point(pt);
                 // A move within the document this drag came from is one edit.
-                let inside = DRAG.with(|d| d.borrow().as_ref().filter(|d| d.source == hwnd).map(|d| d.ranges.clone()));
+                let inside = own.filter(|o| o.0 == hwnd).map(|o| (o.1, o.3));
                 let done = with_view(hwnd, |v: &mut View| match &inside {
-                    Some(ranges) if chosen == DROPEFFECT_MOVE => v.move_ranges(ranges, &text, px, py),
+                    Some((ranges, generation)) if chosen == DROPEFFECT_MOVE => v.move_ranges(ranges, *generation, &text, px, py),
                     _ => v.insert_drop(&text, px, py),
                 });
                 if done == Some(true) {
@@ -377,9 +387,10 @@ impl View {
 
     /// Moves the text of `ranges` (joined as `text`) to the point, as one undoable edit. A drop on
     /// the dragged text itself does nothing (`false`).
-    pub(crate) fn move_ranges(&mut self, ranges: &[Range<usize>], text: &str, px: i32, py: i32) -> bool {
+    pub(crate) fn move_ranges(&mut self, ranges: &[Range<usize>], generation: u64, text: &str, px: i32, py: i32) -> bool {
         let off = self.hit(px, py);
-        if self.loading || ranges.iter().any(|r| r.start <= off && off <= r.end) {
+        // The ranges are those of the text when the drag began: not if it has changed since.
+        if self.loading || self.model.generation() != generation || ranges.iter().any(|r| r.start <= off && off <= r.end) {
             return false;
         }
         let mut edits: Vec<TextEdit> = ranges.iter().map(|r| TextEdit::new(r.clone(), "")).collect();

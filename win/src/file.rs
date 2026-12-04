@@ -95,6 +95,11 @@ static LANG_REGISTRY: OnceLock<LanguageRegistry> = OnceLock::new();
 /// Process-lifetime message-only window (`HWND_MESSAGE`) for load completions and `WM_COPYDATA`.
 static MSG_HWND: AtomicUsize = AtomicUsize::new(0);
 static QUEUED_LOAD_RESULTS: AtomicUsize = AtomicUsize::new(0);
+/// Background loads still running. While any are, a timer on the message window drains the
+/// results too, in case a completion's `PostMessageW` failed (a full message queue).
+static LOADS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+const LOAD_POLL_TIMER: usize = 1;
+const LOAD_POLL_MS: u32 = 250;
 
 thread_local! {
     static RECENT: RefCell<RecentFiles> = RefCell::new(RecentFiles::new());
@@ -141,10 +146,13 @@ pub fn register_message_window() -> Result<()> {
     }
 }
 
-pub fn create_message_window() -> Result<HWND> {
+/// Creates the process's message-only window. Only the instance holding the single-instance
+/// mutex (`primary`) takes the name others look for: a process that could not hand over its
+/// files keeps to itself, so there are never two endpoints of the same name.
+pub fn create_message_window(primary: bool) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let title = if is_automated_run() { MSG_WINDOW_TITLE_AUTO } else { MSG_WINDOW_TITLE };
+        let title = if primary && !is_automated_run() { MSG_WINDOW_TITLE } else { MSG_WINDOW_TITLE_AUTO };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             MSG_WINDOW_CLASS,
@@ -210,6 +218,13 @@ extern "system" fn message_wndproc(
                 }
             }
             WM_APP_LOAD_DONE => {
+                drain_load_results();
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == LOAD_POLL_TIMER => {
+                if LOADS_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+                    let _ = KillTimer(Some(hwnd), LOAD_POLL_TIMER);
+                }
                 drain_load_results();
                 LRESULT(0)
             }
@@ -313,8 +328,18 @@ fn lexical_path_key(path: &Path) -> Vec<u16> {
         raw
     };
 
-    let mut folded = Vec::with_capacity(stripped.len());
-    for item in char::decode_utf16(stripped.iter().copied()) {
+    fold_case(&stripped)
+}
+
+/// The case-folded file name `name`.
+fn lexical_name_key(name: &OsStr) -> Vec<u16> {
+    fold_case(&name.encode_wide().collect::<Vec<_>>())
+}
+
+/// Lowercases UTF-16, keeping unpaired surrogates.
+fn fold_case(units: &[u16]) -> Vec<u16> {
+    let mut folded = Vec::with_capacity(units.len());
+    for item in char::decode_utf16(units.iter().copied()) {
         match item {
             Ok(ch) => {
                 for lc in ch.to_lowercase() {
@@ -331,18 +356,32 @@ fn lexical_path_key(path: &Path) -> Vec<u16> {
 /// Finds an already-open frame whose committed or pending-load path matches `target`.
 pub fn find_open_frame_for_path(target: &Path) -> Option<HWND> {
     let target_lex = lexical_path_key(target);
-    let target_canon = fs::canonicalize(target).ok().map(|p| lexical_path_key(&p));
-    let target_id = file_id(target);
+    let target_canon = fs::canonicalize(target).ok();
+    let target_names: Vec<Vec<u16>> =
+        [Some(target), target_canon.as_deref()].into_iter().flatten().filter_map(name_key).collect();
+    let target_canon = target_canon.map(|p| lexical_path_key(&p));
+    let mut target_id = None;
     for frame_hwnd in app::open_frames() {
         let Some(view_hwnd) = frame::view_of(frame_hwnd) else { continue };
         for existing in view::open_paths(view_hwnd) {
-            // Two files that exist are the same file only if they have the same identity: in a
-            // case-sensitive folder `Foo.txt` and `foo.txt` are different files.
-            if let (Some(a), Some(b)) = (target_id, file_id(&existing)) {
-                if a == b {
-                    return Some(frame_hwnd);
-                }
+            // Only a path with the same file name (case folded) is looked at on disk, so an
+            // unreachable share of an unrelated window is never probed.
+            if !name_key(&existing).is_some_and(|n| target_names.contains(&n)) {
                 continue;
+            }
+            // A file that exists is the same file only by identity: in a case-sensitive folder
+            // `Foo.txt` and `foo.txt` are different files, and one that exists is never the
+            // same as one that does not.
+            let target_id = *target_id.get_or_insert_with(|| file_id(target));
+            match (target_id, file_id(&existing)) {
+                (Some(a), Some(b)) => {
+                    if a == b {
+                        return Some(frame_hwnd);
+                    }
+                    continue;
+                }
+                (None, None) => {}
+                _ => continue,
             }
             if lexical_path_key(&existing) == target_lex {
                 return Some(frame_hwnd);
@@ -359,8 +398,14 @@ pub fn find_open_frame_for_path(target: &Path) -> Option<HWND> {
     None
 }
 
-/// The volume and file index of an existing file (the same for every path to it).
-fn file_id(path: &Path) -> Option<(u32, u64)> {
+/// The case-folded file name of `path`.
+fn name_key(path: &Path) -> Option<Vec<u16>> {
+    path.file_name().map(lexical_name_key)
+}
+
+/// The volume and file ID of an existing file (the same for every path to it): the 128-bit ID
+/// where the file system has one (ReFS's 64-bit index is not unique), else the 64-bit index.
+fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
     use windows::Win32::Storage::FileSystem::*;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
@@ -374,10 +419,27 @@ fn file_id(path: &Path) -> Option<(u32, u64)> {
             None,
         )
         .ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok = GetFileInformationByHandle(h, &mut info).is_ok();
+        let mut ex = FILE_ID_INFO::default();
+        let id = if GetFileInformationByHandleEx(
+            h,
+            FileIdInfo,
+            &mut ex as *mut _ as *mut c_void,
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+        .is_ok()
+        {
+            Some((ex.VolumeSerialNumber, ex.FileId.Identifier))
+        } else {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            GetFileInformationByHandle(h, &mut info).is_ok().then(|| {
+                let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+                let mut id = [0u8; 16];
+                id[..8].copy_from_slice(&index.to_le_bytes());
+                (info.dwVolumeSerialNumber as u64, id)
+            })
+        };
         let _ = CloseHandle(h);
-        ok.then_some((info.dwVolumeSerialNumber, ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64))
+        id
     }
 }
 
@@ -576,12 +638,20 @@ pub fn start_async_load(frame_hwnd: HWND, path: PathBuf, forced_encoding: Option
     else {
         return;
     };
+    LOADS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    let msg_raw = MSG_HWND.load(Ordering::Acquire);
+    if msg_raw != 0 {
+        unsafe {
+            SetTimer(Some(HWND(msg_raw as *mut c_void)), LOAD_POLL_TIMER, LOAD_POLL_MS, None);
+        }
+    }
     std::thread::spawn(move || {
         let result = load_path_blocking(&path, forced_encoding);
-        if !alive.load(Ordering::Acquire) {
-            return;
+        if alive.load(Ordering::Acquire) {
+            let _ = enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, result });
         }
-        let _ = enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, result });
+        // After the result is queued, so the timer outlives it.
+        LOADS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     });
 }
 
@@ -926,7 +996,7 @@ pub fn save(frame_hwnd: HWND) -> bool {
     }
     let Some((path, opts)) = view::save_target(view_hwnd) else { return false };
     match path {
-        Some(p) => save_interactive(frame_hwnd, view_hwnd, &p, opts),
+        Some(p) => save_interactive(frame_hwnd, view_hwnd, load_generation(view_hwnd), &p, opts),
         None => save_as(frame_hwnd),
     }
 }
@@ -940,6 +1010,9 @@ pub fn save_as(frame_hwnd: HWND) -> bool {
         return false;
     }
     let Some((path, opts)) = view::save_target(view_hwnd) else { return false };
+    // While the dialog is open, a file handed over by another instance may be loaded into this
+    // (empty) window: then the document is not the one Save As was chosen for.
+    let before = load_generation(view_hwnd);
     let choice = match run_save_as_dialog(
         frame_hwnd,
         path.as_deref(),
@@ -956,21 +1029,38 @@ pub fn save_as(frame_hwnd: HWND) -> bool {
         }
     };
     let save_opts = SaveOptions::new(choice.encoding, choice.has_bom, choice.line_ending);
-    save_interactive(frame_hwnd, view_hwnd, &choice.path, save_opts)
+    save_interactive(frame_hwnd, view_hwnd, before, &choice.path, save_opts)
+}
+
+/// Which load the window's document came from (`None`: no window): changes when another file is
+/// loaded into the window.
+fn load_generation(view_hwnd: HWND) -> Option<u64> {
+    view::with_view(view_hwnd, |v| v.load_req_id)
 }
 
 fn save_interactive(
     frame_hwnd: HWND,
     view_hwnd: HWND,
+    before: Option<u64>,
     path: &Path,
     mut options: SaveOptions,
 ) -> bool {
+    let unchanged = || {
+        let same = !view::is_loading(view_hwnd) && load_generation(view_hwnd) == before;
+        if !same {
+            frame::flash_status(frame_hwnd, "ほかのファイルが読み込まれたため、保存を取りやめました");
+        }
+        same
+    };
+    if !unchanged() {
+        return false;
+    }
     let Some((table, _state_id)) = view::snapshot_for_save(view_hwnd) else { return false };
     let bad = DocumentState::unencodable_count(&table, options.encoding);
     if bad > 0 {
         let warn = unencodable_warning_message(options.encoding, bad);
         let msg = format!("{warn}\n変換できない文字を '?' に置き換えて保存しますか？");
-        if !confirm_yes_no(frame_hwnd, &msg) {
+        if !confirm_yes_no(frame_hwnd, &msg) || !unchanged() {
             return false;
         }
         options.allow_lossy = true;
@@ -1253,8 +1343,9 @@ pub fn acquire_single_instance_or_forward(request: &Request) -> Option<SingleIns
         MutexAcquire::HeldByOther(mutex) => {
             // Wait briefly for the primary instance's message-only window to come up, while
             // also taking over ownership if the primary exits before creating it.
+            // A cold start of the first one can take a few seconds.
             let mut target = None;
-            for _ in 0..40 {
+            for _ in 0..200 {
                 if let Some(hwnd) = find_primary_message_window() {
                     target = Some(hwnd);
                     break;

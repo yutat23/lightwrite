@@ -262,9 +262,12 @@ fn command(hwnd: HWND, cmd: Command) {
                     }
                 }
                 if !try_close(frame_hwnd) {
-                    break;
+                    return;
                 }
             }
+            // Every editor closed: the Grep window goes too (it alone would keep the program).
+            grep::shutdown();
+            app::quit_if_no_windows();
         }
         _ => {
             if let Some(view) = view_of(hwnd) {

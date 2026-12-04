@@ -14,6 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const CLASSES: &str = r"Software\Classes";
 
 const OPEN_VERB: &str = r"*\shell\LightWrite.Open";
+/// Remembers which executable name was registered (it may be renamed before `--unregister`).
+const REGISTERED: &str = r"Software\LightWrite";
+const REGISTERED_EXE: &str = "RegisteredExe";
+const FRIENDLY_NAME: &str = "LightWrite";
 const GREP_VERB: &str = r"Directory\shell\LightWrite.Grep";
 const GREP_BACKGROUND_VERB: &str = r"Directory\Background\shell\LightWrite.Grep";
 
@@ -30,8 +34,17 @@ pub fn parse_cli(args: &[std::ffi::OsString]) -> Option<Cli> {
     match first {
         "--register" => Some(Cli::Register { quiet }),
         "--unregister" => Some(Cli::Unregister { quiet }),
-        "--grep" => args.get(1).map(|p| Cli::Grep(PathBuf::from(p))),
+        "--grep" => args.get(1).map(|p| Cli::Grep(grep_folder(p))),
         _ => None,
+    }
+}
+
+/// The folder of `--grep`. Explorer quotes `%V`, so a drive root arrives as `"C:\"`, whose
+/// backslash escapes the closing quote: the argument is then `C:"`, meaning `C:\`.
+fn grep_folder(arg: &std::ffi::OsStr) -> PathBuf {
+    match arg.to_str().and_then(|s| s.strip_suffix('"')) {
+        Some(s) => PathBuf::from(format!("{s}\\")),
+        None => PathBuf::from(arg),
     }
 }
 
@@ -84,9 +97,17 @@ pub fn register(root: &str, exe: &Path) -> Result<()> {
     let open = format!("\"{exe_path}\" \"%1\"");
     let icon = format!("\"{exe_path}\",0");
 
-    // "Open with": the application entry, offered for every file type.
+    // "Open with": the application entry, offered for every file type. Another program's entry
+    // of the same executable name is left alone.
     let app = format!(r"{root}\Applications\{name}");
-    set(&app, Some("FriendlyAppName"), "LightWrite")?;
+    if exists(&app) && !is_ours(root, &name) {
+        return Err(Error::new(E_ACCESSDENIED, format!("{name} はほかのアプリが登録しています。実行ファイルの名前を変えてください。")));
+    }
+    // A registration under an earlier name of the executable goes first.
+    if let Some(old) = read(&registered_key(root), Some(REGISTERED_EXE)).filter(|old| !old.eq_ignore_ascii_case(&name)) {
+        remove_app(root, &old)?;
+    }
+    set(&app, Some("FriendlyAppName"), FRIENDLY_NAME)?;
     set(&format!(r"{app}\shell\open\command"), None, &open)?;
     create(&format!(r"{root}\*\OpenWithList\{name}"))?;
 
@@ -106,23 +127,46 @@ pub fn register(root: &str, exe: &Path) -> Result<()> {
         set(&key, Some("Icon"), &icon)?;
         set(&format!(r"{key}\command"), None, &format!("\"{exe_path}\" --grep \"{arg}\""))?;
     }
+    set(&registered_key(root), Some(REGISTERED_EXE), &name)?;
     notify();
     Ok(())
 }
 
+/// Where the registered executable name is kept: beside the classes root (`Software\LightWrite`
+/// for the real `Software\Classes`).
+fn registered_key(root: &str) -> String {
+    match root.strip_suffix(r"\Classes") {
+        Some(base) if root == CLASSES => format!(r"{}\LightWrite", base),
+        _ => format!(r"{root}\{REGISTERED}"),
+    }
+}
+
+/// Whether `Applications\<name>` is LightWrite's.
+fn is_ours(root: &str, name: &str) -> bool {
+    read(&format!(r"{root}\Applications\{name}"), Some("FriendlyAppName")).as_deref() == Some(FRIENDLY_NAME)
+}
+
+/// Removes the "Open with" entries of executable `name`, if they are LightWrite's.
+fn remove_app(root: &str, name: &str) -> Result<()> {
+    if !is_ours(root, name) {
+        return Ok(());
+    }
+    delete_tree(&format!(r"{root}\Applications\{name}"))?;
+    delete_tree(&format!(r"{root}\*\OpenWithList\{name}"))
+}
+
 /// Removes what [`register`] wrote. Keys that are already gone are not an error.
 pub fn unregister(root: &str, exe: &Path) -> Result<()> {
-    let name = exe_name(exe);
-    let keys = [
-        format!(r"{root}\Applications\{name}"),
-        format!(r"{root}\*\OpenWithList\{name}"),
-        format!(r"{root}\{OPEN_VERB}"),
-        format!(r"{root}\{GREP_VERB}"),
-        format!(r"{root}\{GREP_BACKGROUND_VERB}"),
-    ];
-    for key in &keys {
-        delete_tree(key)?;
+    // The name it was registered under (the executable may have been renamed since), and the
+    // current name; either only if the entry is LightWrite's.
+    let registered = read(&registered_key(root), Some(REGISTERED_EXE));
+    for name in registered.into_iter().chain(std::iter::once(exe_name(exe))) {
+        remove_app(root, &name)?;
     }
+    for key in [OPEN_VERB, GREP_VERB, GREP_BACKGROUND_VERB] {
+        delete_tree(&format!(r"{root}\{key}"))?;
+    }
+    delete_tree(&registered_key(root))?;
     notify();
     Ok(())
 }
@@ -208,4 +252,9 @@ pub fn exists(path: &str) -> bool {
 /// Deletes a whole key under HKCU (the self-test's scratch root).
 pub fn remove(path: &str) {
     let _ = delete_tree(path);
+}
+
+/// Sets a value under HKCU. For the self-test.
+pub fn set_for_test(path: &str, name: Option<&str>, value: &str) {
+    let _ = set(path, name, value);
 }

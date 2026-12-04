@@ -164,7 +164,7 @@ fn start() -> Result<i32> {
         statusbar::register()?;
         grep::register()?;
         file::register_message_window()?;
-        file::create_message_window()?;
+        file::create_message_window(instance_guard.is_owned())?;
 
         if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
             selftest::start()?;
