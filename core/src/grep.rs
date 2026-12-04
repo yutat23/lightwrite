@@ -72,6 +72,8 @@ pub struct GrepHit {
     pub text: String,
     /// Match ranges in `text` in UTF-16 offsets, for highlighting.
     pub matches: Vec<Range<usize>>,
+    /// Length of the first match in UTF-16 code units, not cut at the preview (to select it).
+    pub match_len: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -349,7 +351,7 @@ impl GrepSearch {
                 let shown_len = shown.encode_utf16().count();
                 last_prefix = utf16_len(&data[ls..r.start]);
                 last_pos = r.start;
-                hits.push(GrepHit { path: path.to_path_buf(), line, column: last_prefix + 1, text: shown, matches: Vec::new() });
+                hits.push(GrepHit { path: path.to_path_buf(), line, column: last_prefix + 1, text: shown, matches: Vec::new(), match_len: 0 });
                 cur = Some((ls, le, shown_len));
             } else {
                 last_prefix += utf16_len(&data[last_pos..r.start]);
@@ -360,7 +362,11 @@ impl GrepSearch {
             // Highlights are clipped to the preview; the column still tells where the match is.
             let start = last_prefix.min(shown_len);
             let end = (last_prefix + matched).min(shown_len);
-            hits.last_mut().expect("pushed above").matches.push(start..end);
+            let hit = hits.last_mut().expect("pushed above");
+            if hit.matches.is_empty() {
+                hit.match_len = matched;
+            }
+            hit.matches.push(start..end);
             hits.len() < max_hits
         });
         *line_base = line + memchr::memchr_iter(b'\n', &data[counted_to..]).count();

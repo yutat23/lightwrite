@@ -90,7 +90,24 @@ impl GrepPrefs {
         let json = self
             .to_json_pretty()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        // A unique sibling, then an atomic replace: an interrupted write keeps the old file.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".{}-{n}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        let result = (|| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -179,6 +196,11 @@ pub fn format_hit_display(hit: &GrepHit, max_utf16: usize) -> HitDisplay {
 
     let mut matches_utf16 = Vec::new();
     for m in &hit.matches {
+        // The ranges are in order: none after the shown text can be drawn (a long line of
+        // matches has one per match).
+        if m.start >= trim_u16 + shown_u16 {
+            break;
+        }
         if m.end <= trim_u16 {
             continue;
         }
@@ -227,14 +249,24 @@ pub fn relative_display_path(path: &Path, root: Option<&Path>) -> String {
     }
     let full_norm = full.replace('/', "\\");
     let root_norm = root_trimmed.replace('/', "\\");
-    if full_norm.len() > root_norm.len() {
-        let prefix = &full_norm[..root_norm.len()];
-        let sep = full_norm.as_bytes()[root_norm.len()];
-        if sep == b'\\' && prefix.eq_ignore_ascii_case(&root_norm) {
-            return full[root_norm.len() + 1..].to_string();
+    // Byte offsets from `root_norm` are only used where they fall on character boundaries.
+    let n = root_norm.len();
+    if full_norm.len() > n && full_norm.is_char_boundary(n) && full_norm.as_bytes()[n] == b'\\' {
+        if let (Some(prefix), Some(rest)) = (full_norm.get(..n), full.get(n + 1..)) {
+            if prefix.eq_ignore_ascii_case(&root_norm) {
+                return rest.to_string();
+            }
         }
     }
     full
+}
+
+/// A row's result, which stays the same when sorting or folding moves the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKey {
+    Header(PathBuf),
+    /// A matching line (1-based) of a file.
+    Hit(PathBuf, usize),
 }
 
 /// Grouped and flattened Grep result store backing a virtual ListView.
@@ -374,6 +406,33 @@ impl GrepResults {
             }
             None => String::new(),
         }
+    }
+
+    /// The result shown on row `row_idx`.
+    pub fn row_key(&self, row_idx: usize) -> Option<RowKey> {
+        match self.row(row_idx)? {
+            ResultRow::FileHeader { file_idx } => Some(RowKey::Header(self.files[file_idx].path.clone())),
+            ResultRow::Hit { file_idx, hit_idx } => {
+                let f = &self.files[file_idx];
+                Some(RowKey::Hit(f.path.clone(), f.hits[hit_idx].line))
+            }
+        }
+    }
+
+    /// The row now showing `key`: its line, or its file's header when the file is folded.
+    pub fn find_row(&self, key: &RowKey) -> Option<usize> {
+        let (path, line) = match key {
+            RowKey::Header(p) => (p, None),
+            RowKey::Hit(p, line) => (p, Some(*line)),
+        };
+        let file = *self.by_path.get(path)?;
+        let header = self.rows.iter().position(|r| *r == ResultRow::FileHeader { file_idx: file })?;
+        let Some(line) = line.filter(|_| self.files[file].expanded) else { return Some(header) };
+        let hit = self.files[file].hits.iter().position(|h| h.line == line)?;
+        self.rows[header + 1..]
+            .iter()
+            .position(|r| *r == ResultRow::Hit { file_idx: file, hit_idx: hit })
+            .map(|i| header + 1 + i)
     }
 
     fn rebuild_rows(&mut self) {

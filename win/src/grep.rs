@@ -13,7 +13,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_void, OsString};
-use std::fs;
 use std::ops::Range;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -52,6 +51,11 @@ use crate::{app, frame, ime, view};
 
 const CLASS: PCWSTR = w!("LightWriteGrep");
 const WM_APP_GREP_EVENT: u32 = WM_APP + 20;
+/// Drains the results while a search runs or a backlog remains. A timer comes after input and
+/// painting (a posted message would come before them), and it also covers a wake-up whose
+/// `PostMessageW` failed.
+const TIMER_DRAIN: usize = 1;
+const DRAIN_INTERVAL_MS: u32 = 30;
 const DM_GETDEFID_MSG: u32 = WM_USER;
 const DC_HASDEFID_FLAG: u32 = 0x534B;
 
@@ -85,11 +89,18 @@ const SS_ENDELLIPSIS_STYLE: u32 = 0x4000;
 
 static NEXT_SEARCH_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy, Debug)]
-struct PendingJump {
-    line: usize,
-    column: usize,
-    utf16_len: usize,
+/// Where a hit is: selected once its document is there (at once, or when its load finishes).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingJump {
+    pub(crate) line: usize,
+    /// 1-based, in UTF-16 code units.
+    pub(crate) column: usize,
+    pub(crate) utf16_len: usize,
+    /// The matched text when the preview holds all of it: checked against the document, which may
+    /// have changed since the search or been decoded differently.
+    pub(crate) expected: Option<String>,
+    /// The load the jump waits for: a later load (reopened with another encoding) drops it.
+    pub(crate) req_id: u64,
 }
 
 thread_local! {
@@ -125,20 +136,45 @@ impl View {
 
     /// Selects the matched range at 1-based `(line, column)` with `utf16_length` UTF-16 units and
     /// scrolls the view so the match is visible (centered vertically when jumping off-screen).
-    pub(crate) fn go_to_grep_hit(
-        &mut self,
-        line: usize,
-        column: usize,
-        utf16_length: usize,
-    ) -> Selection {
+    /// Selects a hit. When the text there is not what was found, selects the same text nearest
+    /// to that column on the line; `false` when it is not on the line at all (the caret goes to
+    /// the line).
+    pub(crate) fn go_to_grep_hit(&mut self, j: &PendingJump) -> bool {
         self.rect = None;
         self.goal_x = None;
         self.mouse.cancel();
-        let sel = apply_go_to(
+        let mut sel = apply_go_to(
             &mut self.model,
-            GoToTarget { line: line as isize, column: Some(column as isize) },
-            utf16_length,
+            GoToTarget { line: j.line as isize, column: Some(j.column as isize) },
+            j.utf16_len,
         );
+        let mut found = true;
+        if let Some(expected) = &j.expected {
+            let table = self.model.table();
+            if table.string_in(sel.range()) != *expected {
+                let line = j.line.saturating_sub(1).min(table.line_count().saturating_sub(1));
+                let range = table.line_range(line);
+                // A very long line is not searched again.
+                let best = (range.len() <= 64 << 20)
+                    .then(|| {
+                        let text = table.string_in(range.clone());
+                        let want = j.column.saturating_sub(1);
+                        text.match_indices(expected.as_str())
+                            .map(|(i, _)| (text[..i].encode_utf16().count().abs_diff(want), i))
+                            .min()
+                            .map(|(_, i)| i)
+                    })
+                    .flatten();
+                sel = match best {
+                    Some(i) => Selection::new(range.start + i, range.start + i + expected.len()),
+                    None => {
+                        found = false;
+                        Selection::caret(range.start)
+                    }
+                };
+                self.model.set_selections(vec![sel]);
+            }
+        }
         let (row, x) = self.visual_of(sel.anchor);
         let visible = self.visible_rows();
         if row < self.scroll_row || row >= self.scroll_row + visible {
@@ -161,8 +197,17 @@ impl View {
         self.status_changed = true;
         self.scrollbars_changed = true;
         self.invalidate();
-        sel
+        found
     }
+}
+
+/// The message when a hit's text is no longer where the search found it.
+const STALE_HIT: &str = "該当箇所が見つかりません(ファイルが変更された可能性があります)";
+
+/// The UTF-16 range `r` of `text`, if it falls on character boundaries.
+fn utf16_slice(text: &str, r: std::ops::Range<usize>) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16(units.get(r)?).ok()
 }
 
 // MARK: Window state and types
@@ -546,14 +591,7 @@ pub fn handle_dialog_message(msg: &MSG) -> bool {
             } else if (vk == VK_LEFT.0 || vk == VK_RIGHT.0) && msg.hwnd == controls.list {
                 if let Some(sel) = selected_list_row(controls.list) {
                     let expand = vk == VK_RIGHT.0;
-                    let changed = with_state(hwnd, |s: &mut GrepWindow| {
-                        s.results
-                            .set_header_expanded(sel, expand)
-                            .then(|| s.results.row_count())
-                    })
-                    .flatten();
-                    if let Some(count) = changed {
-                        set_list_item_count(controls.list, count, false);
+                    if change_rows(hwnd, controls.list, |r| r.set_header_expanded(sel, expand)) {
                         return true;
                     }
                 }
@@ -563,17 +601,17 @@ pub fn handle_dialog_message(msg: &MSG) -> bool {
     }
 }
 
-/// Called by `file::drain_load_results` when a background document load completes.
-pub fn on_document_loaded(doc_id: u64, frame_hwnd: HWND, view_hwnd: HWND) {
+/// Called by `file::drain_load_results` when the background load `req_id` completes.
+pub fn on_document_loaded(doc_id: u64, req_id: u64, frame_hwnd: HWND, view_hwnd: HWND) {
     let jump = PENDING_JUMPS.with(|m| m.borrow_mut().remove(&doc_id));
-    if let Some(j) = jump {
-        view::with_view(view_hwnd, |v| {
-            v.go_to_grep_hit(j.line, j.column, j.utf16_len);
-        });
-        unsafe {
-            if IsWindowVisible(frame_hwnd).as_bool() {
-                let _ = SetFocus(Some(view_hwnd));
-            }
+    let Some(j) = jump.filter(|j| j.req_id == req_id) else { return };
+    if view::with_view(view_hwnd, |v| v.go_to_grep_hit(&j)) == Some(false) {
+        frame::flash_status(frame_hwnd, STALE_HIT);
+    }
+    // The focus moves only if the user is still in that window (the load may take a while).
+    unsafe {
+        if GetForegroundWindow() == frame_hwnd {
+            let _ = SetFocus(Some(view_hwnd));
         }
     }
 }
@@ -610,7 +648,18 @@ fn create_grep_window() -> Result<HWND> {
         let palette = brushes.palette;
         settings::apply_titlebar_dark_mode(hwnd, palette.is_dark);
 
-        let controls = create_children(hwnd, instance.into())?;
+        let controls = match create_children(hwnd, instance.into()) {
+            Ok(c) => c,
+            Err(e) => {
+                // Undo what was made so far: the fonts and brushes, and the window with the
+                // children it has (destroying a parent destroys its children).
+                let (mut fonts, mut brushes) = (fonts, brushes);
+                fonts.destroy();
+                brushes.destroy();
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
         set_state(
             hwnd,
             GrepWindow {
@@ -1094,7 +1143,8 @@ pub fn start_search(hwnd: HWND) -> bool {
     let cancel = CancelToken::new();
     let (tx, rx) = mpsc::channel::<GrepEvent>();
     let notify_pending = Arc::new(AtomicBool::new(false));
-    let root_for_rel = fs::canonicalize(&folder_path).unwrap_or(folder_path);
+    // The same root the search walks: its hits' paths start with it (a junction is not resolved).
+    let root_for_rel = folder_path;
 
     let installed = with_state(hwnd, |s: &mut GrepWindow| {
         if let Some(prev) = s.cancel.take() {
@@ -1121,6 +1171,7 @@ pub fn start_search(hwnd: HWND) -> bool {
     set_edit_text(c.status, "検索中…");
     unsafe {
         let _ = EnableWindow(c.stop, true);
+        SetTimer(Some(hwnd), TIMER_DRAIN, DRAIN_INTERVAL_MS, None);
     }
 
     let hwnd_raw = hwnd.0 as usize;
@@ -1153,8 +1204,12 @@ pub fn start_search(hwnd: HWND) -> bool {
                 }
             },
         );
-        let _ = tx.send(GrepEvent::Finished { search_id, summary });
-        // Always ensure a wakeup for Finished even if a prior drain raced with swap.
+        // Nobody listens any more (a newer search or the window closed): nothing to wake.
+        if tx.send(GrepEvent::Finished { search_id, summary }).is_err() {
+            return;
+        }
+        // Always ensure a wakeup for Finished even if a prior drain raced with swap (the drain
+        // timer picks it up should the post fail).
         notify.store(true, Ordering::Release);
         unsafe {
             let _ = PostMessageW(
@@ -1184,6 +1239,7 @@ pub fn stop_search(hwnd: HWND) {
 }
 
 struct DrainOutcome {
+    remap: Option<[Option<usize>; 2]>,
     list: HWND,
     status_hwnd: HWND,
     stop_btn: HWND,
@@ -1196,7 +1252,10 @@ struct DrainOutcome {
 
 /// Drains queued worker events on the UI thread in a time-bounded slice so the UI never freezes.
 pub fn drain_events(hwnd: HWND) {
+    let Some(list) = with_state(hwnd, |s: &mut GrepWindow| s.controls.list) else { return };
+    let marks = list_marks(list);
     let outcome = with_state(hwnd, |s: &mut GrepWindow| {
+        let keys = marks.map(|i| i.and_then(|i| s.results.row_key(i)));
         // Clear pending flag BEFORE draining so any event sent afterwards re-arms PostMessageW.
         s.notify_pending.store(false, Ordering::Release);
 
@@ -1270,7 +1329,10 @@ pub fn drain_events(hwnd: HWND) {
             }
         }
 
+        // Sorting, and new hits for a file already listed, move rows: keep the marks on their results.
+        let remap = row_count.map(|_| keys.map(|k| k.and_then(|k| s.results.find_row(&k))));
         DrainOutcome {
+            remap,
             list: s.controls.list,
             status_hwnd: s.controls.status,
             stop_btn: s.controls.stop,
@@ -1285,6 +1347,9 @@ pub fn drain_events(hwnd: HWND) {
     let Some(out) = outcome else { return };
     if let Some(count) = out.row_count {
         set_list_item_count(out.list, count, !out.reset_list);
+        if let Some(rows) = out.remap {
+            set_list_marks(out.list, marks, rows);
+        }
         if out.reset_list {
             unsafe {
                 let _ = InvalidateRect(Some(out.list), None, false);
@@ -1299,11 +1364,56 @@ pub fn drain_events(hwnd: HWND) {
             let _ = EnableWindow(out.stop_btn, false);
         }
     }
-    if out.more_pending {
+    // A backlog waits for the timer, so input and painting get their turn in between.
+    if out.finished && !out.more_pending {
         unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_GREP_EVENT, WPARAM(0), LPARAM(0));
+            let _ = KillTimer(Some(hwnd), TIMER_DRAIN);
         }
     }
+}
+
+/// The selected and the focused row of the list.
+fn list_marks(list: HWND) -> [Option<usize>; 2] {
+    let next = |flag: u32| {
+        let idx = unsafe { SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(flag as isize))).0 };
+        (idx >= 0).then_some(idx as usize)
+    };
+    [next(LVNI_SELECTED), next(LVNI_FOCUSED)]
+}
+
+/// Moves the selection and focus marks from rows `old` to rows `new` (the same results, moved).
+fn set_list_marks(list: HWND, old: [Option<usize>; 2], new: [Option<usize>; 2]) {
+    if old == new {
+        return;
+    }
+    let set = |idx: usize, mask: LIST_VIEW_ITEM_STATE_FLAGS, state: LIST_VIEW_ITEM_STATE_FLAGS| {
+        let item = LVITEMW { stateMask: mask, state, ..Default::default() };
+        unsafe {
+            SendMessageW(list, LVM_SETITEMSTATE, Some(WPARAM(idx)), Some(LPARAM(&item as *const _ as isize)));
+        }
+    };
+    // Clear every row (-1), then mark the rows the results moved to.
+    set(usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0), LIST_VIEW_ITEM_STATE_FLAGS(0));
+    if let Some(i) = new[0] {
+        set(i, LVIS_SELECTED, LVIS_SELECTED);
+    }
+    if let Some(i) = new[1] {
+        set(i, LVIS_FOCUSED, LVIS_FOCUSED);
+    }
+}
+
+/// Changes the rows (folding), keeping the selection and focus on their results.
+fn change_rows(hwnd: HWND, list: HWND, change: impl FnOnce(&mut GrepResults) -> bool) -> bool {
+    let marks = list_marks(list);
+    let changed = with_state(hwnd, |s: &mut GrepWindow| {
+        let keys = marks.map(|i| i.and_then(|i| s.results.row_key(i)));
+        change(&mut s.results).then(|| (s.results.row_count(), keys.map(|k| k.and_then(|k| s.results.find_row(&k)))))
+    })
+    .flatten();
+    let Some((count, rows)) = changed else { return false };
+    set_list_item_count(list, count, false);
+    set_list_marks(list, marks, rows);
+    true
 }
 
 // MARK: Opening hits / headers in document windows
@@ -1327,11 +1437,14 @@ pub fn activate_row(hwnd: HWND, row_idx: usize) -> Option<HWND> {
         }
         ResultRow::Hit { file_idx, hit_idx } => {
             let hit = s.results.hit(file_idx, hit_idx)?;
-            let utf16_len = hit.matches.first().map_or(0, |r| r.end.saturating_sub(r.start));
-            Some((
-                hit.path.clone(),
-                Some(PendingJump { line: hit.line, column: hit.column, utf16_len }),
-            ))
+            // The preview may hold only part of the match: then only its position is known.
+            let expected = hit
+                .matches
+                .first()
+                .filter(|r| hit.match_len > 0 && r.end - r.start == hit.match_len)
+                .and_then(|r| utf16_slice(&hit.text, r.clone()));
+            let jump = PendingJump { line: hit.line, column: hit.column, utf16_len: hit.match_len, expected, req_id: 0 };
+            Some((hit.path.clone(), Some(jump)))
         }
     })
     .flatten()?;
@@ -1345,16 +1458,16 @@ fn open_path_and_maybe_jump(path: PathBuf, jump: Option<PendingJump>) -> Option<
         if let Some(view_hwnd) = frame::view_of(existing_frame) {
             if let Some(j) = jump {
                 if view::is_loading(view_hwnd) {
-                    if let Some(doc_id) = view::with_view(view_hwnd, |v| v.doc_id) {
-                        PENDING_JUMPS.with(|m| m.borrow_mut().insert(doc_id, j));
+                    if let Some((doc_id, req_id)) = view::with_view(view_hwnd, |v| (v.doc_id, v.load_req_id)) {
+                        PENDING_JUMPS.with(|m| m.borrow_mut().insert(doc_id, PendingJump { req_id, ..j }));
                     }
                 } else {
                     if ime::has_comp(view_hwnd) {
                         ime::complete_composition(view_hwnd);
                     }
-                    view::with_view(view_hwnd, |v| {
-                        v.go_to_grep_hit(j.line, j.column, j.utf16_len);
-                    });
+                    if view::with_view(view_hwnd, |v| v.go_to_grep_hit(&j)) == Some(false) {
+                        frame::flash_status(existing_frame, STALE_HIT);
+                    }
                 }
             }
             unsafe {
@@ -1367,8 +1480,8 @@ fn open_path_and_maybe_jump(path: PathBuf, jump: Option<PendingJump>) -> Option<
     let frame_hwnd = frame::open(Some(path)).ok()?;
     if let Some(j) = jump {
         if let Some(view_hwnd) = frame::view_of(frame_hwnd) {
-            if let Some(doc_id) = view::with_view(view_hwnd, |v| v.doc_id) {
-                PENDING_JUMPS.with(|m| m.borrow_mut().insert(doc_id, j));
+            if let Some((doc_id, req_id)) = view::with_view(view_hwnd, |v| (v.doc_id, v.load_req_id)) {
+                PENDING_JUMPS.with(|m| m.borrow_mut().insert(doc_id, PendingJump { req_id, ..j }));
             }
         }
     }
@@ -1404,16 +1517,24 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 let text = with_state(hwnd, |s: &mut GrepWindow| s.results.plain_row_text(idx))
                     .unwrap_or_default();
                 let max = disp.item.cchTextMax as usize;
-                let dst = unsafe { std::slice::from_raw_parts_mut(disp.item.pszText.0, max) };
-                let mut written = 0usize;
-                for u in text.encode_utf16() {
-                    if written + 1 >= max {
-                        break;
+                let dst = disp.item.pszText.0;
+                if !dst.is_null() {
+                    // Whole characters only (no lone high surrogate before the terminator), written
+                    // through the pointer: the buffer past what is written may be uninitialized.
+                    let mut written = 0usize;
+                    let mut buf = [0u16; 2];
+                    for ch in text.chars() {
+                        let units = ch.encode_utf16(&mut buf);
+                        if written + units.len() + 1 > max {
+                            break;
+                        }
+                        for &u in units.iter() {
+                            unsafe { dst.add(written).write(u) };
+                            written += 1;
+                        }
                     }
-                    dst[written] = u;
-                    written += 1;
+                    unsafe { dst.add(written).write(0) };
                 }
-                dst[written] = 0;
             }
             LRESULT(0)
         }
@@ -1429,17 +1550,9 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
             if act.iItem >= 0 {
                 let idx = act.iItem as usize;
-                let toggle = with_state(hwnd, |s: &mut GrepWindow| {
-                    let arrow_limit = scale_px(22, s.dpi);
-                    if act.ptAction.x <= arrow_limit && s.results.toggle_header(idx) {
-                        Some((s.controls.list, s.results.row_count()))
-                    } else {
-                        None
-                    }
-                })
-                .flatten();
-                if let Some((list, count)) = toggle {
-                    set_list_item_count(list, count, false);
+                let on_arrow = with_state(hwnd, |s: &mut GrepWindow| (act.ptAction.x <= scale_px(22, s.dpi), s.controls.list));
+                if let Some((true, list)) = on_arrow {
+                    change_rows(hwnd, list, |r| r.toggle_header(idx));
                 }
             }
             LRESULT(0)
@@ -1763,6 +1876,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 drain_events(hwnd);
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TIMER_DRAIN => {
+                drain_events(hwnd);
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE => {
                 if settings::refresh_system_dark() {
                     app::refresh_theme_all_frames();
@@ -2025,6 +2142,24 @@ pub fn snapshot_rows(hwnd: HWND) -> Vec<TestResultRow> {
         out
     })
     .unwrap_or_default()
+}
+
+/// Selects (and focuses) row `row` of the list, as a click would.
+pub fn select_row_for_test(hwnd: HWND, row: usize) {
+    if let Some(list) = with_state(hwnd, |s: &mut GrepWindow| s.controls.list) {
+        set_list_marks(list, [None, None], [Some(row), Some(row)]);
+    }
+}
+
+/// The selected row of the list.
+pub fn selected_row_for_test(hwnd: HWND) -> Option<usize> {
+    with_state(hwnd, |s: &mut GrepWindow| s.controls.list).and_then(selected_list_row)
+}
+
+/// Folds or unfolds the file of header row `row`, as a click on its arrow would.
+pub fn toggle_row_for_test(hwnd: HWND, row: usize) -> bool {
+    let Some(list) = with_state(hwnd, |s: &mut GrepWindow| s.controls.list) else { return false };
+    change_rows(hwnd, list, |r| r.toggle_header(row))
 }
 
 pub fn list_item_count(hwnd: HWND) -> usize {

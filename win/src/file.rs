@@ -332,9 +332,18 @@ fn lexical_path_key(path: &Path) -> Vec<u16> {
 pub fn find_open_frame_for_path(target: &Path) -> Option<HWND> {
     let target_lex = lexical_path_key(target);
     let target_canon = fs::canonicalize(target).ok().map(|p| lexical_path_key(&p));
+    let target_id = file_id(target);
     for frame_hwnd in app::open_frames() {
         let Some(view_hwnd) = frame::view_of(frame_hwnd) else { continue };
         for existing in view::open_paths(view_hwnd) {
+            // Two files that exist are the same file only if they have the same identity: in a
+            // case-sensitive folder `Foo.txt` and `foo.txt` are different files.
+            if let (Some(a), Some(b)) = (target_id, file_id(&existing)) {
+                if a == b {
+                    return Some(frame_hwnd);
+                }
+                continue;
+            }
             if lexical_path_key(&existing) == target_lex {
                 return Some(frame_hwnd);
             }
@@ -348,6 +357,28 @@ pub fn find_open_frame_for_path(target: &Path) -> Option<HWND> {
         }
     }
     None
+}
+
+/// The volume and file index of an existing file (the same for every path to it).
+fn file_id(path: &Path) -> Option<(u32, u64)> {
+    use windows::Win32::Storage::FileSystem::*;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = GetFileInformationByHandle(h, &mut info).is_ok();
+        let _ = CloseHandle(h);
+        ok.then_some((info.dwVolumeSerialNumber, ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64))
+    }
 }
 
 pub fn bring_frame_to_front(frame_hwnd: HWND) {
@@ -593,7 +624,7 @@ pub fn drain_load_results() {
                 if let Some(msg) = warning {
                     frame::flash_status(frame_hwnd, &msg);
                 }
-                crate::grep::on_document_loaded(item.doc_id, frame_hwnd, view_hwnd);
+                crate::grep::on_document_loaded(item.doc_id, item.req_id, frame_hwnd, view_hwnd);
             }
             Err(err) => {
                 crate::grep::clear_pending_jump(item.doc_id);

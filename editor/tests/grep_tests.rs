@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use lightwrite_core::grep::{GrepHit, GrepOptions, GrepSummary};
 use lightwrite_editor::grep::{
     format_hit_display, format_status_finished, format_status_searching, relative_display_path,
-    strip_verbatim_prefix, GrepPrefs, GrepResults, ResultRow,
+    strip_verbatim_prefix, GrepPrefs, GrepResults, ResultRow, RowKey,
 };
 
 #[test]
@@ -69,6 +69,7 @@ fn grep_results_grouping_sorting_and_folding() {
             column: 5,
             text: "    let foo = 2;".into(),
             matches: Vec::from([8..11]),
+            match_len: 3,
         },
         GrepHit {
             path: root.join("src/z.rs"),
@@ -76,6 +77,7 @@ fn grep_results_grouping_sorting_and_folding() {
             column: 1,
             text: "foo()".into(),
             matches: Vec::from([0..3]),
+            match_len: 3,
         },
     ]);
     results.push_hits(vec![GrepHit {
@@ -84,13 +86,18 @@ fn grep_results_grouping_sorting_and_folding() {
         column: 1,
         text: "foo".into(),
         matches: Vec::from([0..3]),
+        match_len: 3,
     }]);
 
     assert_eq!(results.file_count(), 2);
     assert_eq!(results.total_hits(), 3);
     assert_eq!(results.row_count(), 5);
 
+    // The z.rs line 3 row, before sorting: row 2. Its key finds it after the sort moves it.
+    let key = results.row_key(2).unwrap();
+    assert_eq!(key, RowKey::Hit(root.join("src/z.rs"), 3));
     results.finish_and_sort();
+    assert_eq!(results.find_row(&key), Some(3));
     assert_eq!(results.file(0).unwrap().relative_path, "a.txt");
     assert_eq!(results.file(1).unwrap().relative_path, "src/z.rs");
     assert_eq!(results.hit(1, 0).unwrap().line, 3);
@@ -104,6 +111,9 @@ fn grep_results_grouping_sorting_and_folding() {
     // Collapsing a.txt removes its hit row.
     assert!(results.toggle_header(0));
     assert_eq!(results.row_count(), 4);
+    assert_eq!(results.find_row(&key), Some(2));
+    assert_eq!(results.find_row(&RowKey::Hit(root.join("a.txt"), 1)), Some(0));
+    assert_eq!(results.find_row(&RowKey::Header(root.join("missing"))), None);
     assert_eq!(results.row(1), Some(ResultRow::FileHeader { file_idx: 1 }));
     assert!(results.plain_row_text(0).starts_with("▸ a.txt"));
 
@@ -122,6 +132,7 @@ fn hit_display_trims_leading_whitespace_preserves_utf16_matches_and_truncates() 
         column: 7, // 2 spaces + 'あ'(1) + '😀'(2) + 'x'(1) -> 0-based UTF-16 = 6, 1-based = 7
         text: " \tあ😀xtarget\tend".into(),
         matches: Vec::from([6..12]), // "target"
+        match_len: 6,
     };
     let disp = format_hit_display(&hit, 300);
     assert_eq!(disp.line_prefix, "    42  ");
@@ -140,6 +151,7 @@ fn hit_display_trims_leading_whitespace_preserves_utf16_matches_and_truncates() 
         column: 1,
         text: "あ😀".repeat(20), // 60 UTF-16 units
         matches: vec![3..9, 40..50],
+        match_len: 3,
     };
     let cut = format_hit_display(&long_hit, 10);
     assert!(cut.truncated);
@@ -158,6 +170,8 @@ fn relative_path_and_status_formatting() {
         relative_display_path(Path::new(r"\\?\C:\Work\Sub\file.rs"), Some(Path::new(r"c:\work"))),
         r"Sub\file.rs"
     );
+    // A root whose length falls inside a character of the path: no slicing there.
+    assert_eq!(relative_display_path(Path::new("C:\\a😀\\x.txt"), Some(Path::new("C:\\😀"))), "C:\\a😀\\x.txt");
 
     assert_eq!(format_status_searching(12, 5), "検索中… 12 件（5 ファイル）");
     let summary = GrepSummary {

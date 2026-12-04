@@ -425,6 +425,7 @@ pub fn start() -> Result<()> {
     shell_checks(&mut c);
     manifest_checks(&mut c);
     grep_request_checks(&mut c);
+    grep_jump_checks(view, &mut c);
     let final_frame = last_window_copydata_check(hwnd, &mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
@@ -1521,6 +1522,12 @@ fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     let rows = grep::snapshot_rows(grep_hwnd);
     c.eq("grep virtual list item count matches rows", grep::list_item_count(grep_hwnd), rows.len());
     c.eq("grep row count (2 headers + 3 hits)", rows.len(), 5);
+    // Folding a file above moves the selected row: the selection stays on its result.
+    grep::select_row_for_test(grep_hwnd, 4);
+    c.check("grep fold the first file", grep::toggle_row_for_test(grep_hwnd, 0));
+    c.eq("grep selection follows its row when folding", grep::selected_row_for_test(grep_hwnd), Some(2));
+    c.check("grep unfold the first file", grep::toggle_row_for_test(grep_hwnd, 0));
+    c.eq("grep selection follows its row when unfolding", grep::selected_row_for_test(grep_hwnd), Some(4));
     if rows.len() == 5 {
         c.eq(
             "grep row 0 header a.txt",
@@ -1926,4 +1933,26 @@ fn grep_request_checks(c: &mut Checks) {
     grep::shutdown();
     c.check("grep window closed", !grep::is_open());
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A Grep hit whose text moved (the file changed since the search) is found again on its line.
+fn grep_jump_checks(view: HWND, c: &mut Checks) {
+    use crate::grep::PendingJump;
+    let jump = |column| PendingJump { line: 1, column, utf16_len: 6, expected: Some("needle".to_string()), req_id: 0 };
+    view::with_view(view, |v| {
+        set_text(v, "xx needle\nyy");
+        c.check("grep jump", v.go_to_grep_hit(&jump(4)));
+        c.eq("grep jump selects the match", sel(v), vec![(3, 9)]);
+        set_text(v, "ab xx needle needle\nyy");
+        c.check("grep jump to moved text", v.go_to_grep_hit(&jump(4)));
+        c.eq("grep jump to the nearest match", sel(v), vec![(6, 12)]);
+        set_text(v, "no match here\nyy");
+        c.check("grep jump to vanished text", !v.go_to_grep_hit(&jump(4)));
+        c.eq("grep jump to vanished text: line start", sel(v), vec![(0, 0)]);
+        // A match longer than the preview: only its place and length are known.
+        set_text(v, "xx needle");
+        let unknown = PendingJump { expected: None, ..jump(4) };
+        c.check("grep jump without the text", v.go_to_grep_hit(&unknown));
+        c.eq("grep jump without the text selects by length", sel(v), vec![(3, 9)]);
+    });
 }
