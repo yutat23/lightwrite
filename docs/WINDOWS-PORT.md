@@ -648,7 +648,7 @@ OS 版向けに C をビルドし、macOS 14 向けのリンクで警告が出�
 
 ## 段階 4: Windows 本体
 
-状態: 方針(Neon と GPT-6.2-Sol のレビューを反映、2026-12-04)。
+状態: 実装中(方針は Neon と GPT-6.2-Sol のレビューを反映、2026-12-04)。4a 完了。
 
 ### 目標
 
@@ -762,6 +762,42 @@ Claude と Neon で分担する。Neon は自分のワークツリー(`target/` 
 
 同じ順の段は並行に進める。`WndProc`・メニュー・アクセラレータはコマンド表とウィンドウごとのモジュールに分け、段どうしで
 同じファイルを触らないようにする。
+
+### 4a の結果(2026-12-04)
+
+`win` クレート(`win/src`)と `editor/src/layout.rs` ができた。VM でビルドし、アプリ内の自動テスト 29 項目が通る。
+
+| モジュール | 役割 |
+|---|---|
+| `app` | プロセス: D2D/DirectWrite の共有物、開いているウィンドウの数、変換中フラグ、メッセージループとアクセラレータの振り分け |
+| `frame` | 文書のトップレベルウィンドウ(メニュー、タイトル、子の配置、`WM_DPICHANGED`)。後の段のバー類はここに兄弟として足す |
+| `view` | エディタの子ウィンドウ: 文書(`TextModel`)、レイアウト、スクロール、キャレット、キー、マウス、IME、描画 |
+| `commands` | コマンド表(メニューとアクセラレータの元) |
+| `render` / `text` | 行の文字列とセルの対応(`RowText`)、自前 `IDWriteTextRenderer`、フォントとフォールバック、幅の実測 |
+| `clipboard` | `CF_UNICODETEXT`(出すときは CRLF、入れるときは LF) |
+| `selftest` | `LIGHTWRITE_SELFTEST=1` と `LIGHTWRITE_BENCH_FILE`(ログは `LIGHTWRITE_LOG`) |
+| `editor::layout` | `Widths`(幅表 + 未知の文字の実測)、`EditorLayout`(行のキャッシュ、IME の重ね書き、折り返しの `RowIndex`) |
+
+`win` と `editor` の契約:
+
+- 文書の状態は `view::View` が持つ(`model`、`path`、`file`(文字コード・BOM・改行)、保存時の `state_id`)。後の段は
+  `view::with_view(hwnd, |v| ...)` で触る。`with_view` は終わったあとに、メッセージを送る仕事(スクロールバー、タイトル)を
+  借用を解放してから行う。ウィンドウの状態を借りたまま `SetFocus` やダイアログを呼ばない。
+- 編集は `View::insert_text(text, EditKind)`(すべての選択を置き換え)、`View::command(Command)`、`View::key(vk, ctrl, shift)`。
+  テキストの変更は必ず `TextModel::apply` を通し、返った `TextChange` で `EditorLayout::apply` を呼ぶ(`after_change`)。
+- 座標: 表示行は `usize`、行内のセル位置は `f64`(半角 = `CELLS_PER_HALF` = 6 セル)。スクロールは `(scroll_row, scroll_sub)`。
+  `visual_of(offset) -> (row, cell)` と `offset_at(row, cell)` が文書の位置と表示の位置の変換。
+- 新しい文書の改行は CRLF(4c で設定から読む)。
+
+キー(4a の分。表は `win/src/commands.rs`): 新規 Ctrl+N、閉じる Ctrl+W、取り消し Ctrl+Z、やり直し Ctrl+Y / Ctrl+Shift+Z、
+切り取り・コピー・貼り付け・すべて選択 Ctrl+X/C/V/A、折り返し Alt+Z、文字サイズ Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+ホイール。
+矢印、Ctrl+左右(単語)、Home/End、Ctrl+Home/End、PageUp/Down(Shift で選択を伸ばす)、Back、Delete、Enter、Tab。
+
+ベンチ(VM、137MB・40 万行、1 行平均 340 バイト、日本語まじり): 開く 0.31 s、折り返しの全体の計測 0.25 s(140 万行)。
+`EndDraw` までの時間は 1 ページ送り 7.7 ms、入力 6.8 ms(p95 10〜12 ms)。`EndDraw` を含めると 1 フレーム 60 ms 前後だが、
+同じ時に試作も 60〜70 ms(以前は 2.7 ms)で、VM の画面が消灯していた(スクリーンショットも黒)。画面が出ている状態で 4i で測り直す。
+終了時のアクセス違反: スレッドローカルに置いた COM オブジェクトがプロセス終了中(D2D/DirectWrite の解放後)に解放されていた。
+メッセージループの後で明示的に解放して直した。
 
 ### 検証
 

@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["core", "ffi", "editor"]
+members = ["core", "ffi", "editor", "win"]
 exclude = ["proto/windows"]

@@ -1,0 +1,223 @@
+//! In-app checks (`LIGHTWRITE_SELFTEST=1`) and the benchmark (`LIGHTWRITE_BENCH_FILE=path`).
+//! Both run in a real window on the UI thread, log to `LIGHTWRITE_LOG`, close their windows and
+//! leave the result in the process exit code.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use lightwrite_core::load::{LineEnding, TextEncoding};
+use lightwrite_core::model::{EditKind, Selection};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::commands::Command;
+use crate::util::log;
+use crate::view::View;
+use crate::{app, clipboard, frame, view};
+
+struct Checks {
+    failed: usize,
+    run: usize,
+}
+
+impl Checks {
+    fn check(&mut self, name: &str, ok: bool) {
+        self.run += 1;
+        if !ok {
+            self.failed += 1;
+            log(&format!("FAIL {name}"));
+        }
+    }
+
+    fn eq<T: PartialEq + std::fmt::Debug>(&mut self, name: &str, got: T, want: T) {
+        self.run += 1;
+        if got != want {
+            self.failed += 1;
+            log(&format!("FAIL {name}: got {got:?}, want {want:?}"));
+        }
+    }
+}
+
+fn text(v: &View) -> String {
+    let t = v.model.table();
+    t.string_in(0..t.len())
+}
+
+fn close(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Measures the whole wrap layout now (the timer does this in slices otherwise).
+fn finish_measuring(v: &mut View) {
+    for _ in 0..100_000 {
+        if !v.measuring {
+            break;
+        }
+        v.measure_tick();
+    }
+}
+
+pub fn start() -> Result<()> {
+    let hwnd = frame::open(None)?;
+    let view = frame::view_of(hwnd).ok_or_else(|| Error::new(E_FAIL, "no view"))?;
+    let mut c = Checks { failed: 0, run: 0 };
+
+    view::with_view(view, |v| {
+        // A new document saves with Windows line endings.
+        c.eq("new document line ending", v.file.line_ending, LineEnding::Crlf);
+        c.check("new document is UTF-8", v.file.encoding == TextEncoding::Utf8 && !v.file.has_bom);
+
+        // Typing, Enter and undo/redo.
+        v.insert_text("abc", EditKind::Typing);
+        v.key(VK_RETURN, false, false);
+        v.insert_text("あいう", EditKind::Typing);
+        c.eq("typed", text(v), "abc\nあいう".to_string());
+        c.check("dirty after typing", v.is_dirty());
+        v.command(Command::Undo);
+        c.check("undo removed something", text(v).len() < "abc\nあいう".len());
+        while v.model.can_undo() {
+            v.command(Command::Undo);
+        }
+        c.eq("undo all", text(v), String::new());
+        c.check("clean after undoing all", !v.is_dirty());
+        while v.model.can_redo() {
+            v.command(Command::Redo);
+        }
+        c.eq("redo all", text(v), "abc\nあいう".to_string());
+
+        // Characters outside the BMP come as surrogate pairs.
+        v.set_caret(v.model.table().len(), false);
+        v.char_input(0xD83D);
+        v.char_input(0xDE00);
+        c.check("surrogate pair", text(v).ends_with("あいう😀"));
+
+        // Caret moves.
+        v.key(VK_HOME, true, false);
+        c.eq("ctrl+home", v.head(), 0);
+        v.key(VK_DOWN, false, false);
+        c.eq("down to line 2", v.head(), 4);
+        v.key(VK_END, false, false);
+        c.eq("end of line 2", v.head(), text(v).len());
+        v.key(VK_UP, false, false);
+        c.check("up keeps to line 1", v.head() <= 3);
+        v.key(VK_BACK, false, false);
+        c.check("backspace", text(v).len() < "abc\nあいう😀".len());
+
+        // Visual positions round-trip.
+        v.command(Command::SelectAll);
+        v.insert_text("", EditKind::Other);
+        let line = "0123456789".repeat(40);
+        v.insert_text(&format!("{line}\nshort\n"), EditKind::Other);
+        for off in [0, 5, 399, 401, 405] {
+            let (row, x) = v.visual_of(off);
+            c.eq(&format!("offset {off} round trip"), v.offset_at(row, x), off);
+        }
+
+        // Wrapping splits the long line into rows and keeps positions.
+        let rows_unwrapped = v.total_rows();
+        v.set_wrap(true);
+        finish_measuring(v);
+        c.check("wrapping", v.is_wrapping());
+        c.check("wrap adds rows", v.total_rows() > rows_unwrapped);
+        let (row, x) = v.visual_of(300);
+        c.check("wrapped offset is on a later row", row > 0);
+        c.eq("wrapped round trip", v.offset_at(row, x), 300);
+        v.set_wrap(false);
+        finish_measuring(v);
+        c.eq("unwrap restores rows", v.total_rows(), rows_unwrapped);
+
+        // Selection and the clipboard.
+        v.model.set_selections(vec![Selection::new(401, 406)]);
+        c.eq("selected text", v.selected_text(), "short".to_string());
+        v.command(Command::Copy);
+        v.set_caret(0, false);
+        v.command(Command::Paste);
+        c.check("paste", text(v).starts_with("short0123"));
+
+        // Drawing (the window is shown) and scrolling far down.
+        v.insert_text(&"line\n".repeat(5000), EditKind::Other);
+        c.check("render", v.render().is_ok());
+        v.scroll_by_rows(4000.0);
+        c.check("render after scrolling", v.render().is_ok());
+    });
+
+    // Clipboard text with Windows line endings comes in with LF.
+    if clipboard::set_text(view, "x\ny") {
+        c.eq("clipboard round trip", clipboard::get_text(view), Some("x\ny".to_string()));
+    }
+
+    log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
+    app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
+    close(hwnd);
+    Ok(())
+}
+
+thread_local! {
+    static BENCH: std::cell::RefCell<Option<(HWND, PathBuf, f64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the file, then measures once the message loop runs (drawing before it is not representative).
+pub fn start_bench(path: PathBuf) -> Result<()> {
+    let t0 = Instant::now();
+    let hwnd = frame::open(Some(path.clone()))?;
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    BENCH.with(|b| *b.borrow_mut() = Some((hwnd, path, open_ms)));
+    unsafe { SetTimer(None, 0, 500, Some(bench_timer)) };
+    Ok(())
+}
+
+extern "system" fn bench_timer(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(None, id);
+    }
+    let Some((hwnd, path, open_ms)) = BENCH.with(|b| b.borrow_mut().take()) else { return };
+    let Some(view) = frame::view_of(hwnd) else { return };
+    let wrap = crate::util::env_flag("LIGHTWRITE_BENCH_WRAP");
+
+    view::with_view(view, |v| {
+        let lines = v.model.table().line_count();
+        log(&format!("bench {}: {} bytes, {lines} lines, open {open_ms:.1} ms", path.display(), v.model.table().len()));
+        if wrap {
+            let t = Instant::now();
+            v.set_wrap(true);
+            finish_measuring(v);
+            log(&format!("bench wrap measure {:.1} ms, {} rows", t.elapsed().as_secs_f64() * 1000.0, v.total_rows()));
+        }
+
+        let mut times = Vec::new();
+        v.build_ms.clear();
+        for i in 0..200 {
+            // A new page each frame, then single rows.
+            let t = Instant::now();
+            v.scroll_by_rows(if i < 100 { 40.0 } else { 1.0 });
+            let _ = v.render();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        log(&format!("bench page scroll+draw {}", summary(&mut times[..100])));
+        log(&format!("bench row scroll+draw {}", summary(&mut times[100..])));
+        log(&format!("bench   before EndDraw {}", summary(&mut std::mem::take(&mut v.build_ms))));
+
+        let mut times = Vec::new();
+        v.set_caret(v.model.table().len() / 2, false);
+        for i in 0..200 {
+            let t = Instant::now();
+            v.char_input(b'a' as u16 + (i % 26) as u16);
+            let _ = v.render();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        log(&format!("bench type+draw {}", summary(&mut times)));
+        log(&format!("bench   before EndDraw {}", summary(&mut std::mem::take(&mut v.build_ms))));
+    });
+    close(hwnd);
+}
+
+fn summary(times: &mut [f64]) -> String {
+    times.sort_by(f64::total_cmp);
+    let n = times.len();
+    let avg = times.iter().sum::<f64>() / n as f64;
+    format!("avg {avg:.2} ms, p50 {:.2}, p95 {:.2}, max {:.2}", times[n / 2], times[n * 95 / 100], times[n - 1])
+}
