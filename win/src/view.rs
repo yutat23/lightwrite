@@ -526,7 +526,7 @@ impl View {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
             nMin: 0,
-            nMax: ((self.max_scroll_x().max(self.scroll_x) + page) / unit) as i32,
+            nMax: ((self.max_scroll_x() + page) / unit) as i32,
             nPage: (page / unit).max(1.0) as u32,
             nPos: (self.scroll_x / unit) as i32,
             nTrackPos: 0,
@@ -575,6 +575,8 @@ impl View {
     // MARK: Editing
 
     pub(crate) fn after_change(&mut self, change: Option<TextChange>) {
+        // A drag in progress holds offsets of the old text.
+        self.mouse.cancel();
         if let Some(change) = change {
             self.layout.apply(change, self.model.table(), &self.widths);
             self.schedule_measure();
@@ -587,36 +589,8 @@ impl View {
     /// Replaces every selection with `text`.
     pub fn insert_text(&mut self, text: &str, kind: EditKind) {
         self.rect = None;
-        let mut edits: Vec<TextEdit> = self.model.selections().iter().map(|s| TextEdit::new(s.range(), text)).collect();
-        edits.sort_by_key(|e| e.range.start);
-        let r = self.model.apply(&edits, kind);
-        self.after_change(r.change);
-    }
-
-    pub(crate) fn delete(&mut self, forward: bool) {
-        let table = self.model.table();
-        let mut edits: Vec<TextEdit> = self
-            .model
-            .selections()
-            .iter()
-            .map(|s| {
-                let r = if !s.is_empty() {
-                    s.range()
-                } else if forward {
-                    s.head..TextNavigation::next_character(table, s.head)
-                } else {
-                    TextNavigation::previous_character(table, s.head)..s.head
-                };
-                TextEdit::new(r, "")
-            })
-            .filter(|e| !e.range.is_empty())
-            .collect();
-        if edits.is_empty() {
-            return;
-        }
-        edits.sort_by_key(|e| e.range.start);
-        edits.dedup_by(|b, a| b.range.start < a.range.end);
-        let kind = if forward { EditKind::DeleteForward } else { EditKind::DeleteBackward };
+        // In selection order: the carets come back in the same order (the last stays the primary).
+        let edits: Vec<TextEdit> = self.model.selections().iter().map(|s| TextEdit::new(s.range(), text)).collect();
         let r = self.model.apply(&edits, kind);
         self.after_change(r.change);
     }
@@ -631,10 +605,12 @@ impl View {
     pub fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Undo => {
+                self.rect = None;
                 let c = self.model.undo();
                 self.after_change(c);
             }
             Command::Redo => {
+                self.rect = None;
                 let c = self.model.redo();
                 self.after_change(c);
             }
@@ -860,6 +836,11 @@ impl View {
         let first_cell = ((self.scroll_x / cellw).floor() as usize).saturating_sub(CELLS_PER_HALF * 2);
         let last_cell = ((self.scroll_x + w as f64) / cellw).ceil() as usize + CELLS_PER_HALF * 2;
         let max_cells = self.layout.max_cells();
+        // A wider window may leave less to scroll.
+        if self.scroll_x > self.max_scroll_x() {
+            self.scroll_x = self.max_scroll_x();
+            self.scrollbars_changed = true;
+        }
         // The scroll position may be past the end after a rewrap or a deletion.
         if self.scroll_row > self.max_top_row() {
             self.scroll_row = self.max_top_row();

@@ -125,6 +125,18 @@ impl EditorLayout {
         self.rebuild_wrap_index(table, widths);
     }
 
+    /// Forgets the cached layout of `lines` (changed without a [`TextChange`] reaching
+    /// [`Self::apply`]) and counts their rows again.
+    pub fn invalidate_lines(&mut self, lines: std::ops::RangeInclusive<usize>, table: &PieceTable, widths: &Widths) {
+        for line in lines {
+            if line >= table.line_count() {
+                break;
+            }
+            self.cache.remove(&line);
+            let _ = self.entry(line, table, widths);
+        }
+    }
+
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.cache_bytes = 0;

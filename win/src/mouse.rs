@@ -34,11 +34,18 @@ pub(crate) struct MouseState {
     last: (i32, i32),
     /// The last double click (for a triple click): time and position.
     double_at: Option<(u32, i32, i32)>,
+    timer_on: bool,
 }
 
 impl MouseState {
     pub(crate) fn is_dragging(&self) -> bool {
         self.mode != DragMode::None
+    }
+
+    /// Ends a drag (the text changed under it).
+    pub(crate) fn cancel(&mut self) {
+        self.mode = DragMode::None;
+        self.anchor = None;
     }
 }
 
@@ -94,10 +101,16 @@ impl View {
             let r = line_range(self, line);
             let anchor = Selection::new(r.start, r.end);
             self.mouse.mode = DragMode::Gutter;
-            self.mouse.anchor = Some(anchor);
-            let sel = match self.model.selections().last() {
-                Some(s) if shift => Selection::new(s.anchor, anchor.head),
-                _ => anchor,
+            let sel = match self.model.selections().last().copied() {
+                Some(s) if shift => {
+                    // The gesture keeps the selection's anchor.
+                    self.mouse.anchor = Some(Selection::caret(s.anchor));
+                    if r.start >= s.anchor { Selection::new(s.anchor, r.end) } else { Selection::new(s.anchor, r.start) }
+                }
+                _ => {
+                    self.mouse.anchor = Some(anchor);
+                    anchor
+                }
             };
             self.select(vec![sel]);
             return;
@@ -191,6 +204,8 @@ impl View {
                 if let Some(last) = sels.last_mut() {
                     *last = Selection::new(anchor, head);
                 }
+                // A Ctrl+drag may reach other cursors: overlapping selections are merged.
+                let sels = lightwrite_editor::commands::normalize_selections(self.model.table(), &sels);
                 self.model.set_selections(sels);
                 self.invalidate();
             }
@@ -221,15 +236,21 @@ impl View {
     }
 
     fn mouse_up(&mut self) {
-        self.mouse.mode = DragMode::None;
-        self.mouse.anchor = None;
+        self.mouse.cancel();
+        self.mouse.timer_on = false;
     }
 }
 
 /// Click count for a button-down: 2 for WM_LBUTTONDBLCLK, 3 for a click right after one.
-fn click_count(hwnd: HWND, msg: u32, px: i32, py: i32) -> u8 {
+fn click_count(hwnd: HWND, msg: u32, flags: usize, px: i32, py: i32) -> u8 {
     let now = unsafe { GetMessageTime() } as u32;
+    let mods = flags & (MK_CONTROL.0 | MK_SHIFT.0) as usize != 0;
     with_state(hwnd, |v: &mut View| {
+        if mods {
+            // Ctrl / Shift clicks are their own gestures, not part of a click sequence.
+            v.mouse.double_at = None;
+            return 1;
+        }
         if msg == WM_LBUTTONDBLCLK {
             v.mouse.double_at = Some((now, px, py));
             return 2;
@@ -255,7 +276,7 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 if has_comp(hwnd) {
                     complete_composition(hwnd);
                 }
-                let clicks = click_count(hwnd, msg, px, py);
+                let clicks = click_count(hwnd, msg, wparam.0, px, py);
                 with_state(hwnd, |v: &mut View| v.mouse_down(px, py, wparam.0, clicks));
                 SetCapture(hwnd);
                 update_ime_windows(hwnd);
@@ -271,9 +292,12 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                     let s = v.scale();
                     v.mouse.is_dragging() && (px < 0 || py < 0 || px as f32 > w * s || py as f32 > h * s)
                 });
-                if outside == Some(true) {
+                // Armed once when the pointer leaves (re-arming would keep postponing it).
+                let outside = outside == Some(true);
+                let was_on = with_state(hwnd, |v: &mut View| std::mem::replace(&mut v.mouse.timer_on, outside)).unwrap_or(false);
+                if outside && !was_on {
                     SetTimer(Some(hwnd), TIMER_AUTOSCROLL, 40, None);
-                } else {
+                } else if !outside && was_on {
                     let _ = KillTimer(Some(hwnd), TIMER_AUTOSCROLL);
                 }
                 Some(LRESULT(0))
@@ -282,6 +306,7 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 let going = with_state(hwnd, |v: &mut View| v.mouse.is_dragging() && v.autoscroll());
                 if going != Some(true) {
                     let _ = KillTimer(Some(hwnd), TIMER_AUTOSCROLL);
+                    with_state(hwnd, |v: &mut View| v.mouse.timer_on = false);
                 }
                 Some(LRESULT(0))
             }

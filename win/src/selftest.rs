@@ -219,6 +219,17 @@ fn edit_checks(view: HWND, c: &mut Checks) {
         v.type_text("_");
         c.eq("typing in a rectangle", text(v), "a_cd\ne_gh\ni_kl".to_string());
         c.check("escape leaves the rectangle", v.escape() && v.rect.is_none());
+        // Undo leaves the rectangle; ordinary text pasted into one goes to every row.
+        v.set_caret(1, false);
+        v.extend_rect(1, 0);
+        v.extend_rect(0, 1);
+        v.command(Command::Undo);
+        c.check("undo ends the rectangle", v.rect.is_none());
+        v.set_caret(1, false);
+        v.extend_rect(1, 0);
+        v.extend_rect(0, 1);
+        v.paste_payload("X", ClipboardKind::Normal);
+        c.eq("plain paste into a rectangle", text(v), "aXcd\neXgh\nijkl".to_string());
 
         // Copy without a selection takes the line.
         set_text(v, "one\ntwo\n");

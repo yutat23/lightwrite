@@ -27,18 +27,9 @@ pub fn set_payload(hwnd: HWND, payload: &ClipboardPayload) -> bool {
     set_text_marked(hwnd, &payload.text, marker(payload.kind))
 }
 
-/// The clipboard's text and kind.
+/// The clipboard's text and kind, read in one session (so they belong to the same copy).
 pub fn get_payload(hwnd: HWND) -> Option<(String, ClipboardKind)> {
-    let text = get_text(hwnd)?;
-    let has = |k| marker(k).is_some_and(|f| unsafe { IsClipboardFormatAvailable(f) }.is_ok());
-    let kind = if has(ClipboardKind::Rectangular) {
-        ClipboardKind::Rectangular
-    } else if has(ClipboardKind::FullLine) {
-        ClipboardKind::FullLine
-    } else {
-        ClipboardKind::Normal
-    };
-    Some((text, kind))
+    read(hwnd)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -88,7 +79,12 @@ fn set_text_marked(hwnd: HWND, text: &str, marker: Option<u32>) -> bool {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn get_text(hwnd: HWND) -> Option<String> {
+    read(hwnd).map(|(t, _)| t)
+}
+
+fn read(hwnd: HWND) -> Option<(String, ClipboardKind)> {
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
         let text = (|| {
@@ -105,7 +101,15 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
             let _ = GlobalUnlock(mem);
             Some(text)
         })();
+        let has = |k| marker(k).is_some_and(|f| IsClipboardFormatAvailable(f).is_ok());
+        let kind = if has(ClipboardKind::Rectangular) {
+            ClipboardKind::Rectangular
+        } else if has(ClipboardKind::FullLine) {
+            ClipboardKind::FullLine
+        } else {
+            ClipboardKind::Normal
+        };
         let _ = CloseClipboard();
-        text.map(|t| t.replace("\r\n", "\n").replace('\r', "\n"))
+        text.map(|t| (t.replace("\r\n", "\n").replace('\r', "\n"), kind))
     }
 }

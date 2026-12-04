@@ -67,7 +67,7 @@ impl View {
         let sels = self.model.selections().to_vec();
         let plan = match cmd {
             Command::Delete => {
-                self.delete(true);
+                self.delete_key(true, false);
                 return true;
             }
             Command::SelectLine => {
@@ -254,11 +254,20 @@ impl View {
     }
 
     pub(crate) fn paste_payload(&mut self, text: &str, kind: ClipboardKind) {
-        if kind == ClipboardKind::Rectangular || self.rect.is_some() {
+        if kind == ClipboardKind::Rectangular {
             let params = self.line_params();
             let cur = self.rect;
             let r = rect::rect_paste(&mut self.model, cur, text, params, |v| self.widths.cells(v));
+            // The paste first clears the box (a change not reported in `r`): those lines are laid out again.
+            if let Some(b) = cur {
+                self.layout.invalidate_lines(b.lines(), self.model.table(), &self.widths);
+            }
             self.after_apply(r);
+            return;
+        }
+        if self.rect.is_some() {
+            // Ordinary text typed into a rectangle goes into each of its rows.
+            self.type_text(&lightwrite_editor::commands::normalize_paste_newlines(text));
             return;
         }
         let plan = ec::plan_paste(self.model.table(), self.model.selections(), text, kind);
