@@ -237,6 +237,12 @@ fn command(hwnd: HWND, cmd: Command) {
         Command::ToggleStatusBar => {
             settings::update(|s| s.show_status_bar = !s.show_status_bar);
         }
+        Command::ToggleRuler => {
+            settings::update(|s| s.show_ruler = !s.show_ruler);
+        }
+        Command::ToggleMinimap => {
+            settings::update(|s| s.show_minimap = !s.show_minimap);
+        }
         Command::Close => unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         },

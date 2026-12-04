@@ -53,6 +53,8 @@ pub enum Command {
     ToggleLineNumbers,
     ToggleInvisibles,
     ToggleStatusBar,
+    ToggleRuler,
+    ToggleMinimap,
 }
 
 impl Command {
@@ -275,8 +277,10 @@ pub const TABLE: &[Entry] = &[
         keys: &[Key { mods: A, vk: b'Z' as u16, label: "Alt+Z" }],
     },
     Entry { menu: 2, cmd: Command::ToggleLineNumbers, title: "行番号(&L)", keys: &[] },
+    Entry { menu: 2, cmd: Command::ToggleRuler, title: "ルーラー(&R)", keys: &[] },
     Entry { menu: 2, cmd: Command::ToggleInvisibles, title: "不可視文字(&I)", keys: &[] },
     Entry { menu: 2, cmd: Command::ToggleStatusBar, title: "ステータスバー(&S)", keys: &[] },
+    Entry { menu: 2, cmd: Command::ToggleMinimap, title: "ミニマップ(&M)", keys: &[] },
     Entry { menu: 1, cmd: Command::Delete, title: "削除(&L)", keys: &[] },
     Entry { menu: 1, cmd: Command::SelectLine, title: "行を選択", keys: &[Key { mods: C, vk: b'L' as u16, label: "Ctrl+L" }] },
     Entry { menu: 1, cmd: Command::SelectWord, title: "単語を選択", keys: &[] },
@@ -499,23 +503,17 @@ pub fn update_view_menu(handles: &MenuHandles, wrap: bool, language: Option<&str
     let s = crate::settings::current();
     let check = |on: bool| MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
-        let m = handles.view_menu;
-        let _ = CheckMenuItem(m, Command::ToggleWrap as u32, check(wrap).0);
-        let _ = CheckMenuItem(
-            m,
-            Command::ToggleLineNumbers as u32,
-            check(s.show_line_numbers).0,
-        );
-        let _ = CheckMenuItem(
-            m,
-            Command::ToggleInvisibles as u32,
-            check(s.invisibles.any_primary_enabled()).0,
-        );
-        let _ = CheckMenuItem(
-            m,
-            Command::ToggleStatusBar as u32,
-            check(s.show_status_bar).0,
-        );
+        let checks = [
+            (Command::ToggleWrap, wrap),
+            (Command::ToggleLineNumbers, s.show_line_numbers),
+            (Command::ToggleRuler, s.show_ruler),
+            (Command::ToggleInvisibles, s.invisibles.any_primary_enabled()),
+            (Command::ToggleStatusBar, s.show_status_bar),
+            (Command::ToggleMinimap, s.show_minimap),
+        ];
+        for (cmd, on) in checks {
+            let _ = CheckMenuItem(handles.view_menu, cmd as u32, check(on).0);
+        }
 
         let lm = handles.lang_menu;
         while GetMenuItemCount(Some(lm)) > 0 {

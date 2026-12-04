@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::ime::{complete_composition, has_comp, update_ime_windows};
 use crate::util::{hi, lo, with_state};
-use crate::view::{View, TOP_INSET};
+use crate::view::View;
 
 const TIMER_AUTOSCROLL: usize = 3;
 
@@ -23,6 +23,8 @@ pub(crate) enum DragMode {
     Text,
     Gutter,
     Rect,
+    /// Dragging the minimap's box (grabbed `MouseState::grab` DIPs below its top).
+    Minimap,
 }
 
 #[derive(Default)]
@@ -35,6 +37,7 @@ pub(crate) struct MouseState {
     /// The last double click (for a triple click): time and position.
     double_at: Option<(u32, i32, i32)>,
     timer_on: bool,
+    grab: f32,
 }
 
 impl MouseState {
@@ -60,7 +63,7 @@ impl View {
         let s = self.scale();
         let (x, y) = (px as f32 / s, py as f32 / s);
         let m = self.m();
-        let rows_down = ((y - TOP_INSET + self.scroll_sub) / m.line_height).floor().max(0.0) as usize;
+        let rows_down = ((y - self.top_inset() + self.scroll_sub) / m.line_height).floor().max(0.0) as usize;
         (self.scroll_row + rows_down, (x as f64 - self.origin_x()) / m.cell as f64)
     }
 
@@ -94,6 +97,22 @@ impl View {
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
         self.goal_x = None;
         self.mouse.last = (px, py);
+        let (x, y) = (px as f32 / self.scale(), py as f32 / self.scale());
+        if x >= self.text_right() && self.display.minimap {
+            // Grab the box, or center it on the clicked line.
+            let (vy, vh) = self.minimap_region();
+            self.mouse.mode = DragMode::Minimap;
+            if y >= vy && y <= vy + vh {
+                self.mouse.grab = y - vy;
+            } else {
+                self.mouse.grab = vh / 2.0;
+                self.scroll_from_minimap(y - vh / 2.0);
+            }
+            return;
+        }
+        if y < self.ruler_height() {
+            return;
+        }
         self.model.break_undo_coalescing();
 
         if (px as f32 / self.scale()) < self.gutter_width() {
@@ -171,6 +190,10 @@ impl View {
         let py = py.clamp(-1, (h * self.scale()) as i32 + 1);
         match self.mouse.mode {
             DragMode::None => {}
+            DragMode::Minimap => {
+                let y = py as f32 / self.scale();
+                self.scroll_from_minimap(y - self.mouse.grab);
+            }
             DragMode::Rect => {
                 let Some(mut r) = self.rect else { return };
                 let (line, cell) = self.hit_line_cell(px, py);
@@ -218,8 +241,12 @@ impl View {
     /// Scrolls toward the pointer while it is outside the window during a drag. False when inside.
     fn autoscroll(&mut self) -> bool {
         let (px, py) = self.mouse.last;
+        if self.mouse.mode == DragMode::Minimap {
+            return false;
+        }
         let s = self.scale();
-        let (w, h) = self.client_size();
+        let (_, h) = self.client_size();
+        let w = self.text_right();
         let (x, y) = (px as f32 / s, py as f32 / s);
         let speed = |d: f32| d.signum() * (d.abs() * 0.6 + 4.0).min(300.0);
         let dy = if y < 0.0 { y } else if y > h { y - h } else { 0.0 };

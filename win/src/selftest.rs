@@ -137,7 +137,7 @@ fn point_of(v: &mut View, offset: usize) -> (i32, i32) {
     let m = v.m();
     let s = v.scale();
     let px = (v.origin_x() + x * m.cell as f64) as f32 + m.cell / 2.0;
-    let py = crate::view::TOP_INSET + (row as f64 - v.scroll_row as f64) as f32 * m.line_height - v.scroll_sub + m.line_height / 2.0;
+    let py = v.top_inset() + (row as f64 - v.scroll_row as f64) as f32 * m.line_height - v.scroll_sub + m.line_height / 2.0;
     ((px * s) as i32, (py * s) as i32)
 }
 
@@ -525,6 +525,42 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.check("render with page guide", v.render().is_ok());
     });
     crate::settings::update(|s| s.show_page_guide = false);
+
+    // The ruler takes a strip at the top; the minimap a column on the right, and scrolls the editor.
+    crate::settings::update(|s| {
+        s.show_ruler = true;
+        s.show_minimap = true;
+    });
+    view::with_view(view, |v| {
+        c.check("ruler moves the text down", v.top_inset() > crate::overview::RULER_HEIGHT);
+        let (w, _) = v.client_size();
+        c.check("minimap narrows the text", (w - v.text_right() - crate::overview::MINIMAP_WIDTH).abs() < 0.5);
+        set_text(v, &"fn main() { let x = 1; }\n".repeat(3000));
+        v.set_language(Some("Rust".to_string()));
+        while v.highlighter.as_ref().is_some_and(|h| h.valid_lines() <= 200) {
+            v.schedule_highlight(200);
+            v.highlight_tick();
+        }
+        v.set_caret(0, false);
+        v.scroll_to_line(0);
+        let (top, lines) = v.minimap_lines();
+        c.eq("minimap starts at the top", top, 0);
+        c.check("minimap has blocks", lines.first().is_some_and(|b| b.len() >= 3));
+        c.check("minimap colors keywords", lines.first().is_some_and(|b| b.iter().any(|&(_, _, color)| color != 255)));
+        c.check("render with ruler and minimap", v.render().is_ok());
+        let before = v.scroll_row;
+        v.scroll_from_minimap(200.0);
+        c.check("minimap scrolls the editor", v.scroll_row > before);
+        let (vy, _) = v.minimap_region();
+        c.check("box follows the scroll", vy > 0.0);
+        v.set_caret(4, false);
+        v.scroll_to_line(0);
+        let x = v.ruler_caret_x();
+        c.check("ruler caret column", (x as f64 - (v.origin_x() + 4.0 * crate::text::CELLS_PER_HALF as f64 * v.m().cell as f64)).abs() < 0.5);
+        c.check("render after minimap scroll", v.render().is_ok());
+        v.set_language(None);
+    });
+    crate::settings::update(|s| s.show_minimap = false);
 
     // Theme submenu: picking a theme changes the colors.
     let list = crate::commands::theme_list();

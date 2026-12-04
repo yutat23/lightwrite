@@ -16,7 +16,7 @@ use lightwrite_editor::layout::{EditorLayout, LineEntry, Overlay};
 
 use crate::app;
 use crate::util::{rect, with_state};
-use crate::view::{utf8_len, View, TOP_INSET};
+use crate::view::{utf8_len, View};
 
 /// IME composition shown inside the caret line.
 pub(crate) struct Comp {
@@ -115,10 +115,10 @@ impl View {
         };
         let m = self.m();
         let s = self.scale();
-        let y = TOP_INSET + (row as f64 - self.scroll_row as f64) as f32 * m.line_height - self.scroll_sub;
+        let y = self.top_inset() + (row as f64 - self.scroll_row as f64) as f32 * m.line_height - self.scroll_sub;
         let x = (self.origin_x() + x * m.cell as f64) as f32;
         // A caret scrolled out of view keeps the IME windows at the nearest edge of the text.
-        let (w, h) = self.client_size();
+        let (w, h) = (self.text_right(), self.client_size().1);
         let x = x.clamp(self.gutter_width(), w.max(self.gutter_width()));
         let y = y.clamp(0.0, (h - m.line_height).max(0.0));
         (POINT { x: (x * s) as i32, y: (y * s) as i32 }, (m.line_height * s) as i32)
@@ -294,8 +294,8 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let ((mut pt, lh), doc) = with_state(hwnd, |v: &mut View| {
                 let pl = v.ime_point(Some(pos));
                 let s = v.scale();
-                let (w, h) = v.client_size();
-                (pl, RECT { left: (v.gutter_width() * s) as i32, top: 0, right: (w * s) as i32, bottom: (h * s) as i32 })
+                let (w, h) = (v.text_right(), v.client_size().1);
+                (pl, RECT { left: (v.gutter_width() * s) as i32, top: (v.top_inset() * s) as i32, right: (w * s) as i32, bottom: (h * s) as i32 })
             })?;
             let _ = ClientToScreen(hwnd, &mut pt);
             let mut tl = POINT { x: doc.left, y: doc.top };

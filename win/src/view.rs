@@ -39,6 +39,7 @@ use crate::app;
 use crate::clipboard;
 use crate::commands::Command;
 use crate::decor::{self, Display, TIMER_BLINK, TIMER_HIGHLIGHT};
+use crate::overview::{self, MinimapCache};
 use crate::edit::beep;
 use crate::file::LoadedDocument;
 use crate::frame;
@@ -50,7 +51,8 @@ use crate::text::{self, Fonts, Metrics, CELLS_PER_HALF};
 use crate::util::{log, rect, set_state, take_state, with_state};
 
 const CLASS: PCWSTR = w!("LightWriteView");
-pub(crate) const TOP_INSET: f32 = 4.0;
+/// Space above the first row (below the ruler when it is shown).
+const TOP_INSET: f32 = 4.0;
 const TEXT_INSET: f32 = 8.0;
 const TIMER_MEASURE: usize = 2;
 
@@ -90,6 +92,7 @@ pub struct View {
     pub(crate) highlight_target: usize,
     pub(crate) focused: bool,
     pub(crate) caret_on: bool,
+    pub(crate) minimap: MinimapCache,
     pub(crate) wrap: bool,
     pub(crate) target: Option<Target>,
     pub(crate) lost_targets: u32,
@@ -458,6 +461,7 @@ impl View {
             highlight_target: 0,
             focused: false,
             caret_on: true,
+            minimap: MinimapCache::default(),
             wrap,
             target: None,
             lost_targets: 0,
@@ -565,6 +569,11 @@ impl View {
         ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)
     }
 
+    /// y of the first row's top when not scrolled within it (DIPs).
+    pub(crate) fn top_inset(&self) -> f32 {
+        TOP_INSET + self.ruler_height()
+    }
+
     pub(crate) fn gutter_width(&self) -> f32 {
         if !self.display.line_numbers {
             return 0.0;
@@ -580,11 +589,11 @@ impl View {
     }
 
     pub(crate) fn text_width(&self) -> f32 {
-        (self.client_size().0 - self.gutter_width() - TEXT_INSET - self.m().half).max(self.m().half * 8.0)
+        (self.text_right() - self.gutter_width() - TEXT_INSET - self.m().half).max(self.m().half * 8.0)
     }
 
     pub(crate) fn visible_rows(&self) -> usize {
-        ((self.client_size().1 - TOP_INSET) / self.m().line_height).floor().max(1.0) as usize
+        ((self.client_size().1 - self.top_inset()) / self.m().line_height).floor().max(1.0) as usize
     }
 
     pub(crate) fn params(&self) -> LayoutParams {
@@ -823,6 +832,7 @@ impl View {
             if let Some(h) = self.highlighter.as_mut() {
                 h.apply(&change);
             }
+            self.minimap.invalidate_from(change.first_line);
             self.layout.apply(change, self.model.table(), &self.widths);
             self.schedule_measure();
         }
@@ -1130,7 +1140,8 @@ impl View {
         }
         let mut rows = Vec::new();
         let mut pos = self.layout.position(self.scroll_row, self.model.table());
-        let mut y = TOP_INSET - self.scroll_sub;
+        let top_inset = self.top_inset();
+        let mut y = top_inset - self.scroll_sub;
         while y < h && pos.line < line_count {
             let e = self.entry(pos.line);
             for sub in pos.sub..e.layout.row_count() {
@@ -1176,6 +1187,9 @@ impl View {
                 .collect();
         }
         let active_lines: Vec<usize> = if caret_lines.is_empty() { vec![caret_line] } else { caret_lines.clone() };
+        let text_right = self.text_right();
+        let ruler_caret = disp.ruler.then(|| self.ruler_caret_x());
+        let minimap = disp.minimap.then(|| (self.minimap_lines().1, self.minimap_region()));
 
         let t = self.target.as_ref().unwrap();
         let rt: &ID2D1RenderTarget = &t.rt;
@@ -1192,7 +1206,7 @@ impl View {
                 colors.inactive_selection
             };
             rt.Clear(Some(&colors.bg));
-            rt.PushAxisAlignedClip(&rect(gutter, 0.0, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.PushAxisAlignedClip(&rect(gutter, 0.0, text_right, h), D2D1_ANTIALIAS_MODE_ALIASED);
             for r in &rows {
                 let start = EditorLayout::row_start(&r.entry, r.sub);
                 let row_range = r.entry.layout.row_range(r.sub);
@@ -1302,7 +1316,7 @@ impl View {
                 t.misc.SetColor(&colors.caret);
                 let cw = disp.caret_width;
                 for (row, x) in &carets {
-                    let cy = TOP_INSET + (*row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
+                    let cy = top_inset + (*row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
                     if cy > -lh && cy < h {
                         let cx = ((origin_x + *x * cellw) as f32).round();
                         let left = (cx - cw / 2.0).round();
@@ -1324,6 +1338,13 @@ impl View {
                     t.misc.SetColor(if active_lines.contains(&r.line) { &colors.gutter_current } else { &colors.gutter_fg });
                     rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
+            }
+            if let Some((lines, region)) = &minimap {
+                overview::draw_minimap(rt, &t.misc, &colors, text_right, w, h, lines, *region);
+            }
+            if let Some(cx) = ruler_caret {
+                let text_left = if disp.line_numbers { gutter } else { 0.0 };
+                overview::draw_ruler(rt, &t.misc, &sh.dw, &self.fonts.ruler_format, &colors, text_left, text_right, origin_x, m.half, cx);
             }
             self.build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             // Drawing found a wider line: the horizontal range grows.
@@ -1443,7 +1464,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let in_gutter = with_state(hwnd, |v: &mut View| (pt.x as f32 / v.scale()) < v.gutter_width()) == Some(true);
+                let in_gutter = with_state(hwnd, |v: &mut View| {
+                    let (x, y) = (pt.x as f32 / v.scale(), pt.y as f32 / v.scale());
+                    x < v.gutter_width() || x >= v.text_right() || y < v.ruler_height()
+                }) == Some(true);
                 let _ = SetCursor(LoadCursorW(None, if in_gutter { IDC_ARROW } else { IDC_IBEAM }).ok());
                 LRESULT(1)
             }

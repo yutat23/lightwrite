@@ -21,6 +21,8 @@ pub struct Fonts {
     pub gutter_format: IDWriteTextFormat,
     /// Small symbols of the invisibles ("↵", "[EOF]").
     pub symbol_format: IDWriteTextFormat,
+    /// The ruler's column numbers.
+    pub ruler_format: IDWriteTextFormat,
     pub m: Metrics,
 }
 
@@ -98,7 +100,17 @@ impl Fonts {
             )?;
             symbol_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             symbol_format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, baseline)?;
-            Ok(Fonts { format, gutter_format, symbol_format, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
+            let ruler_format = dw.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0,
+                w!("ja-jp"),
+            )?;
+            ruler_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            Ok(Fonts { format, gutter_format, symbol_format, ruler_format, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
         }
     }
 }

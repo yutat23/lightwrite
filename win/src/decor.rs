@@ -29,6 +29,8 @@ pub(crate) struct Display {
     pub page_guide: Option<usize>,
     pub caret_blink: bool,
     pub caret_width: f32,
+    pub ruler: bool,
+    pub minimap: bool,
 }
 
 impl Display {
@@ -40,6 +42,8 @@ impl Display {
             page_guide: s.show_page_guide.then_some(s.page_guide_column),
             caret_blink: s.caret_blink,
             caret_width: (s.caret_width as f32).clamp(1.0, 6.0),
+            ruler: s.show_ruler,
+            minimap: s.show_minimap,
         }
     }
 
@@ -71,6 +75,7 @@ impl View {
             .doc
             .should_enable_highlighting(s.large_file_threshold_mb);
         self.highlighter = lang.filter(|_| enabled).map(SyntaxHighlighter::new);
+        self.minimap.clear();
         self.soft_tabs = s.soft_tabs_for(self.doc.language_name.as_deref());
         let tab_width = s.tab_width_for(self.doc.language_name.as_deref());
         if tab_width != self.tab_width {
@@ -134,7 +139,7 @@ impl View {
     pub(crate) fn apply_settings(&mut self) {
         let s = settings::current();
         let display = Display::from_settings(&s);
-        let gutter_changed = display.line_numbers != self.display.line_numbers;
+        let gutter_changed = display.line_numbers != self.display.line_numbers || display.minimap != self.display.minimap;
         self.display = display;
         self.colors = settings::active_colors();
         let size = (s.font_size as f32).clamp(6.0, 72.0);
