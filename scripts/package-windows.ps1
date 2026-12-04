@@ -1,0 +1,60 @@
+# Builds the portable Windows zips: build\LightWrite-<version>-windows-<arch>.zip for ARM64 and x64.
+# Usage (on Windows, from anywhere): scripts\package-windows.ps1 [-Targets aarch64,x86_64] [-TargetDir <dir>]
+# A target whose Rust standard library is not installed is skipped with a warning.
+param(
+    [string[]]$Targets = @("aarch64", "x86_64"),
+    [string]$TargetDir = "$env:LOCALAPPDATA\lightwrite-package-target"
+)
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $PSScriptRoot
+$Version = "1.0"
+$Out = Join-Path $Root "build"
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+
+# The C runtime is linked in statically, so the zip runs without the Visual C++ redistributable.
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+$Sysroot = (& rustc --print sysroot).Trim()
+$Built = @()
+
+foreach ($arch in $Targets) {
+    $triple = "$arch-pc-windows-msvc"
+    $name = if ($arch -eq "aarch64") { "arm64" } else { "x64" }
+    if (-not (Test-Path (Join-Path $Sysroot "lib\rustlib\$triple"))) {
+        Write-Warning "skipping ${name}: the Rust target $triple is not installed"
+        continue
+    }
+    & cargo build --release -p lightwrite-win --manifest-path (Join-Path $Root "Cargo.toml") --target $triple --target-dir $TargetDir
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $triple" }
+    $exe = Join-Path $TargetDir "$triple\release\lightwrite.exe"
+
+    $stage = Join-Path $Out "LightWrite-windows-$name"
+    Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Copy-Item $exe $stage
+    $readme = @"
+LightWrite $Version for Windows ($name)
+
+Unzip anywhere and run lightwrite.exe. Nothing is installed; settings and recent files are kept
+in %APPDATA%\LightWrite.
+
+Explorer integration ("Open with", and the context menu items "LightWriteで開く" and
+"LightWriteでGrep"; on Windows 11 they are under "Show more options"):
+
+    lightwrite.exe --register      add the entries for the current user (no administrator rights)
+    lightwrite.exe --unregister    remove them
+
+Run --register again after moving lightwrite.exe. Add --quiet to skip the confirmation message.
+"@
+    # CRLF for Notepad users.
+    Set-Content -Path (Join-Path $stage "README.txt") -Value ($readme -replace "`r?`n", "`r`n") -Encoding utf8 -NoNewline
+
+    $zip = Join-Path $Out "LightWrite-$Version-windows-$name.zip"
+    Remove-Item -Force $zip -ErrorAction SilentlyContinue
+    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+    Remove-Item -Recurse -Force $stage
+    $Built += $zip
+}
+
+if ($Built.Count -eq 0) { throw "nothing was built" }
+$Built | ForEach-Object { "Built $_" }

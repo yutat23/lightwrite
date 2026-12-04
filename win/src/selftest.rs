@@ -408,6 +408,7 @@ pub fn start() -> Result<()> {
     display_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
     shell_checks(&mut c);
+    manifest_checks(&mut c);
 
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
@@ -1237,4 +1238,20 @@ fn shell_checks(c: &mut Checks) {
     c.check("other keys kept", shell::exists(&format!(r"{root}\Other\Applications\lightwrite.exe")));
     shell::remove(&root);
     c.check("scratch root removed", !shell::exists(&root));
+}
+
+/// The embedded manifest is in effect: common controls 6 come from the side-by-side store.
+fn manifest_checks(c: &mut Checks) {
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let path = unsafe {
+        let mut buf = [0u16; 520];
+        match GetModuleHandleW(w!("comctl32.dll")) {
+            Ok(module) => {
+                let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
+                String::from_utf16_lossy(&buf[..n])
+            }
+            Err(_) => String::new(),
+        }
+    };
+    c.check(&format!("common controls 6 ({path})"), path.to_ascii_lowercase().contains("winsxs"));
 }
