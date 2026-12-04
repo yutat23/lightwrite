@@ -494,6 +494,25 @@ Swift 版の PCRE2 も同じ設定にした)。拒否された編集はリリー
 保存 95MB UTF-8 LF 28 → 92 ms、CRLF 61 → 140 ms(`fsync` の分。2f で決めた耐久性のため)、Shift_JIS 179 → 91 ms。
 メモリ(`footprint` で日本語 23MB を開いた状態): Swift 181 MB、Rust 180 MB。
 
+### 3c: 検索(2026-12-04)
+
+`Regex` / `Matcher` / `TextSnapshot` / `CancelToken` / `TextSearch` を Rust(`ffi/src/search.rs`)の包みにした。
+PCRE2 は Rust 側のものを使う。構文ハイライトと Grep が使う Swift の API(`match` / `forEachMatch`)は形を変えていない。
+
+- `lw_regex_new` / `lw_regex_new_raw`(コンパイルエラーは `LW_STATUS_REGEX` と位置)、`lw_matcher_find`(グループは呼び出し側の配列へ。
+  未設定は `{SIZE_MAX, SIZE_MAX}`)、`lw_snapshot_new` / `lw_snapshot_bytes`(ハンドルが生きている間だけ有効)、`lw_find_next` /
+  `lw_find_previous` / `lw_find_all` / `lw_replace_all`、`lw_cancel_*`。
+- `replaceAll` は新しい本文を Rust の表として返す(`ReplaceAllResult.table`)。表は裏のスレッドで出来上がるので、3b1 のレビューで
+  指摘された「全置換の結果をメインスレッドでコピーする」件はこれで無くなった。Swift の `OutputSink` と `PieceTable(buffer:)` は削除。
+- 置換テンプレートは Swift でも解釈を残す(1 件ずつの置換と Grep が使う。3e で見直す)。Rust には元の文字列を渡す。
+- `LightWriteDiffTests` に検索を足した: 各段階でランダムなパターン(リテラル、単語単位、`^` `$` `\b` `\R` `\X`、名前付きグループ、
+  後読み)について `findNext` / `findPrevious` / `findAll`(範囲・上限つき)/ `replaceAll`(テンプレート 8 種)を Swift と比べる。
+  既知の差は 2 つで、比較から外す: 後方検索の折り返しで Rust は末尾の空マッチも見つける(2d)、Swift は開始位置の上限が CR と LF の
+  間に来ると PCRE2 の都合でそこ(CRLF の途中)に `^` を報告することがある。3000 × 800 で一致。
+
+ベンチ(Swift → Rust、負荷のある状態で交互に 3 回の最良): 編集後のスナップショット 26.8 → 19.9 ms(3b1 の後退は解消)、
+全件検索 192 → 184 ms、次を検索 ×1000 2.3 → 2.4 ms、全置換 240 → 241 ms。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |

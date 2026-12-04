@@ -32,14 +32,6 @@ public struct PieceTable: @unchecked Sendable {
         self.init(raw: raw)
     }
 
-    public init(buffer: ByteBuffer) {
-        self.init(bytes: UnsafeRawBufferPointer(start: buffer.base, count: buffer.count))
-    }
-
-    public init(buffer: ByteBuffer, range: Range<Int>) {
-        self.init(bytes: UnsafeRawBufferPointer(start: buffer.base + range.lowerBound, count: range.count))
-    }
-
     public init(string: String) {
         var s = string
         self = s.withUTF8 { PieceTable(bytes: UnsafeRawBufferPointer($0)) }

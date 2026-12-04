@@ -747,6 +747,7 @@ func runSeed(seed: UInt64, steps: Int) {
 
     compareState(newModel, refModel, newChanges: [], refChanges: [], seed: seed, step: 0, op: "init(\(docKind))", checkFullString: true)
     runQueries(newModel.table, refModel.table, seed: seed, step: 0, op: "init(\(docKind))", rng: &rng)
+    runSearchChecks(newModel.table, refModel.table, seed: seed, step: 0, op: "init(\(docKind))", rng: &rng)
 
     let isLargeDoc = initialText.utf8.count > 64_000
     let maxSnapshots = isLargeDoc ? 2 : 6
@@ -961,10 +962,116 @@ func runSeed(seed: UInt64, steps: Int) {
 
         if step % queryInterval == 0 || step == steps {
             runQueries(newModel.table, refModel.table, seed: seed, step: step, op: opDesc, rng: &rng)
+            runSearchChecks(newModel.table, refModel.table, seed: seed, step: step, op: opDesc, rng: &rng)
         }
         if step % 25 == 0 || step == steps {
             verifySnapshots(snapshots, seed: seed, step: step, op: opDesc, rng: &rng)
         }
+    }
+}
+
+// MARK: - Search (regex, find, replace-all)
+
+let searchPatterns: [(String, LightWriteCore.SearchOptions)] = [
+    ("a", .init()),
+    ("ab", .init(caseSensitive: true)),
+    ("the", .init(wholeWord: true)),
+    ("日本", .init()),
+    ("é", .init()),
+    ("\\w+", .init(regex: true)),
+    ("^", .init(regex: true)),
+    ("$", .init(regex: true)),
+    ("x*", .init(regex: true)),
+    ("\\b", .init(regex: true)),
+    ("(\\p{Han}+)|(\\d)", .init(regex: true, caseSensitive: true)),
+    ("(?<w>[a-z])(?<d>\\d)?", .init(regex: true)),
+    ("\\R", .init(regex: true)),
+    ("\\X", .init(regex: true)),
+    (".$", .init(regex: true)),
+    ("(?<=a)b|ä", .init(regex: true)),
+    ("[^\\x00-\\x7f]+", .init(regex: true, wholeWord: true)),
+]
+
+let replaceTemplates = ["", "$0", "[$1]", "${w}<${d}>", "\\n", "$$", "\\1\\t", "置換"]
+
+func insideCRLF(_ t: RefTable, _ offset: Int) -> Bool {
+    offset > 0 && offset < t.length && t.byte(at: offset - 1) == 13 && t.byte(at: offset) == 10
+}
+
+func rangeText(_ r: Range<Int>?) -> String { r.map { "\($0.lowerBound)..<\($0.upperBound)" } ?? "nil" }
+
+func runSearchChecks(
+    _ nt: NewTable,
+    _ rt: RefTable,
+    seed: UInt64,
+    step: Int,
+    op: String,
+    rng: inout SplitMix64
+) {
+    let (pattern, options) = rng.pick(searchPatterns)
+    let what = "\(pattern) \(options) len=\(rt.length)" + (rt.length < 300 ? " text=\(String(reflecting: rt.string))" : "")
+    let newRegex: LightWriteCore.Regex
+    let refRegex: LightWriteCoreSwift.Regex
+    do {
+        newRegex = try LightWriteCore.Regex(pattern, options: options)
+        refRegex = try LightWriteCoreSwift.Regex(
+            pattern,
+            options: .init(regex: options.regex, caseSensitive: options.caseSensitive, wholeWord: options.wholeWord))
+    } catch {
+        fail(seed: seed, step: step, op: op, check: "compile \(what)", newVal: error, refVal: "")
+    }
+    assertMatch(newRegex.captureCount, refRegex.captureCount, seed: seed, step: step, op: op, check: "captureCount \(what)")
+    assertMatch(newRegex.groupNames, refRegex.groupNames, seed: seed, step: step, op: op, check: "groupNames \(what)")
+
+    let ns = LightWriteCore.TextSnapshot(nt)
+    let rs = LightWriteCoreSwift.TextSnapshot(rt)
+    let nm = newRegex.makeMatcher()
+    let rm = refRegex.makeMatcher()
+    for _ in 0..<4 {
+        let pos = randomScalarBoundary(rt, &rng)
+        let wrap = rng.nextBool()
+        assertMatch(
+            rangeText(LightWriteCore.TextSearch.findNext(nm, in: ns, from: pos, wrap: wrap)),
+            rangeText(LightWriteCoreSwift.TextSearch.findNext(rm, in: rs, from: pos, wrap: wrap)),
+            seed: seed, step: step, op: op, check: "findNext(\(pos), wrap: \(wrap)) \(what)")
+        let newPrev = LightWriteCore.TextSearch.findPrevious(nm, in: ns, before: pos, wrap: wrap)
+        let refPrev = LightWriteCoreSwift.TextSearch.findPrevious(rm, in: rs, before: pos, wrap: wrap)
+        // Known differences: wrapping backwards, the Rust core also finds an empty match at the very end (`$`);
+        // the Swift core can report a match between CR and LF (a PCRE2 quirk when the start limit falls there).
+        if wrap, let r = newPrev, r.isEmpty, r.lowerBound == ns.length, pos < ns.length { continue }
+        if let r = refPrev, insideCRLF(rt, r.lowerBound) { continue }
+        assertMatch(
+            rangeText(newPrev),
+            rangeText(refPrev),
+            seed: seed, step: step, op: op, check: "findPrevious(\(pos), wrap: \(wrap)) \(what)")
+    }
+
+    var range: Range<Int>?
+    if rng.nextBool() {
+        let a = randomScalarBoundary(rt, &rng), b = randomScalarBoundary(rt, &rng)
+        range = min(a, b)..<max(a, b)
+    }
+    let limit = rng.pick([1, 3, 1_000_000])
+    let nf = LightWriteCore.TextSearch.findAll(newRegex, in: ns, range: range, limit: limit)
+    let rf = LightWriteCoreSwift.TextSearch.findAll(refRegex, in: rs, range: range, limit: limit)
+    let check = "findAll(range: \(rangeText(range)), limit: \(limit)) \(what)"
+    assertMatch(nf.ranges, rf.ranges, seed: seed, step: step, op: op, check: check + " ranges")
+    assertMatch(nf.total, rf.total, seed: seed, step: step, op: op, check: check + " total")
+    assertMatch(nf.error, rf.error, seed: seed, step: step, op: op, check: check + " error")
+
+    let template = rng.pick(replaceTemplates)
+    let isRegex = options.regex && rng.nextBool()
+    let rcheck = "replaceAll(\(template), regex: \(isRegex), range: \(rangeText(range))) \(what)"
+    do {
+        let nr = try LightWriteCore.TextSearch.replaceAll(
+            newRegex, template: LightWriteCore.ReplacementTemplate(template, regex: isRegex), in: ns, range: range)
+        let rr = try LightWriteCoreSwift.TextSearch.replaceAll(
+            refRegex, template: LightWriteCoreSwift.ReplacementTemplate(template, regex: isRegex), in: rs, range: range)
+        assertMatch(nr?.count, rr?.count, seed: seed, step: step, op: op, check: rcheck + " count")
+        let refText = rr.map { String(decoding: UnsafeBufferPointer(start: $0.buffer.base, count: $0.buffer.count), as: UTF8.self) }
+        assertMatch(nr?.table.string, refText, seed: seed, step: step, op: op, check: rcheck + " text")
+    } catch {
+        fail(seed: seed, step: step, op: op, check: rcheck, newVal: error, refVal: "")
     }
 }
 

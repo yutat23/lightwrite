@@ -102,6 +102,20 @@ impl TextSnapshot {
         })
     }
 
+    /// Like [`TextSnapshot::new`], but an edited text is always copied into memory (no temporary file).
+    pub fn in_memory(table: &PieceTable) -> Self {
+        if table.single_piece().is_some() || table.is_empty() {
+            if let Ok(s) = Self::new(table) {
+                return s;
+            }
+        }
+        let length = table.len();
+        Self {
+            backing: SnapshotBacking::Owned(Arc::from(table.bytes_in(0..length))),
+            length,
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.length

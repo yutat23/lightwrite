@@ -38,8 +38,28 @@
 
 #define LW_EDIT_OTHER 3
 
+// Result of `lw_matcher_find` / `lw_find_*`.
+#define LW_FOUND 1
+
+#define LW_NOT_FOUND 0
+
+// Matching stopped with an error (message in `lw_last_error_message`).
+#define LW_MATCH_ERROR -1
+
+// A cancellation flag (opaque, shareable). Free with `lw_cancel_free`.
+typedef struct LWCancel LWCancel;
+
+// Matching state for one thread (opaque). Free with `lw_matcher_free`.
+typedef struct LWMatcher LWMatcher;
+
 // Document text plus selections and undo history (opaque). Free with `lw_model_free`.
 typedef struct LWModel LWModel;
+
+// A compiled pattern (opaque, shareable). Free with `lw_regex_free`.
+typedef struct LWRegex LWRegex;
+
+// A contiguous, immutable copy of (or view on) one text (opaque, shareable). Free with `lw_snapshot_free`.
+typedef struct LWSnapshot LWSnapshot;
 
 // An immutable text (opaque). Free with `lw_table_free`.
 typedef struct LWTable LWTable;
@@ -104,6 +124,28 @@ typedef struct LWChange {
   size_t new_last_line;
 } LWChange;
 
+// How the find text is read.
+typedef struct LWSearchOptions {
+  bool regex;
+  bool case_sensitive;
+  bool whole_word;
+} LWSearchOptions;
+
+// Receives a group name (UTF-8, `len` bytes, valid only during the call) and its group number.
+typedef void (*LWGroupNameCallback)(void *ctx, const uint8_t *name, size_t len, size_t group);
+
+// A byte range; a capture group that did not take part is `{SIZE_MAX, SIZE_MAX}`.
+typedef struct LWRange {
+  size_t start;
+  size_t end;
+} LWRange;
+
+// Receives ranges, valid only during the call.
+typedef void (*LWRangesCallback)(void *ctx, const struct LWRange *ranges, size_t count);
+
+// Receives the fraction of the work done (0…1).
+typedef void (*LWProgressCallback)(void *ctx, double fraction);
+
 // Sizes of a table.
 typedef struct LWTableInfo {
   // Bytes (UTF-8).
@@ -133,6 +175,9 @@ typedef bool (*LWSpanCallback)(void *ctx, const uint8_t *bytes, size_t len);
 #define LW_STATUS_INTERRUPTED 6
 
 #define LW_STATUS_PANIC 99
+
+// A search was stopped by a matching error (match limit, …); the message says which.
+#define LW_STATUS_REGEX 7
 
 #ifdef __cplusplus
 extern "C" {
@@ -304,6 +349,163 @@ LWStatus lw_model_undo(struct LWModel *m, struct LWChange *out, bool *changed);
 // # Safety
 // `m` must be a live model; `out` and `changed` writable.
 LWStatus lw_model_redo(struct LWModel *m, struct LWChange *out, bool *changed);
+
+// Compiles the find text: literal unless `options.regex`, whole words, case. On a bad pattern
+// returns `LW_STATUS_INVALID_ARGUMENT` with PCRE2's message and `*error_offset` (byte offset in the pattern).
+//
+// # Safety
+// `pattern` must point to `len` bytes of UTF-8; `options` readable; `out` and `error_offset` writable.
+LWStatus lw_regex_new(const uint8_t *pattern,
+                      size_t len,
+                      const struct LWSearchOptions *options,
+                      struct LWRegex **out,
+                      size_t *error_offset);
+
+// Compiles a PCRE2 pattern as is (UTF, Unicode properties, multiline).
+//
+// # Safety
+// As `lw_regex_new`.
+LWStatus lw_regex_new_raw(const uint8_t *pattern,
+                          size_t len,
+                          bool caseless,
+                          struct LWRegex **out,
+                          size_t *error_offset);
+
+// # Safety
+// `r` must come from this library and not be used afterwards (NULL is allowed).
+void lw_regex_free(struct LWRegex *r);
+
+// Number of capture groups (not counting group 0).
+//
+// # Safety
+// `r` must be a live regex.
+size_t lw_regex_capture_count(const struct LWRegex *r);
+
+// Calls `cb` once per named group.
+//
+// # Safety
+// `r` must be a live regex; `cb` must not keep the name pointer.
+void lw_regex_group_names(const struct LWRegex *r, void *ctx, LWGroupNameCallback cb);
+
+// A matcher for `r` (keeps the regex alive).
+//
+// # Safety
+// `r` must be a live regex.
+struct LWMatcher *lw_matcher_new(const struct LWRegex *r);
+
+// # Safety
+// `m` must come from this library and not be used afterwards (NULL is allowed).
+void lw_matcher_free(struct LWMatcher *m);
+
+// First match starting at or after `from` and no later than `start_limit` (`SIZE_MAX`: no limit).
+// `subject` is the whole text, so anchors and lookbehind see the real context. On a match, writes
+// up to `capacity` groups (group 0 first) to `groups`. Returns `LW_FOUND`, `LW_NOT_FOUND` or `LW_MATCH_ERROR`.
+//
+// # Safety
+// `m` must be a live matcher used by no other thread; `subject` must point to `len` bytes; `groups` writable for `capacity`.
+int32_t lw_matcher_find(struct LWMatcher *m,
+                        const uint8_t *subject,
+                        size_t len,
+                        size_t from,
+                        size_t start_limit,
+                        bool not_empty_at_start,
+                        struct LWRange *groups,
+                        size_t capacity);
+
+// A snapshot of `table`: unedited text is shared, edited text is copied once (to a private
+// temporary file when large, or to memory if that fails).
+//
+// # Safety
+// `table` must be a live table.
+struct LWSnapshot *lw_snapshot_new(const struct LWTable *table);
+
+// # Safety
+// `s` must come from this library and not be used afterwards (NULL is allowed).
+void lw_snapshot_free(struct LWSnapshot *s);
+
+// Lends the snapshot's bytes: valid while the snapshot handle lives. Empty text gives a non-NULL pointer.
+//
+// # Safety
+// `s` must be a live snapshot; `bytes` and `len` writable.
+void lw_snapshot_bytes(const struct LWSnapshot *s,
+                       const uint8_t **bytes,
+                       size_t *len);
+
+struct LWCancel *lw_cancel_new(void);
+
+// # Safety
+// `c` must come from this library and not be used afterwards (NULL is allowed).
+void lw_cancel_free(struct LWCancel *c);
+
+// # Safety
+// `c` must be a live cancel token.
+void lw_cancel(const struct LWCancel *c);
+
+// # Safety
+// `c` must be a live cancel token.
+bool lw_cancel_is_cancelled(const struct LWCancel *c);
+
+// First match at or after `from`; with `wrap`, then from the top. Returns `LW_FOUND` (range in `*start..*end`),
+// `LW_NOT_FOUND` or `LW_MATCH_ERROR`.
+//
+// # Safety
+// `m` must be a live matcher used by no other thread; `s` a live snapshot; `start` / `end` writable.
+int32_t lw_find_next(struct LWMatcher *m,
+                     const struct LWSnapshot *s,
+                     size_t from,
+                     bool wrap,
+                     size_t *start,
+                     size_t *end);
+
+// Last match starting before `before`; with `wrap`, then from the bottom. Results as `lw_find_next`.
+//
+// # Safety
+// As `lw_find_next`.
+int32_t lw_find_previous(struct LWMatcher *m,
+                         const struct LWSnapshot *s,
+                         size_t before,
+                         bool wrap,
+                         size_t *start,
+                         size_t *end);
+
+// All matches inside `start..end` (or the whole text without `has_range`). Passes up to `limit`
+// ranges to `cb` (once, before returning), counts all in `*total`. `*error` is set when a matching
+// error stopped the search early (message in `lw_last_error_message`). `cancel` may be NULL.
+//
+// # Safety
+// `r` a live regex, `s` a live snapshot, `cancel` NULL or live; `cb` must not keep the pointer; outputs writable.
+LWStatus lw_find_all(const struct LWRegex *r,
+                     const struct LWSnapshot *s,
+                     bool has_range,
+                     size_t start,
+                     size_t end,
+                     size_t limit,
+                     const struct LWCancel *cancel,
+                     void *ctx,
+                     LWRangesCallback cb,
+                     size_t *total,
+                     bool *error);
+
+// Builds the text with every match inside `start..end` (or everywhere) replaced by `template`
+// (`$1`, `${name}`, `\n`… when `template_regex`; literal otherwise). On success `*out` is the new
+// table and `*count` the number of replacements; `*out` stays NULL when cancelled or nothing matched.
+// `LW_STATUS_REGEX` when a matching error stopped it. `progress` (may be NULL) gets the fraction done every 4 MiB.
+//
+// # Safety
+// `r` a live regex, `s` a live snapshot, `cancel` NULL or live, `template` `template_len` bytes of UTF-8; outputs writable.
+LWStatus lw_replace_all(const struct LWRegex *r,
+                        const uint8_t *template_,
+                        size_t template_len,
+                        bool template_regex,
+                        const struct LWSnapshot *s,
+                        bool has_range,
+                        size_t start,
+                        size_t end,
+                        const struct LWCancel *cancel,
+                        void *ctx,
+                        LWProgressCallback progress,
+                        struct LWTable **out,
+                        size_t *count);
 
 // An empty table.
 struct LWTable *lw_table_new_empty(void);

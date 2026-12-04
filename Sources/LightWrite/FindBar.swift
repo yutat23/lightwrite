@@ -462,7 +462,7 @@ final class FindController {
                         bar.countLabel.stringValue = "編集されたため中止しました"
                         return
                     }
-                    let newTable = PieceTable(buffer: r.buffer)
+                    let newTable = r.table
                     editor.rect = nil
                     editor.model.replaceAll(with: newTable, selections: [Selection(min(caret, newTable.length))])
                     editor.afterEdit()
