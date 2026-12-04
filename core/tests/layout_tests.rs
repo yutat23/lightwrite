@@ -1057,6 +1057,11 @@ fn cell_width_table_enforces_width_rules_and_batch_collector() {
     let r0 = grid.revision();
     grid.register('é' as u32, 7);
     assert_eq!(grid.known_cells('é' as u32), Some(CELLS_PER_HALF));
+    // A first registration of a scalar nobody asked about keeps the revision.
+    assert_eq!(grid.revision(), r0);
+    // Overwriting a measured width changes it.
+    grid.register('é' as u32, 12);
+    grid.register('é' as u32, 6);
     let r1 = grid.revision();
     assert_ne!(r1, r0);
 
@@ -1484,4 +1489,45 @@ fn row_index_review_regressions() {
     assert_eq!((with_table, idx.row_count(0)), (2, 3));
     idx.measure_all_with_table(&table, params, &widths);
     assert_eq!(idx.row_count(0), with_table, "back to the table re-measures");
+}
+
+#[test]
+fn width_revision_changes_only_when_a_used_width_changes() {
+    let mut t = CellWidthTable::new(false);
+    let r0 = t.revision();
+    // New scalars measured before anyone asks: no change.
+    t.register_cells(&[('é' as u32, 6), ('★' as u32, 12)]);
+    assert_eq!(t.revision(), r0);
+    // An estimate handed out, then measured the same: no change.
+    assert_eq!(t.cells('ü' as u32), CELLS_PER_HALF);
+    t.register('ü' as u32, CELLS_PER_HALF);
+    assert_eq!(t.revision(), r0);
+    // An estimate handed out, then measured differently: change.
+    assert_eq!(t.cells('♪' as u32), CELLS_PER_HALF);
+    t.register_advances(10.0, &[('♪' as u32, 20.0)]);
+    let r1 = t.revision();
+    assert_ne!(r1, r0);
+    // Overwriting a measured width: change; clearing: change, and estimates are forgotten.
+    t.register('é' as u32, 9);
+    let r2 = t.revision();
+    assert_ne!(r2, r1);
+    t.clear_measured();
+    let r3 = t.revision();
+    assert_ne!(r3, r2);
+    t.register('♪' as u32, 12);
+    assert_eq!(t.revision(), r3);
+    // A clone keeps the estimate marks.
+    assert_eq!(t.cells('♫' as u32), CELLS_PER_HALF);
+    let mut c = t.clone();
+    c.register('♫' as u32, 12);
+    assert_ne!(c.revision(), r3);
+
+    // A RowIndex keeps its measurements when new scalars are registered before use.
+    let table = PieceTable::from_string("abc\n漢字かな\nxyz");
+    let p = LayoutParams::new(4, Some(80 * CELLS_PER_HALF), CELLS_PER_HALF);
+    let mut w = CellWidthTable::new(true);
+    let mut idx = RowIndex::new(table.line_count());
+    idx.measure_all_with_table(&table, p, &w);
+    w.register('Ω' as u32, 6);
+    assert!(!idx.configure_with_table(p, &w));
 }

@@ -552,6 +552,13 @@ PCRE2 は Rust 側のものを使う。構文ハイライトと Grep が使う S
 
 ベンチ(Swift → Rust): 小さなファイル 2,000 個(UTF-8 と Shift_JIS 半々)50 → 26 ms、大きなファイル(計 250 MB)470 → 72 ms。
 
+### 3f0: 幅表のリビジョン(2026-12-04)
+
+`CellWidthTable` は、スカラーごとに「未計測のまま `cells` が推定値を返したか」を 1 ビットで覚える(原子的なビット列、約 136 KB。
+`cells` は `&self` のまま)。リビジョンを上げるのは、計測済みの値を上書きしたとき、`clear_measured`、推定値を返したスカラーを
+推定と違う値で登録したときだけ。誰も尋ねていないスカラーの初登録では上げないので、新しい漢字に出会っても `RowIndex` の計測は
+捨てられない。複製は印も写す。テスト: `width_revision_changes_only_when_a_used_width_changes`(`core/tests/layout_tests.rs`)。
+
 ## レビューの要点(2026-12-03)
 
 | 論点 | Neon | GPT-6.2-Sol | 決定 |

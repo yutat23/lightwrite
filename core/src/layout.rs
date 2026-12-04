@@ -752,13 +752,27 @@ const FULL_WIDTH_SNAP_THRESHOLD: usize = (CELLS_PER_HALF * 7) / 5;
 /// half-widths) are pre-populated. All other scalars are collected via [`Self::collect_missing`]
 /// or [`MissingScalarCollector`] so the UI can measure them in a batch and register results via
 /// [`Self::register_cells`] or [`Self::register_advances`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CellWidthTable {
     full_width_grid: bool,
     // Monotonically increasing revision across all instances and mutations.
     revision: u64,
     // 0 = unmeasured, otherwise stored as (cells + 1).
     table: Box<[u8]>,
+    // One bit per scalar: `cells` returned an estimate for it while it was unmeasured. Registering
+    // a scalar changes the revision only if layouts may already hold a different width for it.
+    estimated: Box<[AtomicU64]>,
+}
+
+impl Clone for CellWidthTable {
+    fn clone(&self) -> Self {
+        Self {
+            full_width_grid: self.full_width_grid,
+            revision: self.revision,
+            table: self.table.clone(),
+            estimated: self.estimated.iter().map(|w| AtomicU64::new(w.load(Ordering::Relaxed))).collect(),
+        }
+    }
 }
 
 impl CellWidthTable {
@@ -771,6 +785,27 @@ impl CellWidthTable {
             full_width_grid,
             revision: next_width_revision(),
             table,
+            estimated: (0..Self::TABLE_SIZE.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn mark_estimated(&self, idx: usize) {
+        self.estimated[idx / 64].fetch_or(1 << (idx % 64), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn was_estimated(&self, idx: usize) -> bool {
+        self.estimated[idx / 64].load(Ordering::Relaxed) & (1 << (idx % 64)) != 0
+    }
+
+    /// The width `cells` gives an unmeasured scalar.
+    #[inline]
+    fn estimate(v: u32) -> usize {
+        if CharWidth::is_wide(v) {
+            CELLS_PER_HALF * 2
+        } else {
+            CELLS_PER_HALF
         }
     }
 
@@ -802,8 +837,12 @@ impl CellWidthTable {
 
     /// Monotonically increasing revision identifier for this table's contents.
     ///
-    /// Changes whenever a new table is constructed, widths are registered, or measured entries
-    /// are cleared. Used by [`crate::rows::RowIndex`] to invalidate stale wrap counts.
+    /// Changes whenever a new table is constructed, measured entries are cleared, or a
+    /// registration changes a width someone may have used: overwriting a measured width, or
+    /// measuring a scalar differently from the estimate [`Self::cells`] already returned for it.
+    /// Registering a scalar nobody has asked about yet keeps the revision, so meeting new
+    /// characters does not invalidate everything measured so far. Used by
+    /// [`crate::rows::RowIndex`] to invalidate stale wrap counts.
     #[inline]
     pub fn revision(&self) -> u64 {
         self.revision
@@ -813,6 +852,9 @@ impl CellWidthTable {
     pub fn clear_measured(&mut self) {
         self.table.fill(0);
         Self::fill_core_rules(&mut self.table, self.full_width_grid);
+        for w in self.estimated.iter_mut() {
+            *w.get_mut() = 0;
+        }
         self.revision = next_width_revision();
     }
 
@@ -861,11 +903,8 @@ impl CellWidthTable {
         if cached != 0 {
             return (cached - 1) as usize;
         }
-        if CharWidth::is_wide(v) {
-            CELLS_PER_HALF * 2
-        } else {
-            CELLS_PER_HALF
-        }
+        self.mark_estimated(idx);
+        Self::estimate(v)
     }
 
     /// Converts a UI-measured font advance into cells according to `full_width_grid`.
@@ -905,18 +944,24 @@ impl CellWidthTable {
         }
     }
 
+    /// Stores the width; true if a width someone may have used changed (see [`Self::revision`]).
     #[inline]
     fn register_raw(&mut self, v: u32, cells: usize) -> bool {
         let idx = v as usize;
         if idx >= Self::TABLE_SIZE || self.is_core_rule(v) {
             return false;
         }
-        let encoded = self.normalize_cells(cells) as u8 + 1;
-        if self.table[idx] == encoded {
+        let cells = self.normalize_cells(cells);
+        let encoded = cells as u8 + 1;
+        let old = self.table[idx];
+        if old == encoded {
             return false;
         }
         self.table[idx] = encoded;
-        true
+        if old != 0 {
+            return true;
+        }
+        self.was_estimated(idx) && cells != Self::estimate(v)
     }
 
     /// Registers the measured cell width for a single scalar, normalized via [`Self::normalize_cells`].
