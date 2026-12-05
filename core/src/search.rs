@@ -311,6 +311,20 @@ impl Matcher {
         Some(Match { groups })
     }
 
+    /// Matches `range` (exact start and end byte offsets) against `subject`, preserving full
+    /// subject context for anchors and lookaround. When `range` is non-empty, passes
+    /// `PCRE2_NOTEMPTY_ATSTART` so a zero-width alternative at `range.start` (e.g. `(?=a)|a`)
+    /// does not shadow a non-empty match covering `range`.
+    pub fn find_exact(&mut self, subject: &[u8], range: Range<usize>) -> Option<Match> {
+        self.last_error = None;
+        if range.start > range.end || range.end > subject.len() {
+            self.last_error = Some(error_message(sys::PCRE2_ERROR_BADOFFSET));
+            return None;
+        }
+        let found = self.find_at(subject, range.start, Some(range.start), !range.is_empty())?;
+        (found.range() == range).then_some(found)
+    }
+
     /// Calls `body` for each match starting in `range` until it returns false, handling empty
     /// matches. Searches in 4 MiB windows so `should_stop` is checked regularly.
     pub fn for_each_match(&mut self, subject: &[u8], range: Range<usize>, mut should_stop: impl FnMut() -> bool, mut body: impl FnMut(&Match) -> bool) {
@@ -522,30 +536,104 @@ pub struct FindAllResult {
 
 /// First match starting at or after `from`; wraps to the top when `wrap` is set.
 pub fn find_next(m: &mut Matcher, s: &TextSnapshot, from: usize, wrap: bool) -> Option<Range<usize>> {
+    find_next_cancelable(m, s, from, wrap, None)
+}
+
+/// Like [`find_next`], checking `cancel` between 4 MiB search windows.
+pub fn find_next_cancelable(
+    m: &mut Matcher,
+    s: &TextSnapshot,
+    from: usize,
+    wrap: bool,
+    cancel: Option<&CancelToken>,
+) -> Option<Range<usize>> {
     let text = s.as_bytes();
-    if let Some(r) = m.find_at(text, from, None, false) {
-        return Some(r.range());
+    if let Some(r) = find_first_in_range(m, text, from, text.len(), cancel) {
+        return Some(r);
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return None;
+    }
+    if from <= text.len() && m.last_error.is_some() {
+        return None;
     }
     if wrap && from > 0 {
-        return m.find_at(text, 0, Some(from), false).map(|r| r.range());
+        return find_first_in_range(m, text, 0, from.min(text.len()), cancel);
+    }
+    None
+}
+
+/// First match whose start lies in `start..=end` (clamped to `text.len()`), scanning in 4 MiB
+/// windows so cancellation is checked regularly.
+fn find_first_in_range(
+    m: &mut Matcher,
+    text: &[u8],
+    start: usize,
+    end: usize,
+    cancel: Option<&CancelToken>,
+) -> Option<Range<usize>> {
+    const WINDOW: usize = 4 << 20;
+    m.last_error = None;
+    if start > text.len() {
+        m.last_error = Some(error_message(sys::PCRE2_ERROR_BADOFFSET));
+        return None;
+    }
+    let end = end.min(text.len());
+    if start > end {
+        return None;
+    }
+    let mut pos = start;
+    while pos <= end {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return None;
+        }
+        let limit = end.min(pos.saturating_add(WINDOW));
+        if let Some(found) = m.find_at(text, pos, Some(limit), false) {
+            return Some(found.range());
+        }
+        if m.last_error.is_some() || limit >= end {
+            return None;
+        }
+        pos = limit + 1;
+        while pos < text.len() && text[pos] & 0xC0 == 0x80 {
+            pos += 1;
+        }
     }
     None
 }
 
 /// Last match starting before `before`; wraps to the bottom when `wrap` is set.
 pub fn find_previous(m: &mut Matcher, s: &TextSnapshot, before: usize, wrap: bool) -> Option<Range<usize>> {
-    if let Some(r) = last_match(m, s, 0..before) {
+    find_previous_cancelable(m, s, before, wrap, None)
+}
+
+/// Like [`find_previous`], checking `cancel` between windows.
+pub fn find_previous_cancelable(
+    m: &mut Matcher,
+    s: &TextSnapshot,
+    before: usize,
+    wrap: bool,
+    cancel: Option<&CancelToken>,
+) -> Option<Range<usize>> {
+    m.last_error = None;
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return None;
+    }
+    if let Some(r) = last_match(m, s, 0..before, cancel) {
         return Some(r);
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) || m.last_error.is_some() {
+        return None;
     }
     if wrap && before < s.len() {
         // Up to and including the end, where an empty match (`$`) can start.
-        return last_match(m, s, before..s.len() + 1);
+        return last_match(m, s, before..s.len() + 1, cancel);
     }
     None
 }
 
 /// Last match whose start lies in `range`, searching backwards in growing windows.
-fn last_match(m: &mut Matcher, s: &TextSnapshot, range: Range<usize>) -> Option<Range<usize>> {
+fn last_match(m: &mut Matcher, s: &TextSnapshot, range: Range<usize>, cancel: Option<&CancelToken>) -> Option<Range<usize>> {
     let text = s.as_bytes();
     // A match can start at the end of the text (an empty match), never past it.
     let range = range.start..range.end.min(text.len() + 1);
@@ -555,18 +643,24 @@ fn last_match(m: &mut Matcher, s: &TextSnapshot, range: Range<usize>) -> Option<
     let mut window = 64 * 1024;
     let mut hi = range.end;
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return None;
+        }
         let mut lo = range.start.max(hi.saturating_sub(window));
         while lo > range.start && text[lo] & 0xC0 == 0x80 {
             lo -= 1;
         }
         let mut last = None;
-        m.for_each_match(text, lo..hi - 1, || false, |found| {
+        m.for_each_match(text, lo..hi - 1, || cancel.is_some_and(CancelToken::is_cancelled), |found| {
             let r = found.range();
             if r.start < hi {
                 last = Some(r.clone());
             }
             r.start < hi
         });
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return None;
+        }
         if last.is_some() {
             return last;
         }
@@ -598,10 +692,12 @@ pub fn find_all(regex: &Arc<Regex>, s: &TextSnapshot, range: Option<Range<usize>
     out
 }
 
-/// Result of [`replace_all`]: the new text and the number of replacements.
+/// Result of [`replace_all`]: the new text, the number of replacements, and whether any bytes
+/// actually changed compared to the input snapshot.
 pub struct ReplaceAllResult {
     pub buffer: ByteBuffer,
     pub count: usize,
+    pub changed: bool,
 }
 
 /// Why [`replace_all`] produced no text.
@@ -645,6 +741,7 @@ pub fn replace_all(
     let mut sink = SpillSink::new(text.len());
     let mut pos = 0;
     let mut count = 0;
+    let mut changed = false;
     let mut scratch = Vec::new();
     let mut next_report = 4 << 20;
     let mut io_error = None;
@@ -655,6 +752,9 @@ pub fn replace_all(
         }
         scratch.clear();
         template.expand_into(found, text, regex.group_names(), &mut scratch);
+        if scratch.as_slice() != &text[mr.clone()] {
+            changed = true;
+        }
         if let Err(e) = sink.write(&text[pos..mr.start]).and_then(|_| sink.write(&scratch)) {
             io_error = Some(e);
             return false;
@@ -677,7 +777,7 @@ pub fn replace_all(
         return Err(ReplaceAllError::Regex(RegexError { message: e, offset: 0 }));
     }
     sink.write(&text[pos..])?;
-    Ok(Some(ReplaceAllResult { buffer: sink.finish()?, count }))
+    Ok(Some(ReplaceAllResult { buffer: sink.finish()?, count, changed }))
 }
 
 /// Output kept in memory up to 32 MiB, then in a private temporary file (Swift `OutputSink`).

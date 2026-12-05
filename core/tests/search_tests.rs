@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lightwrite_core::search::{
-    find_all, find_next, find_previous, replace_all, CancelToken, Match, Regex, ReplacementTemplate,
-    SearchOptions,
+    find_all, find_next, find_next_cancelable, find_previous, find_previous_cancelable,
+    replace_all, CancelToken, Match, Regex, ReplacementTemplate, SearchOptions,
 };
 use lightwrite_core::{PieceTable, TextSnapshot};
 
@@ -234,4 +234,77 @@ fn backslash_c_is_rejected() {
     assert!(Regex::new("\\C", options).is_err());
     assert!(Regex::new("a\\Cb", options).is_err());
     assert!(Regex::new("\\\\C", options).is_ok(), "an escaped backslash followed by C is fine");
+}
+
+#[test]
+fn find_exact_handles_zero_width_and_non_empty_at_same_offset() {
+    let r = rx("(?=a)|(a)");
+    let mut m = r.matcher();
+    let subj = b"a";
+
+    // Zero-width match at 0..0.
+    let m0 = m.find_exact(subj, 0..0).expect("empty match");
+    assert_eq!(m0.range(), 0..0);
+    assert_eq!(m0.groups[1], None);
+
+    // Non-empty match at 0..1 shadowed by the zero-width branch in plain find_at(..., false).
+    let m1 = m.find_exact(subj, 0..1).expect("non-empty match");
+    assert_eq!(m1.range(), 0..1);
+    assert_eq!(m1.groups[1], Some(0..1));
+    let tpl = ReplacementTemplate::new("[$1]", true);
+    assert_eq!(tpl.expand(&m1, subj, r.group_names()), b"[a]");
+
+    // Non-matching or out-of-bounds ranges return None.
+    assert!(m.find_exact(subj, 1..1).is_none());
+    assert!(m.find_exact(subj, 0..2).is_none());
+    assert!(m.last_error().is_some());
+
+    // Lazy quantifier: matches both 0..0 and 0..1.
+    let mut lazy = rx("a*?").matcher();
+    assert_eq!(lazy.find_exact(subj, 0..0).map(|x| x.range()), Some(0..0));
+    assert_eq!(lazy.find_exact(subj, 0..1).map(|x| x.range()), Some(0..1));
+
+    // Lookbehind / lookahead still see full subject context.
+    let mut ctx = rx("(?<=x)a(?=y)").matcher();
+    assert_eq!(ctx.find_exact(b"xay", 1..2).map(|x| x.range()), Some(1..2));
+    assert!(ctx.find_exact(b"zay", 1..2).is_none());
+}
+
+#[test]
+fn replace_all_reports_whether_content_changed() {
+    let s = snap("a");
+    let res = replace_all(&rx("(?=a)"), &ReplacementTemplate::new("", true), &s, None, None, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.count, 1);
+    assert!(!res.changed, "zero-width replaced with empty leaves text identical");
+
+    let res_same = replace_all(&rx("(a)"), &ReplacementTemplate::new("$1", true), &s, None, None, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_same.count, 1);
+    assert!(!res_same.changed, "identical expansion leaves text identical");
+
+    let s2 = snap("ab");
+    let res_diff = replace_all(&rx("a|b"), &ReplacementTemplate::new("a", false), &s2, None, None, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(res_diff.count, 2);
+    assert!(res_diff.changed, "second match changes b -> a");
+    assert_eq!(res_diff.buffer.as_bytes(), b"aa");
+}
+
+#[test]
+fn cancelable_find_next_and_previous() {
+    let s = snap("foo bar foo");
+    let r = re("foo", SearchOptions::default());
+    let mut m = r.matcher();
+    let token = CancelToken::new();
+    token.cancel();
+    assert_eq!(find_next_cancelable(&mut m, &s, 0, true, Some(&token)), None);
+    assert_eq!(find_previous_cancelable(&mut m, &s, s.len(), true, Some(&token)), None);
+
+    let active = CancelToken::new();
+    assert_eq!(find_next_cancelable(&mut m, &s, 1, false, Some(&active)), Some(8..11));
+    assert_eq!(find_previous_cancelable(&mut m, &s, 8, false, Some(&active)), Some(0..3));
 }

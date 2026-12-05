@@ -283,6 +283,9 @@ fn command(hwnd: HWND, cmd: Command) {
             let _ = findbar::find_next_for_frame(hwnd, true);
         }
         Command::UseSelectionForFind => findbar::use_selection_for_frame(hwnd),
+        Command::ReplaceAll => {
+            let _ = findbar::replace_all_for_frame(hwnd);
+        }
         Command::Grep => grep::open_for_frame(hwnd),
         Command::GoToLine => findbar::open_goto(hwnd),
         Command::Close => unsafe {

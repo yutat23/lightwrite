@@ -999,6 +999,7 @@ impl View {
             | Command::FindNext
             | Command::FindPrevious
             | Command::UseSelectionForFind
+            | Command::ReplaceAll
             | Command::Grep
             | Command::GoToLine
             | Command::Close
@@ -1305,6 +1306,8 @@ impl View {
         let text_right = self.text_right();
         let ruler_caret = disp.ruler.then(|| self.ruler_caret_x());
         let minimap = self.minimap_shown().then(|| (self.minimap_lines().1, self.minimap_region()));
+        let find_colors = (self.find_generation == Some(self.model.generation()) && !self.find_matches.is_empty())
+            .then(crate::findbar::match_colors);
 
         let t = self.target.as_ref().unwrap();
         let rt: &ID2D1RenderTarget = &t.rt;
@@ -1362,21 +1365,25 @@ impl View {
                     }
                 }
                 // Find match highlights sit under the selection.
-                self.draw_find_matches(
-                    rt,
-                    &t.misc,
-                    r.line,
-                    r.sub,
-                    &r.entry,
-                    row_range.clone(),
-                    from,
-                    to,
-                    &walker,
-                    xs,
-                    r.y,
-                    lh,
-                    last_cell,
-                );
+                if let Some((match_col, current_col)) = find_colors {
+                    self.draw_find_matches(
+                        rt,
+                        &t.misc,
+                        match_col,
+                        current_col,
+                        r.line,
+                        r.sub,
+                        &r.entry,
+                        row_range.clone(),
+                        from,
+                        to,
+                        &walker,
+                        xs,
+                        r.y,
+                        lh,
+                        last_cell,
+                    );
+                }
                 // Selections crossing this row.
                 let line_start = self.model.table().line_start(r.line);
                 let line_len = self.model.table().line_range(r.line).len();

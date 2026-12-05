@@ -61,6 +61,7 @@ pub enum Command {
     FindNext,
     FindPrevious,
     UseSelectionForFind,
+    ReplaceAll,
     Grep,
     GoToLine,
 }
@@ -321,6 +322,12 @@ pub const TABLE: &[Entry] = &[
     },
     Entry {
         menu: SEARCH_MENU,
+        cmd: Command::ReplaceAll,
+        title: "すべて置換(&A)",
+        keys: &[],
+    },
+    Entry {
+        menu: SEARCH_MENU,
         cmd: Command::Grep,
         title: "Grep(&G)...",
         keys: &[Key { mods: C | S, vk: b'F' as u16, label: "Ctrl+Shift+F" }],
@@ -577,12 +584,13 @@ pub fn update_file_menu(handles: &MenuHandles, has_path: bool, loading: bool, re
     }
 }
 
-/// Enables or grays out Find Next / Find Previous depending on whether a search query is set.
+/// Enables or grays out Find Next / Find Previous / Replace All depending on whether a search query is set.
 pub fn update_search_menu(handles: &MenuHandles, has_query: bool) {
     let flag = MF_BYCOMMAND | if has_query { MF_ENABLED } else { MF_GRAYED };
     unsafe {
         let _ = EnableMenuItem(handles.search_menu, Command::FindNext as u32, flag);
         let _ = EnableMenuItem(handles.search_menu, Command::FindPrevious as u32, flag);
+        let _ = EnableMenuItem(handles.search_menu, Command::ReplaceAll as u32, flag);
     }
 }
 

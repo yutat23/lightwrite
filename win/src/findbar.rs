@@ -27,9 +27,10 @@ use lightwrite_core::search::{
 use lightwrite_core::snapshot::TextSnapshot;
 use lightwrite_core::PieceTable;
 use lightwrite_editor::find::{
-    find_next_in_ranges, format_find_count, format_find_error, format_replace_count,
-    forward_search_start, match_index_in_ranges, query_from_use_selection,
-    seed_query_from_selection, FIND_ALL_LIMIT,
+    clamp_to_char_boundary, compute_findbar_layout, find_next_in_ranges, format_find_count,
+    format_find_error, format_replace_count, forward_search_start, match_index_in_ranges,
+    matches_in_range, query_from_use_selection, seed_query_from_selection, CtrlRect, FindKey,
+    FIND_ALL_LIMIT, FIND_ROW_H_DIP, REPLACE_ROW_H_DIP, SYNC_FIND_THRESHOLD,
 };
 use lightwrite_editor::goto::{apply_go_to, go_to_line_prompt, parse_line_column, GoToTarget};
 use lightwrite_editor::layout::LineEntry;
@@ -43,7 +44,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -58,6 +59,7 @@ const GOTO_CLASS: PCWSTR = w!("LightWriteGoTo");
 
 const WM_APP_FINDBAR_FIND_DONE: u32 = WM_APP + 30;
 const WM_APP_FINDBAR_REPLACE_DONE: u32 = WM_APP + 31;
+const WM_APP_FINDBAR_STEP_DONE: u32 = WM_APP + 32;
 const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
 const TIMER_DEBOUNCE_QUERY: usize = 1;
@@ -86,10 +88,8 @@ const ID_GOTO_OK: u16 = IDOK.0 as u16;
 const ID_GOTO_CANCEL: u16 = IDCANCEL.0 as u16;
 
 // Layout dimensions in DIPs.
-const FIND_ROW_H_DIP: i32 = 34;
-const REPLACE_ROW_H_DIP: i32 = 32;
-const GOTO_W_DIP: i32 = 360;
-const GOTO_H_DIP: i32 = 136;
+const GOTO_CLIENT_W_DIP: i32 = 344;
+const GOTO_CLIENT_H_DIP: i32 = 120;
 
 // Static control styles (WinUser.h).
 const SS_LEFT_STYLE: u32 = 0x0000;
@@ -117,6 +117,13 @@ pub fn shared_state() -> SharedFindState {
 
 pub fn shared_query() -> String {
     SHARED.with(|s| s.borrow().query.clone())
+}
+
+fn current_find_key() -> FindKey {
+    SHARED.with(|s| {
+        let st = s.borrow();
+        FindKey::new(st.query.clone(), st.options)
+    })
 }
 
 pub fn set_shared_state(
@@ -158,10 +165,16 @@ impl View {
     }
 
     /// Selects a found range, scrolls it into view, and returns its index in `find_matches` if
-    /// the cached match list is still valid for the current document generation.
-    pub(crate) fn select_find_match(&mut self, range: Range<usize>) -> Option<usize> {
-        let len = self.model.table().len();
-        let clamped = range.start.min(len)..range.end.min(len);
+    /// `matches_valid` is true and the cached match list is still valid for the current generation.
+    pub(crate) fn select_find_match(
+        &mut self,
+        range: Range<usize>,
+        matches_valid: bool,
+    ) -> Option<usize> {
+        let table = self.model.table();
+        let start = clamp_to_char_boundary(table, range.start);
+        let end = clamp_to_char_boundary(table, range.end).max(start);
+        let clamped = start..end;
         self.rect = None;
         self.goal_x = None;
         self.mouse.cancel();
@@ -170,7 +183,7 @@ impl View {
         self.model.break_undo_coalescing();
         self.scroll_to_offset(clamped.start, false);
         self.status_changed = true;
-        if self.find_generation == Some(self.model.generation()) {
+        if matches_valid && self.find_generation == Some(self.model.generation()) {
             match_index_in_ranges(&self.find_matches, &clamped)
         } else {
             None
@@ -225,11 +238,16 @@ impl View {
     }
 
     /// Draws find match highlights for one visual row (called from `View::render`).
+    ///
+    /// Binary-searches `self.find_matches` for only the matches intersecting this visual row's
+    /// visible byte window and advances a monotonic cell cursor across them in `O(log n + visible)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_find_matches<F, W>(
         &self,
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
+        match_color: D2D1_COLOR_F,
+        current_color: D2D1_COLOR_F,
         line: usize,
         sub: usize,
         entry: &LineEntry,
@@ -253,22 +271,42 @@ impl View {
         let line_len = table.line_range(line).len();
         let line_end = line_start + line_len;
 
-        // First match that could touch this line (O(log n)).
-        let start_idx = self.find_matches.partition_point(|m| {
-            m.end <= line_start && !(m.is_empty() && m.start == line_start)
-        });
-        if start_idx >= self.find_matches.len() || self.find_matches[start_idx].start > line_end {
-            return;
-        }
-
-        let theme = settings::active_theme();
-        let match_color = parse_theme_color(&theme.find_match, 0xFDE047);
-        let current_color = parse_theme_color(&theme.find_current, 0xFB923C);
         let comp_shift = self
             .comp
             .as_ref()
             .filter(|c| c.line == line)
             .map(|c| (c.at, utf8_len(&c.text)));
+        let disp_start = row_range.start.max(from.byte);
+        let disp_end = row_range.end.min(to.byte);
+        let (win_start, win_end) = match comp_shift {
+            None => (line_start + disp_start, (line_start + disp_end).min(line_end)),
+            Some((at, len)) => {
+                let to_model = |d: usize| -> usize {
+                    if d < at {
+                        d
+                    } else if d < at + len {
+                        at
+                    } else {
+                        d - len
+                    }
+                };
+                // A match ending at `at` shifts to `at + len` in display coordinates; include it
+                // when `disp_start` lands inside the composition overlay.
+                let s = if disp_start >= at && disp_start < at + len {
+                    at.saturating_sub(1)
+                } else {
+                    to_model(disp_start)
+                };
+                let e = to_model(disp_end);
+                (line_start + s, (line_start + e).min(line_end))
+            }
+        };
+
+        let visible_matches = matches_in_range(&self.find_matches, win_start, win_end);
+        if visible_matches.is_empty() {
+            return;
+        }
+
         let display_byte = |model_off: usize| -> usize {
             let mut rel = model_off.saturating_sub(line_start);
             if let Some((at, len)) = comp_shift {
@@ -281,7 +319,8 @@ impl View {
 
         let half = self.m().half;
         let is_last_row = sub + 1 == entry.layout.row_count();
-        for m in &self.find_matches[start_idx..] {
+        let mut cursor = from;
+        for m in visible_matches {
             if m.start > line_end {
                 break;
             }
@@ -296,8 +335,16 @@ impl View {
             if lo_b > to.byte && to.byte < row_range.end {
                 continue;
             }
+            if hi_b <= from.byte && !m.is_empty() && !past_end && lo_b < from.byte {
+                continue;
+            }
             let c0 = if lo_b <= from.byte {
                 from.cell
+            } else if lo_b >= cursor.byte {
+                if lo_b > cursor.byte {
+                    cursor = Mark { byte: lo_b, cell: walker.cell_at_byte(lo_b, cursor) };
+                }
+                cursor.cell
             } else {
                 walker.cell_at_byte(lo_b, from)
             };
@@ -309,6 +356,11 @@ impl View {
                 } else {
                     to.cell
                 }
+            } else if hi_b >= cursor.byte {
+                if hi_b > cursor.byte {
+                    cursor = Mark { byte: hi_b, cell: walker.cell_at_byte(hi_b, cursor) };
+                }
+                cursor.cell
             } else {
                 walker.cell_at_byte(hi_b, from)
             };
@@ -331,6 +383,15 @@ impl View {
             }
         }
     }
+}
+
+/// Resolves the active theme's match and current-match highlight colors once per paint frame.
+pub(crate) fn match_colors() -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    let theme = settings::active_theme();
+    (
+        parse_theme_color(&theme.find_match, 0xFDE047),
+        parse_theme_color(&theme.find_current, 0xFB923C),
+    )
 }
 
 fn parse_theme_color(hex: &str, fallback: u32) -> D2D1_COLOR_F {
@@ -403,7 +464,12 @@ impl BarBrushes {
     }
 }
 
-#[derive(Clone, Copy)]
+impl Drop for BarBrushes {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 struct BarFonts {
     ui: HFONT,
     toggle: HFONT,
@@ -420,12 +486,85 @@ impl BarFonts {
         }
     }
 
+    fn handles(&self) -> (HFONT, HFONT) {
+        (self.ui, self.toggle)
+    }
+
     fn destroy(&mut self) {
         unsafe {
             for f in [&mut self.ui, &mut self.toggle] {
                 if !f.0.is_null() {
                     let _ = DeleteObject(HGDIOBJ(f.0));
                     *f = HFONT::default();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BarFonts {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    fn handle(&self) -> HFONT {
+        self.0
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            if !self.0.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+                self.0 = HFONT::default();
+            }
+        }
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+/// RAII cleanup guard for window/child creation: if a later `CreateWindowExW` fails, destroys
+/// every already-created child HWND in creation order and then destroys the parent window.
+struct WindowCreateGuard {
+    parent: Option<HWND>,
+    children: Vec<HWND>,
+}
+
+impl WindowCreateGuard {
+    fn new(parent: HWND) -> Self {
+        Self { parent: Some(parent), children: Vec::new() }
+    }
+
+    fn push_child(&mut self, child: HWND) -> HWND {
+        self.children.push(child);
+        child
+    }
+
+    fn disarm(mut self) -> HWND {
+        self.children.clear();
+        self.parent.take().expect("guard parent")
+    }
+}
+
+impl Drop for WindowCreateGuard {
+    fn drop(&mut self) {
+        unsafe {
+            for h in self.children.drain(..) {
+                if !h.0.is_null() && IsWindow(Some(h)).as_bool() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+            if let Some(p) = self.parent.take() {
+                if !p.0.is_null() && IsWindow(Some(p)).as_bool() {
+                    let _ = DestroyWindow(p);
                 }
             }
         }
@@ -470,26 +609,38 @@ impl FindControls {
     fn toggle_font_targets(&self) -> [HWND; 3] {
         [self.case_btn, self.word_btn, self.regex_btn]
     }
-
-    fn replace_row_targets(&self) -> [HWND; 4] {
-        [self.replace_edit, self.replace_btn, self.replace_all_btn, self.in_selection]
-    }
 }
 
 struct FindAllMsg {
     doc_id: u64,
     req_id: u64,
     generation: u64,
+    key: FindKey,
     select: bool,
     result: std::result::Result<(TextSnapshot, FindAllResult), String>,
+}
+
+struct FindStepMsg {
+    doc_id: u64,
+    req_id: u64,
+    generation: u64,
+    key: FindKey,
+    result: std::result::Result<(TextSnapshot, Option<Range<usize>>), String>,
+}
+
+enum ReplaceAllOutcome {
+    NotFound,
+    NoChange { count: usize },
+    Replaced { table: PieceTable, count: usize },
 }
 
 struct ReplaceAllMsg {
     doc_id: u64,
     req_id: u64,
     generation: u64,
+    key: FindKey,
     caret: usize,
-    outcome: std::result::Result<Option<(PieceTable, usize)>, String>,
+    outcome: std::result::Result<ReplaceAllOutcome, String>,
 }
 
 struct FindBarState {
@@ -512,6 +663,9 @@ struct FindBarState {
     regex: Option<Arc<Regex>>,
     compiled_for: Option<(String, SearchOptions)>,
     regex_error: Option<String>,
+    /// Document generation and search criteria for which `View::find_matches`, `total`, and
+    /// `truncated` are valid.
+    matches_key: Option<(u64, FindKey)>,
     total: usize,
     truncated: bool,
 
@@ -519,6 +673,12 @@ struct FindBarState {
     find_cancel: Option<CancelToken>,
     find_rx: Option<Receiver<FindAllMsg>>,
     find_running: bool,
+    find_running_key: Option<(u64, FindKey)>,
+
+    step_req_id: u64,
+    step_cancel: Option<CancelToken>,
+    step_rx: Option<Receiver<FindStepMsg>>,
+    step_running: bool,
 
     replace_req_id: u64,
     replace_cancel: Option<CancelToken>,
@@ -532,10 +692,14 @@ impl Drop for FindBarState {
         if let Some(c) = self.find_cancel.take() {
             c.cancel();
         }
+        if let Some(c) = self.step_cancel.take() {
+            c.cancel();
+        }
         if let Some(c) = self.replace_cancel.take() {
             c.cancel();
         }
         self.find_rx = None;
+        self.step_rx = None;
         self.replace_rx = None;
         self.fonts.destroy();
         self.brushes.destroy();
@@ -623,10 +787,12 @@ pub fn create(parent_frame: HWND, view_hwnd: HWND) -> Result<HWND> {
             Some(instance.into()),
             None,
         )?;
+        let mut guard = WindowCreateGuard::new(hwnd);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let fonts = BarFonts::create(dpi);
+        let font_handles = fonts.handles();
         let brushes = BarBrushes::create(settings::active_colors());
-        let controls = create_bar_children(hwnd, instance.into())?;
+        let controls = create_bar_children(hwnd, instance.into(), &mut guard)?;
         set_state(
             hwnd,
             FindBarState {
@@ -648,19 +814,26 @@ pub fn create(parent_frame: HWND, view_hwnd: HWND) -> Result<HWND> {
                 regex: None,
                 compiled_for: None,
                 regex_error: None,
+                matches_key: None,
                 total: 0,
                 truncated: false,
                 find_req_id: 0,
                 find_cancel: None,
                 find_rx: None,
                 find_running: false,
+                find_running_key: None,
+                step_req_id: 0,
+                step_cancel: None,
+                step_rx: None,
+                step_running: false,
                 replace_req_id: 0,
                 replace_cancel: None,
                 replace_rx: None,
                 replace_running: false,
             },
         );
-        apply_bar_fonts(controls, fonts);
+        let hwnd = guard.disarm();
+        apply_bar_fonts(controls, font_handles);
         set_cue_banner(controls.find_edit, "検索");
         set_cue_banner(controls.replace_edit, "置換後の文字列（正規表現では $1, \\n など）");
         layout_bar_children(hwnd);
@@ -668,7 +841,11 @@ pub fn create(parent_frame: HWND, view_hwnd: HWND) -> Result<HWND> {
     }
 }
 
-unsafe fn create_bar_children(parent: HWND, instance: HINSTANCE) -> Result<FindControls> {
+unsafe fn create_bar_children(
+    parent: HWND,
+    instance: HINSTANCE,
+    guard: &mut WindowCreateGuard,
+) -> Result<FindControls> {
     let edit_style = WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP;
     let toggle_style = WINDOW_STYLE((BS_AUTOCHECKBOX | BS_PUSHLIKE) as u32) | WS_TABSTOP;
     let check_style = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
@@ -679,19 +856,88 @@ unsafe fn create_bar_children(parent: HWND, instance: HINSTANCE) -> Result<FindC
 
     // Tab order: find_edit -> replace_edit (when visible) -> Aa -> W -> .* -> prev -> next ->
     // replace -> replace_all -> in_selection -> close -> mode toggle.
-    let find_edit = create_ctrl(parent, instance, "EDIT", "", edit_style, WS_EX_CLIENTEDGE, ID_FIND_EDIT)?;
-    let replace_edit =
-        create_ctrl_hidden(parent, instance, "EDIT", "", edit_style, WS_EX_CLIENTEDGE, ID_REPLACE_EDIT)?;
-    let case_btn = create_ctrl(parent, instance, "BUTTON", "Aa", toggle_style, WINDOW_EX_STYLE::default(), ID_CASE)?;
-    let word_btn = create_ctrl(parent, instance, "BUTTON", "W", toggle_style, WINDOW_EX_STYLE::default(), ID_WORD)?;
-    let regex_btn = create_ctrl(parent, instance, "BUTTON", ".*", toggle_style, WINDOW_EX_STYLE::default(), ID_REGEX)?;
-    let count_label =
-        create_ctrl(parent, instance, "STATIC", "", static_style, WINDOW_EX_STYLE::default(), ID_COUNT)?;
-    let prev_btn = create_ctrl(parent, instance, "BUTTON", "前へ", btn_style, WINDOW_EX_STYLE::default(), ID_PREV)?;
-    let next_btn = create_ctrl(parent, instance, "BUTTON", "次へ", btn_style, WINDOW_EX_STYLE::default(), ID_NEXT)?;
-    let replace_btn =
-        create_ctrl_hidden(parent, instance, "BUTTON", "置換", btn_style, WINDOW_EX_STYLE::default(), ID_REPLACE_ONE)?;
-    let replace_all_btn = create_ctrl_hidden(
+    let find_edit = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "EDIT",
+        "",
+        edit_style,
+        WS_EX_CLIENTEDGE,
+        ID_FIND_EDIT,
+    )?);
+    let replace_edit = guard.push_child(create_ctrl_hidden(
+        parent,
+        instance,
+        "EDIT",
+        "",
+        edit_style,
+        WS_EX_CLIENTEDGE,
+        ID_REPLACE_EDIT,
+    )?);
+    let case_btn = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        "Aa",
+        toggle_style,
+        WINDOW_EX_STYLE::default(),
+        ID_CASE,
+    )?);
+    let word_btn = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        "W",
+        toggle_style,
+        WINDOW_EX_STYLE::default(),
+        ID_WORD,
+    )?);
+    let regex_btn = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        ".*",
+        toggle_style,
+        WINDOW_EX_STYLE::default(),
+        ID_REGEX,
+    )?);
+    let count_label = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "STATIC",
+        "",
+        static_style,
+        WINDOW_EX_STYLE::default(),
+        ID_COUNT,
+    )?);
+    let prev_btn = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        "前へ",
+        btn_style,
+        WINDOW_EX_STYLE::default(),
+        ID_PREV,
+    )?);
+    let next_btn = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        "次へ",
+        btn_style,
+        WINDOW_EX_STYLE::default(),
+        ID_NEXT,
+    )?);
+    let replace_btn = guard.push_child(create_ctrl_hidden(
+        parent,
+        instance,
+        "BUTTON",
+        "置換",
+        btn_style,
+        WINDOW_EX_STYLE::default(),
+        ID_REPLACE_ONE,
+    )?);
+    let replace_all_btn = guard.push_child(create_ctrl_hidden(
         parent,
         instance,
         "BUTTON",
@@ -699,8 +945,8 @@ unsafe fn create_bar_children(parent: HWND, instance: HINSTANCE) -> Result<FindC
         btn_style,
         WINDOW_EX_STYLE::default(),
         ID_REPLACE_ALL,
-    )?;
-    let in_selection = create_ctrl_hidden(
+    )?);
+    let in_selection = guard.push_child(create_ctrl_hidden(
         parent,
         instance,
         "BUTTON",
@@ -708,9 +954,25 @@ unsafe fn create_bar_children(parent: HWND, instance: HINSTANCE) -> Result<FindC
         check_style,
         WINDOW_EX_STYLE::default(),
         ID_IN_SELECTION,
-    )?;
-    let close_btn = create_ctrl(parent, instance, "BUTTON", "閉じる", btn_style, WINDOW_EX_STYLE::default(), ID_CLOSE)?;
-    let mode = create_ctrl(parent, instance, "BUTTON", "▸", btn_style, WINDOW_EX_STYLE::default(), ID_MODE)?;
+    )?);
+    let close_btn = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        "閉じる",
+        btn_style,
+        WINDOW_EX_STYLE::default(),
+        ID_CLOSE,
+    )?);
+    let mode = guard.push_child(create_ctrl(
+        parent,
+        instance,
+        "BUTTON",
+        "▸",
+        btn_style,
+        WINDOW_EX_STYLE::default(),
+        ID_MODE,
+    )?);
 
     Ok(FindControls {
         mode,
@@ -783,13 +1045,13 @@ unsafe fn create_ctrl_hidden(
     )
 }
 
-fn apply_bar_fonts(c: FindControls, fonts: BarFonts) {
+fn apply_bar_fonts(c: FindControls, (ui_font, toggle_font): (HFONT, HFONT)) {
     unsafe {
         for h in c.ui_font_targets() {
-            SendMessageW(h, WM_SETFONT, Some(WPARAM(fonts.ui.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(ui_font.0 as usize)), Some(LPARAM(1)));
         }
         for h in c.toggle_font_targets() {
-            SendMessageW(h, WM_SETFONT, Some(WPARAM(fonts.toggle.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(toggle_font.0 as usize)), Some(LPARAM(1)));
         }
     }
 }
@@ -852,6 +1114,20 @@ pub fn apply_theme(fb: HWND) {
     apply_theme_goto(colors);
 }
 
+fn apply_ctrl_rect(hwnd: HWND, placement: Option<CtrlRect>) {
+    unsafe {
+        match placement {
+            Some(r) => {
+                let _ = MoveWindow(hwnd, r.x, r.y, r.w, r.h, true);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            None => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
 fn layout_bar_children(fb: HWND) {
     let Some((c, dpi, shows_replace)) =
         with_state(fb, |s: &mut FindBarState| (s.controls, s.dpi, s.shows_replace))
@@ -863,70 +1139,20 @@ fn layout_bar_children(fb: HWND) {
         let _ = GetClientRect(fb, &mut rc);
     }
     let w = (rc.right - rc.left).max(0);
-    let s = |dip: i32| scale_px(dip, dpi);
-
-    let pad_x = s(8);
-    let gap = s(5);
-    let row_y1 = s(5);
-    let ctrl_h = s(24);
-    let row_y2 = s(FIND_ROW_H_DIP + 3);
-
-    let mode_w = s(24);
-    let case_w = s(28);
-    let word_w = s(26);
-    let regex_w = s(28);
-    let prev_w = s(48);
-    let next_w = s(48);
-    let close_w = s(54);
-    let rep_btn_w = s(52);
-    let rep_all_w = s(84);
-    let sel_chk_w = s(92);
-
-    // Right-side fixed buttons: [Prev][Next][Close].
-    let right_group_w = prev_w + gap + next_w + gap + close_w;
-    let toggles_w = case_w + gap + word_w + gap + regex_w;
-    let fixed_left_and_mid = pad_x + mode_w + gap + gap + toggles_w + gap * 2;
-    let flex = (w - fixed_left_and_mid - right_group_w - pad_x).max(s(140));
-    // Give the find/replace field ~62% of flexible width (clamped 160..380 DIP), rest to count.
-    let edit_w = ((flex * 62) / 100).clamp(s(160), s(380)).min((flex - s(60)).max(s(80)));
-    let count_w = (flex - edit_w).max(s(40));
-
-    let x_mode = pad_x;
-    let x_edit = x_mode + mode_w + gap;
-    let x_case = x_edit + edit_w + gap;
-    let x_word = x_case + case_w + gap;
-    let x_regex = x_word + word_w + gap;
-    let x_count = x_regex + regex_w + gap * 2;
-    let x_close = (w - pad_x - close_w).max(x_count + count_w + gap);
-    let x_next = (x_close - gap - next_w).max(x_count);
-    let x_prev = (x_next - gap - prev_w).max(x_count);
-    let actual_count_w = (x_prev - gap - x_count).max(0);
-
-    unsafe {
-        let _ = MoveWindow(c.mode, x_mode, row_y1, mode_w, ctrl_h, true);
-        let _ = MoveWindow(c.find_edit, x_edit, row_y1, edit_w, ctrl_h, true);
-        let _ = MoveWindow(c.case_btn, x_case, row_y1, case_w, ctrl_h, true);
-        let _ = MoveWindow(c.word_btn, x_word, row_y1, word_w, ctrl_h, true);
-        let _ = MoveWindow(c.regex_btn, x_regex, row_y1, regex_w, ctrl_h, true);
-        let _ = MoveWindow(c.count_label, x_count, row_y1, actual_count_w, ctrl_h, true);
-        let _ = MoveWindow(c.prev_btn, x_prev, row_y1, prev_w, ctrl_h, true);
-        let _ = MoveWindow(c.next_btn, x_next, row_y1, next_w, ctrl_h, true);
-        let _ = MoveWindow(c.close_btn, x_close, row_y1, close_w, ctrl_h, true);
-
-        let show_cmd = if shows_replace { SW_SHOW } else { SW_HIDE };
-        for h in c.replace_row_targets() {
-            let _ = ShowWindow(h, show_cmd);
-        }
-        if shows_replace {
-            let x_rep = x_edit + edit_w + gap;
-            let x_rep_all = x_rep + rep_btn_w + gap;
-            let x_sel = x_rep_all + rep_all_w + gap * 2;
-            let _ = MoveWindow(c.replace_edit, x_edit, row_y2, edit_w, ctrl_h, true);
-            let _ = MoveWindow(c.replace_btn, x_rep, row_y2, rep_btn_w, ctrl_h, true);
-            let _ = MoveWindow(c.replace_all_btn, x_rep_all, row_y2, rep_all_w, ctrl_h, true);
-            let _ = MoveWindow(c.in_selection, x_sel, row_y2, sel_chk_w, ctrl_h, true);
-        }
-    }
+    let layout = compute_findbar_layout(w, dpi, shows_replace);
+    apply_ctrl_rect(c.mode, layout.mode);
+    apply_ctrl_rect(c.find_edit, layout.find_edit);
+    apply_ctrl_rect(c.case_btn, layout.case_btn);
+    apply_ctrl_rect(c.word_btn, layout.word_btn);
+    apply_ctrl_rect(c.regex_btn, layout.regex_btn);
+    apply_ctrl_rect(c.count_label, layout.count_label);
+    apply_ctrl_rect(c.prev_btn, layout.prev_btn);
+    apply_ctrl_rect(c.next_btn, layout.next_btn);
+    apply_ctrl_rect(c.close_btn, layout.close_btn);
+    apply_ctrl_rect(c.replace_edit, layout.replace_edit);
+    apply_ctrl_rect(c.replace_btn, layout.replace_btn);
+    apply_ctrl_rect(c.replace_all_btn, layout.replace_all_btn);
+    apply_ctrl_rect(c.in_selection, layout.in_selection);
 }
 
 // MARK: Public frame-level operations
@@ -981,6 +1207,12 @@ pub fn use_selection_for_frame(frame_hwnd: HWND) {
 pub fn on_text_changed(fb: HWND) {
     let schedule = with_state(fb, |s: &mut FindBarState| {
         s.snapshot = None;
+        s.matches_key = None;
+        if let Some(c) = s.step_cancel.take() {
+            c.cancel();
+        }
+        s.step_rx = None;
+        s.step_running = false;
         if s.suppress_next_text_change {
             s.suppress_next_text_change = false;
             return false;
@@ -1053,6 +1285,13 @@ pub fn hide(fb: HWND) {
         }
         s.find_rx = None;
         s.find_running = false;
+        s.find_running_key = None;
+        if let Some(c) = s.step_cancel.take() {
+            c.cancel();
+        }
+        s.step_rx = None;
+        s.step_running = false;
+        s.matches_key = None;
         s.visible = false;
         (s.frame, s.view)
     }) else {
@@ -1112,6 +1351,20 @@ fn on_find_edit_changed(fb: HWND) {
     }
     let query = get_window_text(edit);
     SHARED.with(|s| s.borrow_mut().query = query);
+    with_state(fb, |s: &mut FindBarState| {
+        // Cancel any in-flight search for the previous query so stale results never overwrite.
+        if let Some(c) = s.find_cancel.take() {
+            c.cancel();
+        }
+        s.find_rx = None;
+        s.find_running = false;
+        s.find_running_key = None;
+        if let Some(c) = s.step_cancel.take() {
+            c.cancel();
+        }
+        s.step_rx = None;
+        s.step_running = false;
+    });
     unsafe {
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_QUERY);
         let _ = SetTimer(Some(fb), TIMER_DEBOUNCE_QUERY, QUERY_DEBOUNCE_MS, None);
@@ -1145,6 +1398,13 @@ fn on_options_changed(fb: HWND) {
         st.options.whole_word = whole_word;
         st.options.regex = regex;
         st.in_selection = in_selection;
+    });
+    with_state(fb, |s: &mut FindBarState| {
+        if let Some(c) = s.step_cancel.take() {
+            c.cancel();
+        }
+        s.step_rx = None;
+        s.step_running = false;
     });
     recompute(fb, false);
 }
@@ -1193,6 +1453,7 @@ enum RecomputePlan {
         count_label: HWND,
         alive: Arc<AtomicBool>,
         req_id: u64,
+        key: FindKey,
         regex: Arc<Regex>,
         cancel: CancelToken,
         cached_snap: Option<(TextSnapshot, u64)>,
@@ -1207,12 +1468,15 @@ pub fn recompute(fb: HWND, select: bool) {
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_TEXT);
     }
     let shared = shared_state();
+    let key = FindKey::new(shared.query.clone(), shared.options);
     let plan = with_state(fb, |s: &mut FindBarState| {
         if let Some(c) = s.find_cancel.take() {
             c.cancel();
         }
         s.find_rx = None;
         s.find_running = false;
+        s.find_running_key = None;
+        s.matches_key = None;
 
         let compiled = s.compile_for(&shared.query, shared.options);
         let Some(regex) = compiled else {
@@ -1247,6 +1511,7 @@ pub fn recompute(fb: HWND, select: bool) {
             count_label: s.controls.count_label,
             alive: Arc::clone(&s.alive),
             req_id,
+            key: key.clone(),
             regex,
             cancel,
             cached_snap: s.snapshot.clone(),
@@ -1264,6 +1529,7 @@ pub fn recompute(fb: HWND, select: bool) {
             count_label,
             alive,
             req_id,
+            key,
             regex,
             cancel,
             cached_snap,
@@ -1273,8 +1539,21 @@ pub fn recompute(fb: HWND, select: bool) {
                 v.clear_find_matches();
                 (v.doc_id, v.model.table().clone(), v.model.generation())
             }) else {
+                with_state(fb, |s: &mut FindBarState| {
+                    if s.find_req_id == req_id {
+                        s.find_running = false;
+                        s.find_cancel = None;
+                        s.find_rx = None;
+                        s.find_running_key = None;
+                    }
+                });
                 return;
             };
+            with_state(fb, |s: &mut FindBarState| {
+                if s.find_req_id == req_id {
+                    s.find_running_key = Some((gen, key.clone()));
+                }
+            });
             set_status_control(count_label, "検索中…");
             let cached = cached_snap.and_then(|(snap, g)| (g == gen).then_some(snap));
             let fb_raw = fb.0 as usize;
@@ -1296,6 +1575,7 @@ pub fn recompute(fb: HWND, select: bool) {
                     doc_id,
                     req_id,
                     generation: gen,
+                    key,
                     select,
                     result,
                 });
@@ -1330,6 +1610,7 @@ fn drain_find_result(fb: HWND) {
         s.find_running = false;
         s.find_cancel = None;
         s.find_rx = None;
+        s.find_running_key = None;
         if cancelled {
             return None;
         }
@@ -1341,11 +1622,16 @@ fn drain_find_result(fb: HWND) {
         return;
     };
 
+    // Discard results whose search query/options no longer match the current search criteria.
+    if msg.key != current_find_key() {
+        return;
+    }
+
     let current = view::with_view(view_hwnd, |v| {
         let sel = v.model.selections().last().copied().unwrap_or(Selection::caret(0));
-        (v.doc_id, v.model.generation(), sel)
+        (v.doc_id, v.model.generation(), sel, v.current_find_match.clone())
     });
-    let Some((doc_id, cur_gen, cur_sel)) = current else {
+    let Some((doc_id, cur_gen, cur_sel, cur_match)) = current else {
         return;
     };
     if doc_id != msg.doc_id || cur_gen != msg.generation {
@@ -1356,6 +1642,7 @@ fn drain_find_result(fb: HWND) {
         Err(err) => {
             let status = format_find_error(&err);
             with_state(fb, |s: &mut FindBarState| {
+                s.matches_key = None;
                 s.total = 0;
                 s.truncated = false;
                 s.count_is_error = true;
@@ -1376,7 +1663,9 @@ fn drain_find_result(fb: HWND) {
             } else {
                 None
             };
-            let current_idx = if auto_pick.is_none() && !cur_sel.is_empty() {
+            let current_idx = if auto_pick.is_none()
+                && (!cur_sel.is_empty() || cur_match.as_ref() == Some(&cur_sel.range()))
+            {
                 match_index_in_ranges(&res.ranges, &cur_sel.range())
             } else {
                 None
@@ -1389,6 +1678,11 @@ fn drain_find_result(fb: HWND) {
 
             with_state(fb, |s: &mut FindBarState| {
                 s.snapshot = Some((snap, msg.generation));
+                s.matches_key = if is_err {
+                    None
+                } else {
+                    Some((msg.generation, msg.key.clone()))
+                };
                 s.total = total;
                 s.truncated = truncated;
                 s.count_is_error = is_err;
@@ -1400,7 +1694,7 @@ fn drain_find_result(fb: HWND) {
                 }
             });
             if let Some(first) = auto_pick {
-                select_match(fb, first);
+                select_match(fb, first, msg.generation, &msg.key);
             } else {
                 set_status_control(count_label, &status);
             }
@@ -1408,15 +1702,27 @@ fn drain_find_result(fb: HWND) {
     }
 }
 
-fn select_match(fb: HWND, range: Range<usize>) {
-    let Some((view_hwnd, count_label, total)) =
-        with_state(fb, |s: &mut FindBarState| (s.view, s.controls.count_label, s.total))
+fn select_match(fb: HWND, range: Range<usize>, expected_gen: u64, expected_key: &FindKey) {
+    let Some((view_hwnd, count_label, total, matches_valid)) =
+        with_state(fb, |s: &mut FindBarState| {
+            let valid = s
+                .matches_key
+                .as_ref()
+                .is_some_and(|(g, k)| *g == expected_gen && k == expected_key);
+            (s.view, s.controls.count_label, s.total, valid)
+        })
     else {
         return;
     };
-    let idx = view::with_view(view_hwnd, |v| v.select_find_match(range)).flatten();
+    let idx = view::with_view(view_hwnd, |v| {
+        if v.model.generation() != expected_gen {
+            return None;
+        }
+        v.select_find_match(range, matches_valid)
+    })
+    .flatten();
     if let Some(i) = idx {
-        if total > 0 {
+        if matches_valid && total > 0 {
             let status = format_find_count(Some(i), total);
             with_state(fb, |s: &mut FindBarState| {
                 s.count_is_error = false;
@@ -1442,8 +1748,46 @@ fn ensure_snapshot(fb: HWND, table: &PieceTable, gen: u64) -> std::io::Result<Te
     Ok(snap)
 }
 
+/// Runs a single next/previous search step against `snap` (supporting cancellation and
+/// advancing from a zero-width match to a non-empty match at the same offset).
+fn search_step_on_snapshot(
+    regex: &Arc<Regex>,
+    snap: &TextSnapshot,
+    sel: Selection,
+    current: Option<&Range<usize>>,
+    backwards: bool,
+    cancel: Option<&CancelToken>,
+) -> std::result::Result<Option<Range<usize>>, String> {
+    let mut m = regex.matcher();
+    let hit = if backwards {
+        core_search::find_previous_cancelable(&mut m, snap, sel.range().start, true, cancel)
+    } else {
+        let sr = sel.range();
+        // When currently parked on a zero-width match (e.g. `(?=a)|a` at 0..0), check for a
+        // non-empty match at the same offset before advancing to the next character.
+        let same_offset_non_empty = if sel.is_empty() && current == Some(&sr) {
+            m.find_at(snap.as_bytes(), sr.start, Some(sr.start), true).map(|x| x.range())
+        } else {
+            None
+        };
+        if same_offset_non_empty.is_some() {
+            same_offset_non_empty
+        } else if m.last_error().is_some() {
+            None
+        } else {
+            let from = forward_search_start(snap.as_bytes(), sel, current);
+            core_search::find_next_cancelable(&mut m, snap, from, true, cancel)
+        }
+    };
+    if let Some(err) = m.last_error() {
+        return Err(err.to_string());
+    }
+    Ok(hit)
+}
+
 pub fn find_next(fb: HWND, backwards: bool) -> bool {
     let shared = shared_state();
+    let key = FindKey::new(shared.query.clone(), shared.options);
     let visible = is_visible(fb);
     if visible {
         sync_ui(fb);
@@ -1458,9 +1802,19 @@ pub fn find_next(fb: HWND, backwards: bool) -> bool {
                 s.status_text = format_find_error(e);
             }
         }
-        (s.view, s.controls.count_label, s.truncated, regex, err)
+        (
+            s.view,
+            s.controls.count_label,
+            s.truncated,
+            s.matches_key.clone(),
+            s.find_running_key.clone(),
+            regex,
+            err,
+        )
     });
-    let Some((view_hwnd, count_label, truncated, regex_opt, err_opt)) = prep else {
+    let Some((view_hwnd, count_label, truncated, matches_key, find_running_key, regex_opt, err_opt)) =
+        prep
+    else {
         return false;
     };
     let Some(regex) = regex_opt else {
@@ -1475,10 +1829,13 @@ pub fn find_next(fb: HWND, backwards: bool) -> bool {
         ime::complete_composition(view_hwnd);
     }
 
-    // Try fast O(log n) lookup in the already-collected match ranges if up-to-date.
+    // Try fast O(log n) lookup in the already-collected match ranges if both document generation
+    // AND search criteria (query + options) match.
     enum Lookup {
-        Hit(Range<usize>),
+        Hit { range: Range<usize>, gen: u64 },
+        KnownEmpty,
         Scan {
+            doc_id: u64,
             table: PieceTable,
             gen: u64,
             sel: Selection,
@@ -1488,14 +1845,21 @@ pub fn find_next(fb: HWND, backwards: bool) -> bool {
     let Some(lookup) = view::with_view(view_hwnd, |v| {
         let sel = v.model.selections().last().copied().unwrap_or(Selection::caret(0));
         let gen = v.model.generation();
-        if v.find_generation == Some(gen) && !v.find_matches.is_empty() && !truncated {
+        let cache_valid = matches_key.as_ref().is_some_and(|(g, k)| *g == gen && *k == key)
+            && v.find_generation == Some(gen)
+            && !truncated;
+        if cache_valid {
+            if v.find_matches.is_empty() {
+                return Lookup::KnownEmpty;
+            }
             if let Some(found) =
                 find_next_in_ranges(&v.find_matches, sel, v.current_find_match.as_ref(), backwards)
             {
-                return Lookup::Hit(found);
+                return Lookup::Hit { range: found, gen };
             }
         }
         Lookup::Scan {
+            doc_id: v.doc_id,
             table: v.model.table().clone(),
             gen,
             sel,
@@ -1505,9 +1869,106 @@ pub fn find_next(fb: HWND, backwards: bool) -> bool {
         return false;
     };
 
-    let found = match lookup {
-        Lookup::Hit(r) => Some(r),
-        Lookup::Scan { table, gen, sel, current } => {
+    match lookup {
+        Lookup::Hit { range, gen } => {
+            select_match(fb, range, gen, &key);
+            true
+        }
+        Lookup::KnownEmpty => {
+            let msg = format_find_count(None, 0);
+            with_state(fb, |s: &mut FindBarState| {
+                s.count_is_error = false;
+                s.status_text = msg.clone();
+            });
+            set_status_control(count_label, &msg);
+            beep();
+            false
+        }
+        Lookup::Scan { doc_id, table, gen, sel, current } => {
+            let needs_recompute = visible
+                && matches_key.as_ref().is_none_or(|(g, k)| *g != gen || *k != key)
+                && find_running_key.as_ref().is_none_or(|(g, k)| *g != gen || *k != key);
+
+            // Large documents: never materialize a snapshot or scan on the UI thread; run on a
+            // background worker and jump when the result arrives.
+            if table.len() > SYNC_FIND_THRESHOLD {
+                if needs_recompute {
+                    recompute(fb, false);
+                }
+                let spawn = with_state(fb, |s: &mut FindBarState| {
+                    if let Some(c) = s.step_cancel.take() {
+                        c.cancel();
+                    }
+                    s.step_req_id = s.step_req_id.wrapping_add(1);
+                    let req_id = s.step_req_id;
+                    let cancel = CancelToken::new();
+                    let (tx, rx) = mpsc::channel();
+                    s.step_cancel = Some(cancel.clone());
+                    s.step_rx = Some(rx);
+                    s.step_running = true;
+                    let show_searching = visible && !s.find_running;
+                    if show_searching {
+                        s.count_is_error = false;
+                        s.status_text = "検索中…".to_string();
+                    }
+                    (
+                        Arc::clone(&s.alive),
+                        req_id,
+                        cancel,
+                        s.snapshot.clone(),
+                        tx,
+                        show_searching,
+                    )
+                });
+                let Some((alive, req_id, cancel, cached_snap, tx, show_searching)) = spawn else {
+                    return false;
+                };
+                if show_searching {
+                    set_status_control(count_label, "検索中…");
+                }
+                let cached = cached_snap.and_then(|(snap, g)| (g == gen).then_some(snap));
+                let fb_raw = fb.0 as usize;
+                std::thread::spawn(move || {
+                    let result = (|| -> std::result::Result<(TextSnapshot, Option<Range<usize>>), String> {
+                        if cancel.is_cancelled() {
+                            return Err(String::new());
+                        }
+                        let snap = match cached {
+                            Some(s) => s,
+                            None => TextSnapshot::new(&table).map_err(|e| e.to_string())?,
+                        };
+                        let hit = search_step_on_snapshot(
+                            &regex,
+                            &snap,
+                            sel,
+                            current.as_ref(),
+                            backwards,
+                            Some(&cancel),
+                        )?;
+                        Ok((snap, hit))
+                    })();
+                    let _ = tx.send(FindStepMsg {
+                        doc_id,
+                        req_id,
+                        generation: gen,
+                        key,
+                        result,
+                    });
+                    if alive.load(Ordering::Acquire) {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(fb_raw as *mut c_void)),
+                                WM_APP_FINDBAR_STEP_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+                return true;
+            }
+
+            // Small documents: run synchronously for instant navigation.
             let snap = match ensure_snapshot(fb, &table, gen) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1521,39 +1982,132 @@ pub fn find_next(fb: HWND, backwards: bool) -> bool {
                     return false;
                 }
             };
-            let mut m = regex.matcher();
-            let hit = if backwards {
-                core_search::find_previous(&mut m, &snap, sel.range().start, true)
-            } else {
-                let from = forward_search_start(snap.as_bytes(), sel, current.as_ref());
-                core_search::find_next(&mut m, &snap, from, true)
+            let hit = match search_step_on_snapshot(
+                &regex,
+                &snap,
+                sel,
+                current.as_ref(),
+                backwards,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    let msg = format_find_error(&err);
+                    with_state(fb, |s: &mut FindBarState| {
+                        s.count_is_error = true;
+                        s.status_text = msg.clone();
+                    });
+                    set_status_control(count_label, &msg);
+                    beep();
+                    return false;
+                }
             };
-            if let Some(err) = m.last_error() {
-                let msg = format_find_error(err);
+            if let Some(range) = hit {
+                if needs_recompute {
+                    // Start background find_all for the new criteria before selecting so
+                    // `select_match` keeps `current_find_match` and cancels any stale debounce.
+                    recompute(fb, false);
+                }
+                select_match(fb, range, gen, &key);
+                true
+            } else {
+                if needs_recompute {
+                    unsafe {
+                        let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_QUERY);
+                    }
+                    view::with_view(view_hwnd, |v| v.clear_find_matches());
+                    with_state(fb, |s: &mut FindBarState| {
+                        if let Some(c) = s.find_cancel.take() {
+                            c.cancel();
+                        }
+                        s.find_rx = None;
+                        s.find_running = false;
+                        s.find_running_key = None;
+                        s.matches_key = Some((gen, key.clone()));
+                        s.total = 0;
+                        s.truncated = false;
+                    });
+                }
+                let msg = format_find_count(None, 0);
                 with_state(fb, |s: &mut FindBarState| {
-                    s.count_is_error = true;
+                    s.count_is_error = false;
                     s.status_text = msg.clone();
                 });
                 set_status_control(count_label, &msg);
                 beep();
-                return false;
+                false
             }
-            hit
         }
+    }
+}
+
+fn drain_step_result(fb: HWND) {
+    let popped = with_state(fb, |s: &mut FindBarState| {
+        let rx = s.step_rx.as_ref()?;
+        let mut latest = None;
+        while let Ok(msg) = rx.try_recv() {
+            latest = Some(msg);
+        }
+        let msg = latest?;
+        let cancelled = s.step_cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+        if msg.req_id != s.step_req_id {
+            return None;
+        }
+        s.step_running = false;
+        s.step_cancel = None;
+        s.step_rx = None;
+        if cancelled {
+            return None;
+        }
+        Some((s.view, s.controls.count_label, msg))
+    })
+    .flatten();
+
+    let Some((view_hwnd, count_label, msg)) = popped else {
+        return;
     };
 
-    if let Some(range) = found {
-        select_match(fb, range);
-        true
-    } else {
-        let msg = format_find_count(None, 0);
-        with_state(fb, |s: &mut FindBarState| {
-            s.count_is_error = false;
-            s.status_text = msg.clone();
-        });
-        set_status_control(count_label, &msg);
-        beep();
-        false
+    if msg.key != current_find_key() {
+        return;
+    }
+
+    let current = view::with_view(view_hwnd, |v| (v.doc_id, v.model.generation()));
+    let Some((doc_id, cur_gen)) = current else {
+        return;
+    };
+    if doc_id != msg.doc_id || cur_gen != msg.generation {
+        return;
+    }
+
+    match msg.result {
+        Err(err) => {
+            if err.is_empty() {
+                return;
+            }
+            let status = format_find_error(&err);
+            with_state(fb, |s: &mut FindBarState| {
+                s.count_is_error = true;
+                s.status_text = status.clone();
+            });
+            set_status_control(count_label, &status);
+            beep();
+        }
+        Ok((snap, Some(range))) => {
+            with_state(fb, |s: &mut FindBarState| {
+                s.snapshot = Some((snap, msg.generation));
+            });
+            select_match(fb, range, msg.generation, &msg.key);
+        }
+        Ok((snap, None)) => {
+            let status = format_find_count(None, 0);
+            with_state(fb, |s: &mut FindBarState| {
+                s.snapshot = Some((snap, msg.generation));
+                s.count_is_error = false;
+                s.status_text = status.clone();
+            });
+            set_status_control(count_label, &status);
+            beep();
+        }
     }
 }
 
@@ -1613,21 +2167,26 @@ pub fn replace_one(fb: HWND) -> bool {
     let mut replaced = false;
     let sr = sel.range();
     let mut m = regex.matcher();
-    if let Some(found) = m.find_at(snap.as_bytes(), sr.start, Some(sr.start), false) {
-        if found.range() == sr {
-            let template = ReplacementTemplate::new(&shared.replacement, shared.options.regex);
-            let bytes = template.expand(&found, snap.as_bytes(), regex.group_names());
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let empty_to_empty = sr.is_empty() && text.is_empty();
-            view::with_view(view_hwnd, |v| {
-                v.rect = None;
-                // Keep `current_find_match` only for empty->empty so `find_next` advances past it.
-                v.current_find_match = if empty_to_empty { Some(sr.clone()) } else { None };
-                let r = v.model.apply(&[TextEdit::new(sr, text)], EditKind::Other);
-                v.after_change(r.change);
-            });
+    if let Some(found) = m.find_exact(snap.as_bytes(), sr.clone()) {
+        let template = ReplacementTemplate::new(&shared.replacement, shared.options.regex);
+        let bytes = template.expand(&found, snap.as_bytes(), regex.group_names());
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let empty_to_empty = sr.is_empty() && text.is_empty();
+        let applied = view::with_view(view_hwnd, |v| {
+            if v.model.generation() != gen {
+                return false;
+            }
+            v.rect = None;
+            // Keep `current_find_match` only for empty->empty so `find_next` advances past it.
+            v.current_find_match = if empty_to_empty { Some(sr.clone()) } else { None };
+            let r = v.model.apply(&[TextEdit::new(sr, text)], EditKind::Other);
+            v.after_change(r.change);
+            true
+        }) == Some(true);
+        if applied {
             with_state(fb, |s: &mut FindBarState| {
                 s.snapshot = None;
+                s.matches_key = None;
             });
             replaced = true;
         }
@@ -1643,6 +2202,7 @@ pub fn replace_all(fb: HWND) -> bool {
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_TEXT);
     }
     let shared = shared_state();
+    let key = FindKey::new(shared.query.clone(), shared.options);
     if is_visible(fb) {
         sync_ui(fb);
     }
@@ -1653,6 +2213,12 @@ pub fn replace_all(fb: HWND) -> bool {
         }
         s.find_rx = None;
         s.find_running = false;
+        s.find_running_key = None;
+        if let Some(c) = s.step_cancel.take() {
+            c.cancel();
+        }
+        s.step_rx = None;
+        s.step_running = false;
         let regex = s.current_regex(&shared.query, shared.options);
         let err = s.regex_error.clone();
         if regex.is_none() {
@@ -1728,7 +2294,7 @@ pub fn replace_all(fb: HWND) -> bool {
     let fb_raw = fb.0 as usize;
 
     std::thread::spawn(move || {
-        let outcome = (|| -> std::result::Result<Option<(PieceTable, usize)>, String> {
+        let outcome = (|| -> std::result::Result<ReplaceAllOutcome, String> {
             let snap = match cached {
                 Some(s) => s,
                 None => TextSnapshot::new(&table).map_err(|e| e.to_string())?,
@@ -1743,10 +2309,11 @@ pub fn replace_all(fb: HWND) -> bool {
             )
             .map_err(|e| e.to_string())?;
             match res {
-                None => Ok(None),
+                None => Ok(ReplaceAllOutcome::NotFound),
+                Some(r) if !r.changed => Ok(ReplaceAllOutcome::NoChange { count: r.count }),
                 Some(r) => {
                     let new_table = PieceTable::from_buffer(Arc::new(r.buffer));
-                    Ok(Some((new_table, r.count)))
+                    Ok(ReplaceAllOutcome::Replaced { table: new_table, count: r.count })
                 }
             }
         })();
@@ -1754,6 +2321,7 @@ pub fn replace_all(fb: HWND) -> bool {
             doc_id,
             req_id,
             generation: gen,
+            key,
             caret,
             outcome,
         });
@@ -1786,11 +2354,11 @@ fn drain_replace_result(fb: HWND) {
         s.replace_running = false;
         s.replace_cancel = None;
         s.replace_rx = None;
-        Some((s.view, s.controls.count_label, s.controls.replace_all_btn, cancelled, msg))
+        Some((s.view, s.controls.count_label, s.controls.replace_all_btn, s.visible, cancelled, msg))
     })
     .flatten();
 
-    let Some((view_hwnd, count_label, rep_all_btn, cancelled, msg)) = popped else {
+    let Some((view_hwnd, count_label, rep_all_btn, visible, cancelled, msg)) = popped else {
         return;
     };
 
@@ -1801,27 +2369,53 @@ fn drain_replace_result(fb: HWND) {
         return;
     }
 
+    let cur_key = current_find_key();
+    let query_changed = cur_key != msg.key;
+
     match msg.outcome {
         Err(e) => {
-            let status = format_find_error(&e);
-            with_state(fb, |s: &mut FindBarState| {
-                s.count_is_error = true;
-                s.status_text = status.clone();
-            });
-            set_status_control(count_label, &status);
+            if !query_changed {
+                let status = format_find_error(&e);
+                with_state(fb, |s: &mut FindBarState| {
+                    s.count_is_error = true;
+                    s.status_text = status.clone();
+                });
+                set_status_control(count_label, &status);
+            }
         }
-        Ok(None) => {
-            let status = format_find_count(None, 0);
-            with_state(fb, |s: &mut FindBarState| {
-                s.count_is_error = false;
-                s.status_text = status.clone();
-            });
-            set_status_control(count_label, &status);
-            beep();
+        Ok(ReplaceAllOutcome::NotFound) => {
+            if !query_changed {
+                let status = format_find_count(None, 0);
+                with_state(fb, |s: &mut FindBarState| {
+                    s.count_is_error = false;
+                    s.status_text = status.clone();
+                });
+                set_status_control(count_label, &status);
+                beep();
+            }
         }
-        Ok(Some((new_table, count))) => {
-            // Suppress the debounced text-change recompute triggered by this replace_all so the
-            // completion summary ("N 件置換しました") stays visible.
+        Ok(ReplaceAllOutcome::NoChange { count }) => {
+            // Replacement produced byte-identical content: do not dirty the document or push an
+            // undo entry.
+            let still_valid = view::with_view(view_hwnd, |v| {
+                v.doc_id == msg.doc_id && v.model.generation() == msg.generation && v.comp.is_none()
+            }) == Some(true);
+            if !query_changed {
+                let status = if still_valid {
+                    format_replace_count(count)
+                } else {
+                    "編集されたため中止しました".to_string()
+                };
+                with_state(fb, |s: &mut FindBarState| {
+                    s.count_is_error = false;
+                    s.status_text = status.clone();
+                });
+                set_status_control(count_label, &status);
+            }
+        }
+        Ok(ReplaceAllOutcome::Replaced { table: new_table, count }) => {
+            // Suppress the debounced text-change recompute triggered by this replace_all; if the
+            // user changed the query while replace_all was running, we recompute explicitly below.
             with_state(fb, |s: &mut FindBarState| {
                 s.suppress_next_text_change = true;
             });
@@ -1834,52 +2428,78 @@ fn drain_replace_result(fb: HWND) {
                 }
                 v.rect = None;
                 v.clear_find_matches();
-                let new_caret = msg.caret.min(new_table.len());
+                let new_caret = clamp_to_char_boundary(&new_table, msg.caret);
                 let change = v.model.replace_all(new_table, vec![Selection::caret(new_caret)]);
                 v.after_change(Some(change));
                 true
             }) == Some(true);
 
             if applied {
-                unsafe {
-                    let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_QUERY);
-                    let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_TEXT);
-                }
-                let status = format_replace_count(count);
                 with_state(fb, |s: &mut FindBarState| {
-                    if let Some(c) = s.find_cancel.take() {
+                    if let Some(c) = s.step_cancel.take() {
                         c.cancel();
                     }
-                    s.find_rx = None;
-                    s.find_running = false;
+                    s.step_rx = None;
+                    s.step_running = false;
+                    s.matches_key = None;
                     s.snapshot = None;
                     s.total = 0;
                     s.truncated = false;
-                    s.count_is_error = false;
-                    s.status_text = status.clone();
                 });
-                set_status_control(count_label, &status);
+                if query_changed && visible && !cur_key.query.is_empty() {
+                    // User entered a new query while Replace All was running: re-search the
+                    // post-replace document with the new query instead of wiping its results.
+                    recompute(fb, false);
+                } else {
+                    unsafe {
+                        let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_QUERY);
+                        let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_TEXT);
+                    }
+                    let status = format_replace_count(count);
+                    with_state(fb, |s: &mut FindBarState| {
+                        // Cancel any in-flight search started for the pre-replace query.
+                        if let Some(c) = s.find_cancel.take() {
+                            c.cancel();
+                        }
+                        s.find_rx = None;
+                        s.find_running = false;
+                        s.find_running_key = None;
+                        s.count_is_error = false;
+                        s.status_text = status.clone();
+                    });
+                    set_status_control(count_label, &status);
+                }
             } else {
-                let status = "編集されたため中止しました".to_string();
                 with_state(fb, |s: &mut FindBarState| {
                     s.suppress_next_text_change = false;
-                    s.count_is_error = false;
-                    s.status_text = status.clone();
                 });
-                set_status_control(count_label, &status);
+                if !query_changed {
+                    let status = "編集されたため中止しました".to_string();
+                    with_state(fb, |s: &mut FindBarState| {
+                        s.count_is_error = false;
+                        s.status_text = status.clone();
+                    });
+                    set_status_control(count_label, &status);
+                }
             }
         }
     }
 }
 
-/// Drains completed background find/replace results (also used by selftest).
+/// Drains completed background find/step/replace results (also used by selftest).
 pub fn drain_events(fb: HWND) {
     drain_find_result(fb);
+    drain_step_result(fb);
     drain_replace_result(fb);
 }
 
 pub fn is_busy(fb: HWND) -> bool {
-    with_state(fb, |s: &mut FindBarState| s.find_running || s.replace_running) == Some(true)
+    with_state(fb, |s: &mut FindBarState| s.find_running || s.step_running || s.replace_running)
+        == Some(true)
+}
+
+pub fn is_step_busy(fb: HWND) -> bool {
+    with_state(fb, |s: &mut FindBarState| s.step_running) == Some(true)
 }
 
 pub fn status_text(fb: HWND) -> String {
@@ -1904,6 +2524,61 @@ pub fn set_find_edit_text(fb: HWND, text: &str) {
     }
 }
 
+/// Helper for selftest: exercises the Return / Shift+Return dispatch on the replace edit box.
+pub fn press_return_in_replace_edit(fb: HWND, shift: bool) -> bool {
+    let Some(replace_edit) = with_state(fb, |s: &mut FindBarState| s.controls.replace_edit) else {
+        return false;
+    };
+    handle_findbar_return(fb, replace_edit, shift)
+}
+
+/// Helper for selftest: resizes the find bar to `width_dip` (scaled by its current DPI) and
+/// returns its client width plus the client-coordinate rects of all visible row-1 and row-2
+/// controls.
+pub fn inspect_layout_at_dip(fb: HWND, width_dip: i32) -> Option<(i32, Vec<RECT>, Vec<RECT>)> {
+    let c = with_state(fb, |s: &mut FindBarState| s.controls)?;
+    let dpi = unsafe { GetDpiForWindow(fb).max(96) };
+    let width_px = scale_px(width_dip, dpi);
+    let h = height_px(fb).max(scale_px(FIND_ROW_H_DIP + 1, dpi));
+    unsafe {
+        let _ = MoveWindow(fb, 0, 0, width_px, h, true);
+    }
+    layout_bar_children(fb);
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(fb, &mut client);
+    }
+    let collect = |handles: &[HWND]| -> Vec<RECT> {
+        let mut out = Vec::new();
+        for &ctrl in handles {
+            unsafe {
+                if !IsWindowVisible(ctrl).as_bool() {
+                    continue;
+                }
+                let mut r = RECT::default();
+                let _ = GetWindowRect(ctrl, &mut r);
+                let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+                let _ = MapWindowPoints(None, Some(fb), &mut pts);
+                out.push(RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y });
+            }
+        }
+        out
+    };
+    let row1 = collect(&[
+        c.mode,
+        c.find_edit,
+        c.case_btn,
+        c.word_btn,
+        c.regex_btn,
+        c.count_label,
+        c.prev_btn,
+        c.next_btn,
+        c.close_btn,
+    ]);
+    let row2 = collect(&[c.replace_edit, c.replace_btn, c.replace_all_btn, c.in_selection]);
+    Some((client.right - client.left, row1, row2))
+}
+
 // MARK: Go To Line dialog
 
 struct GoToDialog {
@@ -1914,20 +2589,25 @@ struct GoToDialog {
     ok_btn: HWND,
     cancel_btn: HWND,
     dpi: u32,
-    font: HFONT,
+    font: OwnedFont,
     brushes: BarBrushes,
 }
 
-impl Drop for GoToDialog {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.font.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
-                self.font = HFONT::default();
-            }
-        }
-        self.brushes.destroy();
+/// Computes the Go To Line outer window size from its desired client area using
+/// `AdjustWindowRectExForDpi` so the buttons never clip regardless of titlebar/border metrics.
+fn goto_window_size(dpi: u32) -> (i32, i32) {
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let ex_style = WS_EX_DLGMODALFRAME;
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: scale_px(GOTO_CLIENT_W_DIP, dpi),
+        bottom: scale_px(GOTO_CLIENT_H_DIP, dpi),
+    };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex_style, dpi);
     }
+    ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
 }
 
 /// Opens the Go To Line popup dialog owned by `frame_hwnd`.
@@ -2014,6 +2694,31 @@ pub fn submit_goto_text(input: &str) -> bool {
     submit_goto(dlg)
 }
 
+/// Helper for selftest: verifies that the Go To dialog's OK and Cancel buttons fit completely
+/// inside its client area.
+pub fn goto_buttons_fit_client() -> Option<bool> {
+    let dlg = goto_hwnd()?;
+    let (ok_btn, cancel_btn) = with_state(dlg, |s: &mut GoToDialog| (s.ok_btn, s.cancel_btn))?;
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(dlg, &mut client);
+        for ctrl in [ok_btn, cancel_btn] {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(ctrl, &mut r);
+            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            let _ = MapWindowPoints(None, Some(dlg), &mut pts);
+            if pts[0].x < client.left
+                || pts[0].y < client.top
+                || pts[1].x > client.right
+                || pts[1].y > client.bottom
+            {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
 fn create_goto_dialog(
     owner_frame: HWND,
     owner_view: HWND,
@@ -2023,8 +2728,7 @@ fn create_goto_dialog(
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let dpi = GetDpiForWindow(owner_frame).max(96);
-        let w = scale_px(GOTO_W_DIP, dpi);
-        let h = scale_px(GOTO_H_DIP, dpi);
+        let (w, h) = goto_window_size(dpi);
         let mut owner_rc = RECT::default();
         let _ = GetWindowRect(owner_frame, &mut owner_rc);
         let x = owner_rc.left + ((owner_rc.right - owner_rc.left) - w) / 2;
@@ -2044,19 +2748,21 @@ fn create_goto_dialog(
             Some(instance.into()),
             None,
         )?;
+        let mut guard = WindowCreateGuard::new(hwnd);
 
         let colors = settings::active_colors();
         settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
         let brushes = BarBrushes::create(colors);
-        let font = make_font(
+        let font = OwnedFont(make_font(
             -scale_px(13, dpi),
             FW_NORMAL.0 as i32,
             DEFAULT_PITCH.0 | FF_DONTCARE.0,
             "Yu Gothic UI",
-        );
+        ));
+        let font_handle = font.handle();
 
         let prompt_text = go_to_line_prompt(line_count);
-        let prompt = create_ctrl(
+        let prompt = guard.push_child(create_ctrl(
             hwnd,
             instance.into(),
             "STATIC",
@@ -2064,8 +2770,8 @@ fn create_goto_dialog(
             WINDOW_STYLE(SS_LEFT_STYLE | SS_NOPREFIX_STYLE),
             WINDOW_EX_STYLE::default(),
             0,
-        )?;
-        let edit = create_ctrl(
+        )?);
+        let edit = guard.push_child(create_ctrl(
             hwnd,
             instance.into(),
             "EDIT",
@@ -2073,8 +2779,8 @@ fn create_goto_dialog(
             WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_TABSTOP,
             WS_EX_CLIENTEDGE,
             ID_GOTO_EDIT,
-        )?;
-        let ok_btn = create_ctrl(
+        )?);
+        let ok_btn = guard.push_child(create_ctrl(
             hwnd,
             instance.into(),
             "BUTTON",
@@ -2082,8 +2788,8 @@ fn create_goto_dialog(
             WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
             WINDOW_EX_STYLE::default(),
             ID_GOTO_OK,
-        )?;
-        let cancel_btn = create_ctrl(
+        )?);
+        let cancel_btn = guard.push_child(create_ctrl(
             hwnd,
             instance.into(),
             "BUTTON",
@@ -2091,7 +2797,7 @@ fn create_goto_dialog(
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
             WINDOW_EX_STYLE::default(),
             ID_GOTO_CANCEL,
-        )?;
+        )?);
 
         set_state(
             hwnd,
@@ -2107,10 +2813,11 @@ fn create_goto_dialog(
                 brushes,
             },
         );
+        let hwnd = guard.disarm();
         GOTO_HWND.with(|g| g.set(hwnd));
 
         for ctrl in [prompt, edit, ok_btn, cancel_btn] {
-            SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(font_handle.0 as usize)), Some(LPARAM(1)));
         }
         set_cue_banner(edit, &cur_line.to_string());
         layout_goto_children(hwnd);
@@ -2280,21 +2987,8 @@ pub fn handle_dialog_message(msg: &MSG) -> bool {
                     hide(fb);
                     return true;
                 }
-                if vk == VK_RETURN.0 {
-                    let is_push_btn = msg.hwnd == c.mode
-                        || msg.hwnd == c.prev_btn
-                        || msg.hwnd == c.next_btn
-                        || msg.hwnd == c.close_btn
-                        || msg.hwnd == c.replace_btn
-                        || msg.hwnd == c.replace_all_btn;
-                    if !is_push_btn {
-                        if msg.hwnd == c.replace_edit && !shift {
-                            let _ = replace_one(fb);
-                        } else {
-                            let _ = find_next(fb, shift);
-                        }
-                        return true;
-                    }
+                if vk == VK_RETURN.0 && handle_findbar_return(fb, msg.hwnd, shift) {
+                    return true;
                 }
                 if ctrl
                     && !shift
@@ -2309,6 +3003,30 @@ pub fn handle_dialog_message(msg: &MSG) -> bool {
         }
         IsDialogMessageW(fb, msg).as_bool()
     }
+}
+
+/// Dispatches Enter / Shift+Enter inside the find bar, matching Mac `FindBar.swift`:
+/// in the replace field both Enter and Shift+Enter replace the current match; in the find field
+/// Enter finds next and Shift+Enter finds previous.
+fn handle_findbar_return(fb: HWND, target: HWND, shift: bool) -> bool {
+    let Some(c) = with_state(fb, |s: &mut FindBarState| s.controls) else {
+        return false;
+    };
+    let is_push_btn = target == c.mode
+        || target == c.prev_btn
+        || target == c.next_btn
+        || target == c.close_btn
+        || target == c.replace_btn
+        || target == c.replace_all_btn;
+    if is_push_btn {
+        return false;
+    }
+    if target == c.replace_edit {
+        let _ = replace_one(fb);
+    } else {
+        let _ = find_next(fb, shift);
+    }
+    true
 }
 
 fn findbar_ancestor(hwnd: HWND) -> Option<HWND> {
@@ -2344,10 +3062,10 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     s.dpi = new_dpi;
                     s.fonts.destroy();
                     s.fonts = BarFonts::create(new_dpi);
-                    (s.controls, s.fonts)
+                    (s.controls, s.fonts.handles())
                 });
-                if let Some((c, fonts)) = update {
-                    apply_bar_fonts(c, fonts);
+                if let Some((c, font_handles)) = update {
+                    apply_bar_fonts(c, font_handles);
                     layout_bar_children(hwnd);
                 }
                 LRESULT(0)
@@ -2493,6 +3211,10 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 drain_find_result(hwnd);
                 LRESULT(0)
             }
+            WM_APP_FINDBAR_STEP_DONE => {
+                drain_step_result(hwnd);
+                LRESULT(0)
+            }
             WM_APP_FINDBAR_REPLACE_DONE => {
                 drain_replace_result(hwnd);
                 LRESULT(0)
@@ -2505,10 +3227,14 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     if let Some(c) = s.find_cancel.take() {
                         c.cancel();
                     }
+                    if let Some(c) = s.step_cancel.take() {
+                        c.cancel();
+                    }
                     if let Some(c) = s.replace_cancel.take() {
                         c.cancel();
                     }
                     s.find_rx = None;
+                    s.step_rx = None;
                     s.replace_rx = None;
                 });
                 LRESULT(0)
@@ -2532,18 +3258,17 @@ extern "system" fn goto_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             WM_DPICHANGED => {
                 let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
                 let r = &*(lparam.0 as *const RECT);
+                let (w, h) = goto_window_size(new_dpi);
                 let updated = with_state(hwnd, |s: &mut GoToDialog| {
                     s.dpi = new_dpi;
-                    if !s.font.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(s.font.0));
-                    }
-                    s.font = make_font(
+                    s.font.destroy();
+                    s.font = OwnedFont(make_font(
                         -scale_px(13, new_dpi),
                         FW_NORMAL.0 as i32,
                         DEFAULT_PITCH.0 | FF_DONTCARE.0,
                         "Yu Gothic UI",
-                    );
-                    ([s.prompt, s.edit, s.ok_btn, s.cancel_btn], s.font)
+                    ));
+                    ([s.prompt, s.edit, s.ok_btn, s.cancel_btn], s.font.handle())
                 });
                 if let Some((ctrls, font)) = updated {
                     for h in ctrls {
@@ -2555,8 +3280,8 @@ extern "system" fn goto_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     None,
                     r.left,
                     r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    w,
+                    h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 layout_goto_children(hwnd);

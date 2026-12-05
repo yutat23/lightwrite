@@ -1702,9 +1702,210 @@ fn findbar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     // Open Go To dialog via status bar Position item and submit "3:4".
     statusbar::choose(frame_hwnd, statusbar::Item::Position, 0);
     c.check("statusbar Position opens goto dialog", findbar::goto_hwnd().is_some());
+    c.eq("goto dialog buttons fit inside client rect", findbar::goto_buttons_fit_client(), Some(true));
     c.check("goto dialog submits 3:4", findbar::submit_goto_text("3:4"));
     c.check("goto dialog closed after submit", findbar::goto_hwnd().is_none());
     view::with_view(view, |v| c.eq("goto dialog 3:4 offset", v.head(), 25));
+
+    // 14. Replace All into multibyte emoji keeps caret on a valid UTF-8 char boundary (High fix).
+    view::with_view(view, |v| {
+        set_text(v, "a!");
+        v.set_caret(1, false);
+    });
+    findbar::show_for_frame(frame_hwnd, true);
+    findbar::set_shared_state("a", "😀", SearchOptions::default(), false);
+    c.check("start emoji replace_all", findbar::replace_all_for_frame(frame_hwnd));
+    c.check("emoji replace_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    findbar::hide_for_frame(frame_hwnd);
+    view::with_view(view, |v| {
+        c.eq("emoji replace_all text", text(v), "😀!".to_string());
+        c.eq("caret snapped to valid UTF-8 boundary", v.head(), 0);
+        // Typing right after Replace All must not panic on a mid-character byte offset.
+        v.insert_text("x", EditKind::Typing);
+        c.eq("typing after emoji replace_all succeeds", text(v), "x😀!".to_string());
+    });
+
+    // 15. Changing query within 120ms debounce does not jump to stale cached matches, and stale
+    // background find_all results are discarded.
+    view::with_view(view, |v| {
+        set_text(v, "cat dog cat");
+        v.set_caret(0, false);
+    });
+    findbar::show_for_frame(frame_hwnd, false);
+    findbar::set_shared_state("cat", "", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("cat cache populated", wait_findbar_done(fb, Duration::from_secs(5)));
+    findbar::set_find_edit_text(fb, "dog");
+    // Immediately press F3 before the 120ms debounce timer fires.
+    c.check("find_next immediately after edit finds new query", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("selected dog not stale cat", sel(v), vec![(4, 7)]));
+    c.check("recompute for new query completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| c.eq("cached matches updated to dog", v.find_matches.len(), 1));
+    c.eq("count updated to 1 / 1", findbar::status_text(fb), "1 / 1".to_string());
+
+    // Stale background find_all for "cat" discarded if shared query changes before drain.
+    findbar::set_shared_state("cat", "", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    findbar::set_shared_state("dog", "", SearchOptions::default(), false);
+    c.check("stale background find_all drains cleanly", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| c.check("stale cat matches were not committed", v.find_matches.is_empty()));
+
+    // 16. New query typed while Replace All is in flight is re-searched against the new text.
+    view::with_view(view, |v| {
+        set_text(v, "aaa bbb aaa");
+        v.set_caret(0, false);
+    });
+    findbar::show_for_frame(frame_hwnd, true);
+    findbar::set_shared_state("aaa", "ccc", SearchOptions::default(), false);
+    c.check("start replace_all with concurrent query change", findbar::replace_all_for_frame(frame_hwnd));
+    // Change the find box before pumping/draining the replace_all completion.
+    findbar::set_find_edit_text(fb, "ccc");
+    c.check("replace_all + recompute completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq("replace_all applied text", text(v), "ccc bbb ccc".to_string());
+        c.eq("new query matches highlighted after replace_all", v.find_matches.len(), 2);
+    });
+    c.eq("new query count shown after replace_all", findbar::status_text(fb), "2 件".to_string());
+
+    // 17. Single replace on a non-empty match shadowed by a zero-width alternative (`(?=a)|a`).
+    view::with_view(view, |v| {
+        set_text(v, "a");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state("(?=a)|(a)", "[$1]", opts_regex, false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("zero-width+normal find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| c.eq("zero-width + normal gives 2 matches", v.find_matches.len(), 2));
+    c.check("step 1 selects zero-width 0..0", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("step 1 range", sel(v), vec![(0, 0)]));
+    c.check("step 2 selects non-empty 0..1", findbar::find_next_for_frame(frame_hwnd, false));
+    view::with_view(view, |v| c.eq("step 2 range", sel(v), vec![(0, 1)]));
+    c.check("replace_one replaces non-empty 0..1", findbar::replace_one_for_frame(frame_hwnd));
+    view::with_view(view, |v| c.eq("text after zero-width shadowed replace_one", text(v), "[a]".to_string()));
+
+    // 18. Large document (> 256 KiB, multi-piece): find_next and find_previous run asynchronously.
+    findbar::hide_for_frame(frame_hwnd);
+    let large_needle_pos = view::with_view(view, |v| {
+        let mut s = "x".repeat(300_000);
+        s.push_str("LARGE_TARGET");
+        set_text(v, &s);
+        // Make the PieceTable multi-piece by inserting at the start.
+        v.set_caret(0, false);
+        v.insert_text("HEAD_", EditKind::Other);
+        v.set_caret(0, false);
+        300_005usize
+    })
+    .unwrap_or(0);
+    findbar::set_shared_state("LARGE_TARGET", "", SearchOptions::default(), false);
+    c.check("large doc async find_next starts", findbar::find_next_for_frame(frame_hwnd, false));
+    c.check("large doc find_next runs asynchronously", findbar::is_step_busy(fb));
+    c.check("large doc async find_next completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq(
+            "large doc async find_next selected target",
+            sel(v),
+            vec![(large_needle_pos, large_needle_pos + "LARGE_TARGET".len())],
+        );
+    });
+    findbar::set_shared_state("HEAD_", "", SearchOptions::default(), false);
+    c.check("large doc async find_prev starts", findbar::find_next_for_frame(frame_hwnd, true));
+    c.check("large doc async find_prev completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq("large doc async find_prev selected HEAD_", sel(v), vec![(0, 5)]);
+    });
+
+    // 19. Long wrapped line with many matches renders cleanly and quickly.
+    view::with_view(view, |v| {
+        set_text(v, &"ab".repeat(50_000));
+        v.set_caret(0, false);
+        v.set_wrap(true);
+    });
+    findbar::show_for_frame(frame_hwnd, false);
+    findbar::set_shared_state("a", "", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("dense single-line find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq("dense line match count", v.find_matches.len(), 50_000);
+        let t0 = Instant::now();
+        let ok = v.render().is_ok();
+        let elapsed_ms = t0.elapsed().as_millis();
+        c.check("render dense wrapped line succeeds", ok);
+        c.check(&format!("render dense wrapped line fast ({elapsed_ms} ms)"), elapsed_ms < 500);
+        v.set_wrap(false);
+    });
+
+    // 20. Narrow window (320 DIP) find/replace bar layout has no overlapping or out-of-bounds controls.
+    findbar::show_for_frame(frame_hwnd, true);
+    if let Some((cw, row1, row2)) = findbar::inspect_layout_at_dip(fb, 320) {
+        c.check("narrow bar row1 has visible controls", row1.len() >= 4);
+        c.check("narrow bar row2 has visible controls", row2.len() >= 2);
+        let r1_ok = row1.iter().all(|r| r.left >= 0 && r.right > r.left && r.right <= cw)
+            && row1.windows(2).all(|p| p[0].right <= p[1].left);
+        let r2_ok = row2.iter().all(|r| r.left >= 0 && r.right > r.left && r.right <= cw)
+            && row2.windows(2).all(|p| p[0].right <= p[1].left);
+        c.check("narrow bar row1 no overlap or overflow at 320 DIP", r1_ok);
+        c.check("narrow bar row2 no overlap or overflow at 320 DIP", r2_ok);
+    } else {
+        c.check("inspect_layout_at_dip returned layout", false);
+    }
+    frame::relayout(frame_hwnd);
+
+    // 21. No-op Replace All (`(?=a)` -> `""`) does not mark document dirty or add an undo entry.
+    view::with_view(view, |v| {
+        let change = v.model.reset(PieceTable::from_string("a"));
+        v.after_change(Some(change));
+        let sid = v.model.state_id();
+        v.doc.mark_saved(sid);
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state("(?=a)", "", opts_regex, false);
+    c.check("start no-op replace_all", findbar::replace_all_for_frame(frame_hwnd));
+    c.check("no-op replace_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq("no-op replace_all preserves text", text(v), "a".to_string());
+        c.check("no-op replace_all stays clean (not dirty)", !v.is_dirty());
+        c.check("no-op replace_all adds no undo step", !v.model.can_undo());
+    });
+
+    // 22. Shift+Enter in replace field replaces one match (matching Mac FindBar.swift).
+    view::with_view(view, |v| {
+        set_text(v, "cat dog cat");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state("cat", "fox", SearchOptions::default(), false);
+    findbar::sync_from_shared_and_recompute(fb, false);
+    c.check("shift-enter find_all completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    c.check("select first cat for shift-enter", findbar::find_next_for_frame(frame_hwnd, false));
+    c.check("shift-enter in replace box handled", findbar::press_return_in_replace_edit(fb, true));
+    view::with_view(view, |v| {
+        c.eq("shift-enter in replace box replaced match", text(v), "fox dog cat".to_string());
+        c.eq("shift-enter advanced to next match", sel(v), vec![(8, 11)]);
+    });
+
+    // 23. Search menu Command::ReplaceAll works even when the find bar is hidden.
+    findbar::hide_for_frame(frame_hwnd);
+    c.eq(
+        "Command::ReplaceAll registered in command table",
+        Command::from_id(Command::ReplaceAll as u16),
+        Some(Command::ReplaceAll),
+    );
+    view::with_view(view, |v| {
+        set_text(v, "red blue red");
+        v.set_caret(0, false);
+    });
+    findbar::set_shared_state("red", "green", SearchOptions::default(), false);
+    unsafe {
+        let _ = SendMessageW(
+            frame_hwnd,
+            WM_COMMAND,
+            Some(WPARAM(Command::ReplaceAll as usize)),
+            Some(LPARAM(0)),
+        );
+    }
+    c.check("menu ReplaceAll completes", wait_findbar_done(fb, Duration::from_secs(5)));
+    view::with_view(view, |v| {
+        c.eq("menu ReplaceAll updated text", text(v), "green blue green".to_string());
+    });
 
     // Reset shared state cleanly.
     findbar::set_shared_state("", "", SearchOptions::default(), false);
