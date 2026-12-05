@@ -414,3 +414,17 @@ fn recent_files_dedup_cap_and_json_round_trip() {
     assert!(r.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn settings_clamp_tab_width_and_keep_unknown_keys() {
+    let json = r#"{"tabWidth": 18446744073709551615, "futureKey": {"a": 1},
+        "languageOverrides": {"Rust": {"tabWidth": 0}}}"#;
+    let s = AppSettings::decode_merging_str(json).expect("decodes");
+    assert_eq!(s.tab_width_for(None), 16);
+    assert_eq!(s.tab_width_for(Some("Rust")), 1);
+    assert_eq!(s.unknown.get("futureKey"), Some(&serde_json::json!({"a": 1})));
+    let out = s.to_json_pretty().unwrap();
+    let again = AppSettings::decode_merging_str(&out).expect("round trip");
+    assert_eq!(again, s);
+    assert!(out.contains("futureKey"));
+}

@@ -698,11 +698,22 @@ fn watch_dir_loop(
         FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
 
     unsafe {
-        let Ok(change) = FindFirstChangeNotificationW(PCWSTR(dir_w.as_ptr()), false, flags) else {
+        // The whole tree: settings.json, and the themes and syntaxes folders.
+        let Ok(change) = FindFirstChangeNotificationW(PCWSTR(dir_w.as_ptr()), true, flags) else {
             log(&format!("settings watcher: FindFirstChangeNotificationW failed for {}", dir.display()));
             return;
         };
         let handles = [stop_event, HANDLE(change.0)];
+        let post = || {
+            if !notify_pending.swap(true, Ordering::AcqRel)
+                && PostMessageW(Some(target_hwnd), WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0)).is_err()
+            {
+                // Not delivered: the next change must try again.
+                notify_pending.store(false, Ordering::Release);
+            }
+        };
+        // A change saved between the first read and the start of watching.
+        post();
         loop {
             let wait = WaitForMultipleObjects(&handles, false, INFINITE);
             if wait == WAIT_OBJECT_0 {
@@ -716,20 +727,17 @@ fn watch_dir_loop(
                 if WaitForSingleObject(stop_event, 40) == WAIT_OBJECT_0 {
                     break;
                 }
-                while WaitForSingleObject(HANDLE(change.0), 0) == WAIT_OBJECT_0 {
-                    if FindNextChangeNotification(change).is_err() {
+                // A steady stream of writes is cut off after a while (and the stop is checked).
+                for _ in 0..50 {
+                    if WaitForSingleObject(HANDLE(change.0), 0) != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if FindNextChangeNotification(change).is_err() || WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0 {
                         let _ = FindCloseChangeNotification(change);
                         return;
                     }
                 }
-                if !notify_pending.swap(true, Ordering::AcqRel) {
-                    let _ = PostMessageW(
-                        Some(target_hwnd),
-                        WM_APP_SETTINGS_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                post();
             } else {
                 break;
             }
@@ -753,6 +761,9 @@ extern "system" fn watch_wndproc(
                     }
                 });
                 let _ = KillTimer(Some(hwnd), TIMER_RELOAD_RETRY);
+                if !app::is_shutting_down() {
+                    settings::reload_user_dirs_if_changed();
+                }
                 if !app::is_shutting_down()
                     && settings::reload_from_disk() == ReloadResult::InvalidOrUnreadable
                 {
@@ -816,6 +827,15 @@ fn is_japanese_font_hint(name: &str) -> bool {
         || name.contains("明朝")
         || name.contains("メイリオ")
         || name.contains("等幅")
+}
+
+thread_local! {
+    static FONT_LISTS: std::cell::OnceCell<(Vec<String>, Vec<String>)> = const { std::cell::OnceCell::new() };
+}
+
+/// The font lists, enumerated once per run (checking every family takes a while).
+fn font_lists() -> (Vec<String>, Vec<String>) {
+    FONT_LISTS.with(|f| f.get_or_init(enumerate_fonts).clone())
 }
 
 /// Enumerates `(monospace_families, japanese_families)` from DirectWrite's system font collection.
@@ -893,8 +913,16 @@ fn create_prefs_window() -> Result<HWND> {
         let font = create_ui_font(dpi);
         settings::apply_titlebar_dark_mode(hwnd, settings::is_dark());
 
-        let controls = create_children(hwnd, instance.into())?;
-        let (mono_found, jp_found) = enumerate_fonts();
+        let controls = match create_children(hwnd, instance.into()) {
+            Ok(c) => c,
+            Err(e) => {
+                // The children made so far go with their parent.
+                let _ = DestroyWindow(hwnd);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                return Err(e);
+            }
+        };
+        let (mono_found, jp_found) = font_lists();
         let mut mono_fonts = Vec::with_capacity(mono_found.len() + 1);
         mono_fonts.push(String::new());
         mono_fonts.extend(mono_found);
@@ -1886,8 +1914,14 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
     if code == EN_CHANGE as u16 || code == EN_KILLFOCUS as u16 {
         let commit_clamp = code == EN_KILLFOCUS as u16;
         match id {
+            // The box shows whole sizes: a fractional size (from the Mac or the file) is kept
+            // until a different size is entered.
             ID_FONT_SIZE_EDIT => apply_numeric_edit(c.font_size_edit, c.font_size_ud, 8, 48, commit_clamp, |v| {
-                settings::update(|s| s.font_size = v as f64);
+                settings::update(|s| {
+                    if s.font_size.round() as i32 != v {
+                        s.font_size = v as f64;
+                    }
+                });
             }),
             ID_TAB_WIDTH_EDIT => apply_numeric_edit(c.tab_width_edit, c.tab_width_ud, 1, 16, commit_clamp, |v| {
                 settings::update(|s| s.tab_width = v as usize);

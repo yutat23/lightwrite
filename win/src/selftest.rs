@@ -2454,6 +2454,59 @@ fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             c.eq("broken json keeps view tab width", v.tab_width, 6);
             c.eq("broken json keeps view font size", v.font_size, 20.0);
         });
+
+        // A change saved outside that the watcher has not delivered yet survives a change made
+        // here, and keys this version does not know are kept.
+        let mut outside = settings::current();
+        outside.tab_width = 7;
+        let json = outside.to_json_pretty().unwrap().replacen('{', "{\n  \"futureKey\": true,", 1);
+        let _ = fs::write(&path, json);
+        settings::update(|s| s.show_line_numbers = !s.show_line_numbers);
+        c.eq("outside change taken before saving", settings::current().tab_width, 7);
+        let on_disk = fs::read_to_string(&path).unwrap_or_default();
+        c.check("outside change kept on disk", on_disk.contains("\"tabWidth\": 7"));
+        c.check("unknown key kept on disk", on_disk.contains("futureKey"));
+        settings::update(|s| s.unknown.clear());
+
+        // A fractional font size is kept when the box only commits the size it shows.
+        settings::update(|s| s.font_size = 12.5);
+        c.check("prefs font size box commits 13", prefs::set_edit_value(dlg, prefs::ID_FONT_SIZE_EDIT, "13"));
+        c.eq("fractional font size kept", settings::current().font_size, 12.5);
+        settings::update(|s| s.font_size = 13.0);
+
+        // A tab width out of range in the file is held to 1-16.
+        settings::update(|s| {
+            s.language_overrides.insert("Rust".into(), LanguageOverride { tab_width: Some(usize::MAX), soft_tabs: Some(true), wrap_lines: None });
+        });
+        view::with_view(view, |v| {
+            v.set_language(Some("Rust".into()));
+            c.eq("huge tab width held to 16", v.tab_width, 16);
+            v.set_language(None);
+        });
+        settings::update(|s| {
+            s.language_overrides.remove("Rust");
+        });
+    }
+
+    // A theme saved into the themes folder is picked up by the watcher.
+    if let Some(tdir) = settings::themes_dir() {
+        let mut watched = Theme::default_light().clone();
+        watched.name = "Watched Theme".to_string();
+        let _ = fs::write(tdir.join("Watched.json"), watched.to_json_pretty().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let found = || settings::themes().iter().any(|t| t.name == "Watched Theme");
+        while !found() && Instant::now() < deadline {
+            pump_messages_once();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        c.check("watcher loads a new theme", found());
+        let _ = fs::remove_file(tdir.join("Watched.json"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while found() && Instant::now() < deadline {
+            pump_messages_once();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        c.check("watcher drops a removed theme", !found());
     }
 
     // 4. User themes: sample theme, custom theme, same-name override, broken JSON ignored.

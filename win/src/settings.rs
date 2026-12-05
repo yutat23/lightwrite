@@ -87,6 +87,8 @@ thread_local! {
     static THEMES: RefCell<Vec<Theme>> = RefCell::new(Theme::builtins().to_vec());
     static LAST_WRITTEN: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static SYSTEM_DARK: RefCell<bool> = const { RefCell::new(false) };
+    static THEMES_STAMP: RefCell<DirStamp> = const { RefCell::new(Vec::new()) };
+    static SYNTAXES_STAMP: RefCell<DirStamp> = const { RefCell::new(Vec::new()) };
 }
 
 /// `%APPDATA%\LightWrite` directory (or `None` if `APPDATA` is unset).
@@ -152,7 +154,40 @@ pub fn init() {
     }
     load_user_themes();
     load_user_syntaxes();
+    THEMES_STAMP.with(|st| *st.borrow_mut() = themes_dir().map(|d| dir_stamp(&d)).unwrap_or_default());
+    SYNTAXES_STAMP.with(|st| *st.borrow_mut() = syntaxes_dir().map(|d| dir_stamp(&d)).unwrap_or_default());
     refresh_system_dark();
+}
+
+/// Name, size and modification time of each file in `dir`, sorted: changes when a file is
+/// added, removed or rewritten.
+type DirStamp = Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>;
+
+fn dir_stamp(dir: &std::path::Path) -> DirStamp {
+    let mut v: DirStamp = fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .map(|e| {
+                    let m = e.metadata().ok();
+                    (e.file_name(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Reloads the user themes and syntax definitions whose folder changed (the watcher's call).
+pub fn reload_user_dirs_if_changed() {
+    let themes = themes_dir().map(|d| dir_stamp(&d)).unwrap_or_default();
+    let syntaxes = syntaxes_dir().map(|d| dir_stamp(&d)).unwrap_or_default();
+    if THEMES_STAMP.with(|st| *st.borrow() != themes) {
+        reload_user_themes();
+    }
+    if SYNTAXES_STAMP.with(|st| *st.borrow() != syntaxes) {
+        reload_user_syntaxes();
+    }
 }
 
 pub fn current() -> AppSettings {
@@ -167,25 +202,45 @@ pub fn previous() -> AppSettings {
 /// Changes the settings, writes `settings.json` and applies them to every window (as the Mac
 /// app's `SettingsStore.update`). False if nothing changed.
 pub fn update(change: impl FnOnce(&mut AppSettings)) -> bool {
+    let before = current();
+    // A change saved by another editor that the watcher has not delivered yet: take it first,
+    // so that writing the whole file does not undo it.
+    absorb_external();
     let changed = CURRENT.with(|c| {
-        let old = c.borrow().clone();
-        let mut s = old.clone();
+        let base = c.borrow().clone();
+        let mut s = base.clone();
         change(&mut s);
-        let changed = s != old;
+        let changed = s != base;
         if changed {
-            PREVIOUS.with(|p| *p.borrow_mut() = old);
             *c.borrow_mut() = s;
         }
         changed
     });
-    if !changed {
+    if changed {
+        if let Err(e) = save() {
+            crate::util::log(&format!("settings: cannot save: {e}"));
+        }
+    }
+    if current() == before {
         return false;
     }
-    if let Err(e) = save() {
-        crate::util::log(&format!("settings: cannot save: {e}"));
-    }
+    PREVIOUS.with(|p| *p.borrow_mut() = before);
     crate::app::settings_changed();
-    true
+    changed
+}
+
+/// Takes `settings.json` as it is on disk if it differs from what was last read or written and
+/// is valid (without applying it to the windows).
+fn absorb_external() {
+    let Some(bytes) = settings_path().and_then(|p| fs::read(p).ok()) else { return };
+    if LAST_WRITTEN.with(|w| w.borrow().as_deref() == Some(bytes.as_slice())) {
+        return;
+    }
+    let defaults = AppSettings::default_for(Platform::Windows);
+    if let Some(loaded) = AppSettings::decode_merging_with_defaults(&bytes, &defaults) {
+        CURRENT.with(|c| *c.borrow_mut() = loaded);
+        LAST_WRITTEN.with(|w| *w.borrow_mut() = Some(bytes));
+    }
 }
 
 /// Ensures `settings.json` exists on disk (writing current settings if missing) and returns its path.
@@ -273,6 +328,7 @@ pub fn load_user_themes() {
 /// Reloads user themes from disk and applies them to all windows.
 pub fn reload_user_themes() {
     load_user_themes();
+    THEMES_STAMP.with(|st| *st.borrow_mut() = themes_dir().map(|d| dir_stamp(&d)).unwrap_or_default());
     let cur = current();
     PREVIOUS.with(|p| *p.borrow_mut() = cur);
     crate::app::settings_changed();
@@ -301,6 +357,7 @@ pub fn load_user_syntaxes() {
 /// Reloads user syntax definitions from disk and refreshes all windows.
 pub fn reload_user_syntaxes() {
     load_user_syntaxes();
+    SYNTAXES_STAMP.with(|st| *st.borrow_mut() = syntaxes_dir().map(|d| dir_stamp(&d)).unwrap_or_default());
     let cur = current();
     PREVIOUS.with(|p| *p.borrow_mut() = cur);
     crate::app::settings_changed();

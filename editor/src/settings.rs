@@ -218,6 +218,10 @@ pub struct AppSettings {
     pub show_minimap: bool,
     pub show_ruler: bool,
     pub language_overrides: BTreeMap<String, LanguageOverride>,
+    /// Keys this version does not know (from a newer version or the other platform's app),
+    /// kept so that saving does not drop them.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AppSettings {
@@ -300,6 +304,7 @@ impl AppSettings {
             show_minimap: false,
             show_ruler: true,
             language_overrides,
+            unknown: BTreeMap::new(),
         }
     }
 
@@ -352,11 +357,13 @@ impl AppSettings {
         serde_json::to_string_pretty(&value)
     }
 
-    /// Effective tab width for `language` (falling back to `self.tab_width`).
+    /// Effective tab width for `language` (falling back to `self.tab_width`), within the range
+    /// the settings window offers (1–16): the file may hold anything.
     pub fn tab_width_for(&self, language: Option<&str>) -> usize {
         language
             .and_then(|l| self.language_overrides.get(l)?.tab_width)
             .unwrap_or(self.tab_width)
+            .clamp(1, 16)
     }
 
     /// Effective soft-tabs setting for `language`.
