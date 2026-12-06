@@ -840,6 +840,8 @@ type Noted = std::rc::Rc<std::cell::RefCell<Option<(PathBuf, Option<DiskStamp>)>
 
 #[implement(IFileDialogEvents, IFileDialogControlEvents)]
 struct SaveDialogEvents {
+    /// The window being saved (another window having the file open refuses it).
+    frame: HWND,
     noted: Noted,
 }
 
@@ -868,15 +870,25 @@ impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
     }
     fn OnOverwrite(
         &self,
-        _pfd: Ref<IFileDialog>,
+        pfd: Ref<IFileDialog>,
         psi: Ref<IShellItem>,
     ) -> Result<FDE_OVERWRITE_RESPONSE> {
+        let Some(path) = (unsafe { shell_item_path(psi.ok()?) }) else { return Ok(FDEOR_DEFAULT) };
+        // Open in another window: refused before asking about overwriting (the dialog stays open
+        // for another name).
+        if open_elsewhere(self.frame, &path) {
+            let owner = pfd
+                .ok()
+                .and_then(|d| d.cast::<windows::Win32::System::Ole::IOleWindow>())
+                .and_then(|w| unsafe { w.GetWindow() })
+                .unwrap_or(self.frame);
+            show_error(owner, &open_elsewhere_message(&path));
+            return Ok(FDEOR_REFUSE);
+        }
         // Before the dialog asks: a change made while the question is up is then noticed when
         // saving (`save_interactive`).
-        if let Some(path) = unsafe { shell_item_path(psi.ok()?) } {
-            let stamp = disk_stamp(&path);
-            *self.noted.borrow_mut() = Some((path, stamp));
-        }
+        let stamp = disk_stamp(&path);
+        *self.noted.borrow_mut() = Some((path, stamp));
         Ok(FDEOR_DEFAULT)
     }
 }
@@ -983,7 +995,7 @@ fn run_save_as_dialog(
         )?;
 
         let noted: Noted = Default::default();
-        let events: IFileDialogEvents = SaveDialogEvents { noted: noted.clone() }.into();
+        let events: IFileDialogEvents = SaveDialogEvents { frame: owner, noted: noted.clone() }.into();
         let cookie = dialog.Advise(&events)?;
         let show_res = dialog.Show(Some(owner));
         let _ = dialog.Unadvise(cookie);
@@ -1010,10 +1022,11 @@ fn run_save_as_dialog(
             && cust.GetCheckButtonState(ID_CHECK_BOM).map(|b| b.as_bool()).unwrap_or(false);
 
         // The file as the dialog asked about it; one it did not ask about was not there when the
-        // name was chosen (as far as the dialog knew), so it is noted now.
+        // name was chosen (so one that is there by the time it is saved was made since, and is
+        // asked about).
         let stamp = match noted.borrow_mut().take() {
             Some((asked, stamp)) if asked == path => stamp,
-            _ => disk_stamp(&path),
+            _ => None,
         };
         Ok(Some(SaveAsChoice {
             path,
@@ -1093,9 +1106,13 @@ fn refuse_open_elsewhere(frame_hwnd: HWND, path: &Path) -> bool {
     if !open_elsewhere(frame_hwnd, path) {
         return false;
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    show_error(frame_hwnd, &format!("「{name}」はほかのウィンドウで開いているため、この名前では保存できません。"));
+    show_error(frame_hwnd, &open_elsewhere_message(path));
     true
+}
+
+fn open_elsewhere_message(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("「{name}」はほかのウィンドウで開いているため、この名前では保存できません。")
 }
 
 /// Whether `path` is open (or loading) in a window other than `frame_hwnd`.
