@@ -914,7 +914,9 @@ fn run_save_as_dialog(
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
         let opts = dialog.GetOptions()?;
-        dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)?;
+        // No overwrite prompt here: `save_interactive` asks itself, after noting the file as it is
+        // (a change made while the question is up is then noticed).
+        dialog.SetOptions((opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST) & !FOS_OVERWRITEPROMPT)?;
         let specs = [
             COMDLG_FILTERSPEC { pszName: w!("テキストファイル (*.txt)"), pszSpec: w!("*.txt") },
             COMDLG_FILTERSPEC { pszName: w!("すべてのファイル (*.*)"), pszSpec: w!("*.*") },
@@ -1119,7 +1121,21 @@ fn save_interactive(
     // none); otherwise, as the window read or wrote it (`None`: no record, nothing to compare).
     // It is looked at again right before writing, since a question may be up for a while.
     let mut expected = if new_name { Some(disk_stamp(path)) } else { view::with_view(view_hwnd, |v| v.disk_stamp).flatten().map(Some) };
+    // Save As onto a file that is there: asked here rather than by the save dialog, after the file
+    // was noted above.
+    if let Some(Some(_)) = expected.filter(|_| new_name) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let question = format!("「{name}」は既にあります。上書きしますか？");
+        if !dialog::confirm(frame_hwnd, &question, "", "上書き(&O)") || !unchanged() {
+            return false;
+        }
+    }
+    // Every time, before the change is looked at: Save As onto a file that got opened in another
+    // window meanwhile is refused.
     let mut disk_agreed = || loop {
+        if new_name && refuse_open_elsewhere(frame_hwnd, path) {
+            return false;
+        }
         let Some(was) = expected else { return true };
         // A file that is gone is made again.
         let Some(now) = disk_stamp(path) else { return true };
@@ -1146,10 +1162,11 @@ fn save_interactive(
             return false;
         }
         options.allow_lossy = true;
-        // The file may have been opened elsewhere, or changed, while the question was up.
-        if (new_name && refuse_open_elsewhere(frame_hwnd, path)) || !disk_agreed() {
-            return false;
-        }
+    }
+    // Right before writing: the file may have been opened elsewhere, or changed, while a question
+    // was up (and again after each question `disk_agreed` asks).
+    if !disk_agreed() {
+        return false;
     }
     match save_view_to_path(view_hwnd, path, options) {
         Ok(()) => {
