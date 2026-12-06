@@ -90,6 +90,8 @@ pub struct View {
     pub(crate) drop_caret: Option<usize>,
     pub model: TextModel,
     pub path: Option<PathBuf>,
+    /// The file at `path` when it was last read or written (`file::changed_on_disk`).
+    pub(crate) disk_stamp: Option<crate::file::DiskStamp>,
     pub doc: DocumentState,
     pub(crate) tab_width: usize,
     pub(crate) soft_tabs: bool,
@@ -551,6 +553,7 @@ impl View {
             drop_caret: None,
             model,
             path: None,
+            disk_stamp: None,
             doc,
             tab_width,
             soft_tabs,

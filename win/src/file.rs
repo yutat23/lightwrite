@@ -86,7 +86,31 @@ struct LoadResult {
     req_id: u64,
     base_state_id: u64,
     path: PathBuf,
+    /// The file on disk before it was read ([`disk_stamp`]).
+    stamp: Option<DiskStamp>,
     result: std::result::Result<LoadedDocument, String>,
+}
+
+/// What a file on disk looked like when the window last read or wrote it: its last write time and
+/// size. Saving compares it with the file now, so a change made since (by another program, or
+/// through another name for the same file, such as a link) is not overwritten without a word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DiskStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+/// The file at `path` now (`None`: it is not there, or cannot be read).
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let m = fs::metadata(path).ok()?;
+    Some(DiskStamp { modified: m.modified().ok(), len: m.len() })
+}
+
+/// Whether the window's file changed on disk since the window read or wrote it. A file that is
+/// gone is not "changed" (saving makes it again), and neither is one the window has no record of.
+pub fn changed_on_disk(view_hwnd: HWND, path: &Path) -> bool {
+    let Some(Some(was)) = view::with_view(view_hwnd, |v| v.disk_stamp) else { return false };
+    disk_stamp(path).is_some_and(|now| now != was)
 }
 
 type LoadChannel = (Mutex<Sender<LoadResult>>, Mutex<Receiver<LoadResult>>);
@@ -627,7 +651,7 @@ pub fn enqueue_load_result_for_test(
     path: PathBuf,
     result: std::result::Result<LoadedDocument, String>,
 ) -> bool {
-    enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, result })
+    enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, stamp: None, result })
 }
 
 /// Starts loading `path` on a background thread; when done, pushes the result to the channel
@@ -647,9 +671,11 @@ pub fn start_async_load(frame_hwnd: HWND, path: PathBuf, forced_encoding: Option
         }
     }
     std::thread::spawn(move || {
+        // Before reading: a change made while it reads counts as a change since.
+        let stamp = disk_stamp(&path);
         let result = load_path_blocking(&path, forced_encoding);
         if alive.load(Ordering::Acquire) {
-            let _ = enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, result });
+            let _ = enqueue_load_result(LoadResult { doc_id, req_id, base_state_id, path, stamp, result });
         }
         // After the result is queued, so the timer outlives it.
         LOADS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
@@ -691,6 +717,7 @@ pub fn drain_load_results() {
         match item.result {
             Ok(loaded) => {
                 let warning = view::apply_loaded_doc(view_hwnd, item.path.clone(), loaded);
+                view::with_view(view_hwnd, |v| v.disk_stamp = item.stamp);
                 record_recent(&item.path);
                 if let Some(msg) = warning {
                     frame::flash_status(frame_hwnd, &msg);
@@ -716,8 +743,11 @@ pub fn load_view_sync(
     forced_encoding: Option<TextEncoding>,
 ) -> std::result::Result<Option<String>, String> {
     let abs = resolve_absolute_path(path);
+    let stamp = disk_stamp(&abs);
     let loaded = load_path_blocking(&abs, forced_encoding)?;
-    Ok(view::apply_loaded_doc(view_hwnd, abs, loaded))
+    let warning = view::apply_loaded_doc(view_hwnd, abs, loaded);
+    view::with_view(view_hwnd, |v| v.disk_stamp = stamp);
+    Ok(warning)
 }
 
 /// Synchronous revert helper for selftest (no dialogs), using the last confirmed on-disk encoding.
@@ -1084,6 +1114,15 @@ fn save_interactive(
     if !unchanged() || (new_name && refuse_open_elsewhere(frame_hwnd, path)) {
         return false;
     }
+    // Saving over the file it came from: not over a change made since without asking.
+    if !new_name && changed_on_disk(view_hwnd, path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let question = format!("「{name}」は、開いた後にほかで変更されています。上書きしますか？");
+        let detail = "上書きすると、ほかで加えられた変更は失われます。";
+        if !dialog::confirm(frame_hwnd, &question, detail, "上書きして保存(&O)") || !unchanged() {
+            return false;
+        }
+    }
     let Some((table, _state_id)) = view::snapshot_for_save(view_hwnd) else { return false };
     let bad = DocumentState::unencodable_count(&table, options.encoding);
     if bad > 0 {
@@ -1124,6 +1163,7 @@ pub fn save_view_to_path(
     };
     let abs = resolve_absolute_path(path);
     save_file(&table, &abs, &options)?;
+    let stamp = disk_stamp(&abs);
     let filename = abs.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let detected_lang = DocumentState::detect_language(&table, filename, language_registry());
     view::mark_saved(
@@ -1135,6 +1175,7 @@ pub fn save_view_to_path(
         state_id,
         detected_lang,
     );
+    view::with_view(view_hwnd, |v| v.disk_stamp = stamp);
     Ok(())
 }
 

@@ -1295,6 +1295,21 @@ fn file_review_fix_checks(_frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         frame::force_close(f3a);
     }
 
+    // Saving over a file changed on disk since it was read or written asks first.
+    let stamped = dir.join("stamped.txt");
+    let _ = fs::write(&stamped, "one");
+    c.check("disk: load", file::load_view_sync(view, &stamped, None).is_ok());
+    c.check("disk: unchanged after loading", !file::changed_on_disk(view, &stamped));
+    let _ = fs::write(&stamped, "changed elsewhere");
+    c.check("disk: changed elsewhere", file::changed_on_disk(view, &stamped));
+    c.check(
+        "disk: save",
+        file::save_view_to_path(view, &stamped, SaveOptions::new(TextEncoding::Utf8, false, LineEnding::Lf)).is_ok(),
+    );
+    c.check("disk: unchanged after saving", !file::changed_on_disk(view, &stamped));
+    let _ = fs::remove_file(&stamped);
+    c.check("disk: a file that is gone is not changed", !file::changed_on_disk(view, &stamped));
+
     // Item 5: Revert uses the last confirmed on-disk encoding (and BOM), not autodetection.
     // "日本" in UTF-16LE without BOM is E5 65 2C 67 (no NULs -> autodetect misdetects as Shift_JIS).
     let utf16_nobom = dir.join("utf16le_nobom.txt");
