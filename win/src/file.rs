@@ -1114,14 +1114,25 @@ fn save_interactive(
     if !unchanged() || (new_name && refuse_open_elsewhere(frame_hwnd, path)) {
         return false;
     }
-    // Saving over the file it came from: not over a change made since without asking.
-    if !new_name && changed_on_disk(view_hwnd, path) {
+    // Saving over the file it came from: not over a change made since without asking. `expected`
+    // is the file as the user last agreed to overwrite it (first, as the window read or wrote it);
+    // it is looked at again right before writing, since a question may be up for a while.
+    let mut expected = if new_name { None } else { view::with_view(view_hwnd, |v| v.disk_stamp).flatten() };
+    let mut disk_agreed = || loop {
+        let (Some(was), Some(now)) = (expected, disk_stamp(path)) else { return true };
+        if now == was {
+            return true;
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let question = format!("「{name}」は、開いた後にほかで変更されています。上書きしますか？");
         let detail = "上書きすると、ほかで加えられた変更は失われます。";
         if !dialog::confirm(frame_hwnd, &question, detail, "上書きして保存(&O)") || !unchanged() {
             return false;
         }
+        expected = Some(now);
+    };
+    if !disk_agreed() {
+        return false;
     }
     let Some((table, _state_id)) = view::snapshot_for_save(view_hwnd) else { return false };
     let bad = DocumentState::unencodable_count(&table, options.encoding);
@@ -1132,8 +1143,8 @@ fn save_interactive(
             return false;
         }
         options.allow_lossy = true;
-        // The file may have been opened elsewhere while the question was up.
-        if new_name && refuse_open_elsewhere(frame_hwnd, path) {
+        // The file may have been opened elsewhere, or changed, while the question was up.
+        if (new_name && refuse_open_elsewhere(frame_hwnd, path)) || !disk_agreed() {
             return false;
         }
     }
