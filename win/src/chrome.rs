@@ -35,6 +35,8 @@ pub mod glyph {
     pub const MINIMIZE: char = '\u{E921}';
     pub const MAXIMIZE: char = '\u{E922}';
     pub const RESTORE: char = '\u{E923}';
+    /// GlobalNavButton (three lines).
+    pub const MORE: char = '\u{E700}';
 }
 
 /// The colors of the chrome, from the editor theme (or the system in high contrast).

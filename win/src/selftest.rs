@@ -530,8 +530,61 @@ fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             pump_messages_once();
             c.check("maximize button restores", !IsZoomed(frame_hwnd).as_bool());
         }
+
+        // A held button: leaving it and coming back keeps the press; releasing elsewhere does nothing.
+        let max_pt = POINT { x: w - s(46) - 2, y };
+        let caption_pt = POINT { x: w / 2, y };
+        titlebar::nc_button_down(tb, HTMAXBUTTON);
+        c.check("press: frame has the mouse", GetCapture() == frame_hwnd);
+        let _ = SendMessageW(frame_hwnd, WM_MOUSEMOVE, None, Some(LPARAM(lparam_of(caption_pt))));
+        let _ = SendMessageW(frame_hwnd, WM_MOUSEMOVE, None, Some(LPARAM(lparam_of(max_pt))));
+        let _ = SendMessageW(frame_hwnd, WM_LBUTTONUP, None, Some(LPARAM(lparam_of(max_pt))));
+        pump_messages_once();
+        c.check("press: left and came back, released on the button", IsZoomed(frame_hwnd).as_bool());
+        c.check("press: mouse released", GetCapture() != frame_hwnd);
+        let _ = ShowWindow(frame_hwnd, SW_RESTORE);
+        titlebar::nc_button_down(tb, HTMAXBUTTON);
+        let _ = SendMessageW(frame_hwnd, WM_LBUTTONUP, None, Some(LPARAM(lparam_of(caption_pt))));
+        pump_messages_once();
+        c.check("press: released elsewhere does nothing", !IsZoomed(frame_hwnd).as_bool() && !titlebar::is_pressing(tb));
+
+        // The title bar window takes only the menu titles; the rest goes to the frame.
+        let child_hit = |x: i32, y: i32| {
+            let lp = (((origin.y + y) as u16 as isize) << 16) | ((origin.x + x) as u16 as isize);
+            SendMessageW(tb, WM_NCHITTEST, None, Some(LPARAM(lp))).0 as u32
+        };
+        c.eq("child hit test: menu", child_hit(s(40) + s(12), y), HTCLIENT);
+        c.eq("child hit test: caption", child_hit(w / 2, y), HTTRANSPARENT as u32);
+        c.eq("child hit test: close", child_hit(w - 2, y), HTTRANSPARENT as u32);
+        c.check("wide: menus not folded", !titlebar::is_folded(tb));
+
+        // Narrow: the titles fold into one button, which never covers the caption buttons.
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(frame_hwnd, &mut wr);
+        let _ = SetWindowPos(frame_hwnd, None, 0, 0, s(330), wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
+        let (nw, _, norigin) = layout(c, "narrow");
+        c.check("narrow: menus folded", titlebar::is_folded(tb));
+        let mut overlap = 0;
+        for x in 0..nw {
+            let lp = (((norigin.y + y) as u16 as isize) << 16) | ((norigin.x + x) as u16 as isize);
+            let child = SendMessageW(tb, WM_NCHITTEST, None, Some(LPARAM(lp))).0 as u32;
+            let frame_hit = titlebar::hit_test(tb, POINT { x, y });
+            if child == HTCLIENT && frame_hit != HTCLIENT {
+                overlap += 1;
+            }
+        }
+        c.eq("narrow: no title over a button", overlap, 0);
+        c.eq("narrow: more button", titlebar::hit_test(tb, POINT { x: s(40) + s(10), y }), HTCLIENT);
+        c.eq("narrow: minimize", titlebar::hit_test(tb, POINT { x: nw - s(46) * 2 - 2, y }), HTMINBUTTON);
+        c.eq("narrow: mnemonic still works", titlebar::menu_for_mnemonic(tb, 'V'), Some(3));
+        let _ = SetWindowPos(frame_hwnd, None, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
+        c.check("wide again: menus not folded", !titlebar::is_folded(tb));
     }
     let _ = unsafe { SetFocus(Some(view)) };
+}
+
+fn lparam_of(pt: POINT) -> isize {
+    ((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize)
 }
 
 fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {

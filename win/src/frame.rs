@@ -83,7 +83,9 @@ fn create_frame_window(
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let menus = commands::build_menu()?;
-        let hwnd = CreateWindowExW(
+        // The menu bar is not the window's (its menus are shown by the title bar), so it is freed
+        // here if the window cannot be made, and on `WM_NCDESTROY` after.
+        let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
             w!("LightWrite"),
@@ -96,15 +98,32 @@ fn create_frame_window(
             None,
             Some(instance.into()),
             None,
-        )?;
-        // The menu bar is not the window's: its menus are shown by the title bar.
-        let tb = titlebar::create(hwnd, menus.bar)?;
-        let view = match initial {
-            Some((table, doc)) => view::create_with_doc(hwnd, doc_id, table, doc)?,
-            None => view::create(hwnd, doc_id)?,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = DestroyMenu(menus.bar);
+                return Err(e);
+            }
         };
-        let fb = findbar::create(hwnd, view)?;
-        let sb = statusbar::create(hwnd)?;
+        let children = (|| -> Result<_> {
+            let tb = titlebar::create(hwnd, menus.bar)?;
+            let view = match initial {
+                Some((table, doc)) => view::create_with_doc(hwnd, doc_id, table, doc)?,
+                None => view::create(hwnd, doc_id)?,
+            };
+            let fb = findbar::create(hwnd, view)?;
+            let sb = statusbar::create(hwnd)?;
+            Ok((tb, view, fb, sb))
+        })();
+        let (tb, view, fb, sb) = match children {
+            Ok(c) => c,
+            Err(e) => {
+                // Without its state the window frees nothing of the frame's: the children go with it.
+                let _ = DestroyWindow(hwnd);
+                let _ = DestroyMenu(menus.bar);
+                return Err(e);
+            }
+        };
         set_state(hwnd, Frame { titlebar: tb, view, findbar: fb, statusbar: sb, menus });
         app::window_opened(doc_id, hwnd);
         DragAcceptFiles(hwnd, true);
@@ -294,6 +313,9 @@ fn command(hwnd: HWND, cmd: Command) {
         }
         Command::Find => findbar::show_for_frame(hwnd, false),
         Command::Replace => findbar::show_for_frame(hwnd, true),
+        // With no search text these are off, as their menu items are (the shortcuts no longer go
+        // through the menus, which are not attached to the window).
+        Command::FindNext | Command::FindPrevious | Command::ReplaceAll if findbar::shared_query().is_empty() => {}
         Command::FindNext => {
             let _ = findbar::find_next_for_frame(hwnd, false);
         }
@@ -354,6 +376,41 @@ unsafe fn nc_hover(hwnd: HWND, hit: u32) {
     }
 }
 
+/// A maximized window that covers the whole monitor hides an auto-hide taskbar for good: leave
+/// one pixel on its edge, where the mouse brings it up.
+unsafe fn leave_room_for_autohide_taskbar(hwnd: HWND, rc: &mut RECT) {
+    use windows::Win32::UI::Shell::{
+        SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE,
+        APPBARDATA,
+    };
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    if SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 & ABS_AUTOHIDE == 0 {
+        return;
+    }
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        return;
+    }
+    for edge in [ABE_TOP, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT] {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            uEdge: edge,
+            rc: mi.rcMonitor,
+            ..Default::default()
+        };
+        if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut abd) == 0 {
+            continue;
+        }
+        match edge {
+            ABE_TOP => rc.top += 1,
+            ABE_BOTTOM => rc.bottom -= 1,
+            ABE_LEFT => rc.left += 1,
+            _ => rc.right -= 1,
+        }
+    }
+}
+
 fn is_caption_button(hit: u32) -> bool {
     matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
@@ -397,6 +454,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let dpi = GetDpiForWindow(hwnd).max(96);
                     params.rgrc[0].top +=
                         GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    leave_room_for_autohide_taskbar(hwnd, &mut params.rgrc[0]);
                 }
                 r
             }
@@ -442,6 +500,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if is_caption_button(wparam.0 as u32) => {
                 LRESULT(0)
+            }
+            // A caption button is held: the frame has the mouse (see `titlebar::nc_button_down`).
+            WM_MOUSEMOVE | WM_LBUTTONUP => {
+                if let Some(tb) = titlebar_of(hwnd).filter(|&tb| titlebar::is_pressing(tb)) {
+                    let pt = POINT { x: crate::util::lo(lparam.0), y: crate::util::hi(lparam.0) };
+                    if msg == WM_MOUSEMOVE {
+                        titlebar::capture_move(tb, pt);
+                    } else {
+                        titlebar::capture_release(tb, pt);
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CAPTURECHANGED => {
+                if let Some(tb) = titlebar_of(hwnd) {
+                    titlebar::capture_lost(tb);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_NCACTIVATE => {
                 if let Some(tb) = titlebar_of(hwnd) {

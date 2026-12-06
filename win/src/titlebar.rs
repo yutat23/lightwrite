@@ -59,6 +59,8 @@ enum Hot {
 
 struct Menu {
     label: String,
+    /// The title as the menu bar had it (`"ファイル(&F)"`, null-terminated), for the overflow menu.
+    title: Vec<u16>,
     mnemonic: Option<char>,
     popup: HMENU,
 }
@@ -70,6 +72,10 @@ struct TitleBar {
     menus: Vec<Menu>,
     /// The menu titles' rectangles (client pixels), from the last layout.
     items: Vec<RECT>,
+    /// The titles do not fit before the buttons: one "more" button in their place (index
+    /// `menus.len()`), which opens all the menus as submenus. Menus opened by their mnemonic are
+    /// shown under it.
+    more: Option<RECT>,
     hot: Hot,
     pressed: Option<Button>,
     /// The menu shown now.
@@ -110,6 +116,44 @@ impl TitleBar {
                 r
             })
             .collect();
+        // The titles must end before the buttons, or a click meant for a button would open a menu.
+        let limit = self.width() - self.s(BUTTON_W_DIP) * 3 - self.s(8);
+        self.more = None;
+        if self.items.last().is_some_and(|r| r.right > limit) {
+            let left = self.s(ICON_AREA_DIP);
+            let right = (left + self.s(BUTTON_W_DIP)).min(limit).max(left);
+            self.more = Some(RECT { left, top: 0, right, bottom: h });
+        }
+    }
+
+    /// The index of the "more" button.
+    fn more_index(&self) -> usize {
+        self.menus.len()
+    }
+
+    /// What the keyboard and the mouse can select: the titles, or only the "more" button.
+    fn targets(&self) -> Vec<usize> {
+        if self.more.is_some() {
+            vec![self.more_index()]
+        } else {
+            (0..self.menus.len()).collect()
+        }
+    }
+
+    /// Where menu `i` opens.
+    fn anchor(&self, i: usize) -> Option<RECT> {
+        match self.more {
+            Some(r) => Some(r),
+            None => self.items.get(i).copied(),
+        }
+    }
+
+    /// The name of target `i` for screen readers.
+    fn target_name(&self, i: usize) -> String {
+        match self.menus.get(i) {
+            Some(m) => m.label.clone(),
+            None => "メニュー".to_string(),
+        }
     }
 
     fn button_rect(&self, b: Button) -> RECT {
@@ -124,7 +168,11 @@ impl TitleBar {
     }
 
     fn menu_at(&self, pt: POINT) -> Option<usize> {
-        self.items.iter().position(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+        let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+        match self.more {
+            Some(r) => inside(&r).then(|| self.more_index()),
+            None => self.items.iter().position(inside),
+        }
     }
 }
 
@@ -189,7 +237,8 @@ pub fn create(frame: HWND, bar: HMENU) -> Result<HWND> {
             let mut buf = [0u16; 128];
             let n = GetMenuStringW(bar, i as u32, Some(&mut buf), MF_BYPOSITION) as usize;
             let (label, mnemonic) = split_mnemonic(&String::from_utf16_lossy(&buf[..n]));
-            menus.push(Menu { label, mnemonic, popup: GetSubMenu(bar, i) });
+            let title = buf[..n].iter().copied().chain(std::iter::once(0)).collect();
+            menus.push(Menu { label, title, mnemonic, popup: GetSubMenu(bar, i) });
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
         let mut tb = TitleBar {
@@ -198,6 +247,7 @@ pub fn create(frame: HWND, bar: HMENU) -> Result<HWND> {
             palette: Palette::from_theme(&settings::active_colors()),
             menus,
             items: Vec::new(),
+            more: None,
             hot: Hot::None,
             pressed: None,
             open: None,
@@ -221,6 +271,11 @@ fn load_icon(dpi: u32) -> HICON {
             .map(|h| HICON(h.0))
             .unwrap_or_default()
     }
+}
+
+/// The menu titles did not fit: they are folded into the "more" button.
+pub fn is_folded(tb: HWND) -> bool {
+    with_state(tb, |t: &mut TitleBar| t.more.is_some()) == Some(true)
 }
 
 /// The title bar's height for `hwnd`'s DPI.
@@ -300,10 +355,8 @@ fn button_of(hit: u32) -> Option<Button> {
 pub fn nc_mouse_move(tb: HWND, hit: u32) {
     let hot = button_of(hit).map_or(Hot::None, Hot::Button);
     let changed = with_state(tb, |t: &mut TitleBar| {
-        if t.pressed.is_some() && button_of(hit) != t.pressed {
-            t.pressed = None;
-        }
-        std::mem::replace(&mut t.hot, hot) != hot
+        // While a button is held, the frame has the mouse and `capture_move` follows it.
+        t.pressed.is_none() && std::mem::replace(&mut t.hot, hot) != hot
     });
     if changed == Some(true) {
         invalidate(tb);
@@ -313,8 +366,7 @@ pub fn nc_mouse_move(tb: HWND, hit: u32) {
 /// The mouse left the frame's non-client area.
 pub fn nc_mouse_leave(tb: HWND) {
     let changed = with_state(tb, |t: &mut TitleBar| {
-        t.pressed = None;
-        if matches!(t.hot, Hot::Button(_)) {
+        if t.pressed.is_none() && matches!(t.hot, Hot::Button(_)) {
             t.hot = Hot::None;
             true
         } else {
@@ -326,34 +378,84 @@ pub fn nc_mouse_leave(tb: HWND) {
     }
 }
 
-/// A caption button was pressed (`WM_NCLBUTTONDOWN`). Returns whether it was one of ours.
+/// A caption button was pressed (`WM_NCLBUTTONDOWN`). The frame takes the mouse until it is
+/// released, as a button does: leaving the button and coming back keeps the press. Returns
+/// whether it was one of ours.
 pub fn nc_button_down(tb: HWND, hit: u32) -> bool {
     let Some(b) = button_of(hit) else { return false };
-    with_state(tb, |t: &mut TitleBar| t.pressed = Some(b));
+    let Some(frame) = with_state(tb, |t: &mut TitleBar| {
+        t.pressed = Some(b);
+        t.hot = Hot::Button(b);
+        t.frame
+    }) else {
+        return true;
+    };
+    unsafe {
+        SetCapture(frame);
+    }
     invalidate(tb);
     true
 }
 
-/// A caption button was released (`WM_NCLBUTTONUP`). Returns whether it was one of ours; the
-/// action runs if it was pressed on the same button.
+/// A button is held (the frame has the mouse).
+pub fn is_pressing(tb: HWND) -> bool {
+    with_state(tb, |t: &mut TitleBar| t.pressed.is_some()) == Some(true)
+}
+
+/// The mouse moved while a button is held (`pt` in the frame's client coordinates).
+pub fn capture_move(tb: HWND, pt: POINT) {
+    let hot = button_of(hit_test(tb, pt)).map_or(Hot::None, Hot::Button);
+    if with_state(tb, |t: &mut TitleBar| std::mem::replace(&mut t.hot, hot) != hot) == Some(true) {
+        invalidate(tb);
+    }
+}
+
+/// The held button was released at `pt` (the frame's client coordinates).
+pub fn capture_release(tb: HWND, pt: POINT) {
+    release(tb, hit_test(tb, pt));
+}
+
+/// A caption button was released (`WM_NCLBUTTONUP`). Returns whether it was one of ours.
 pub fn nc_button_up(tb: HWND, hit: u32) -> bool {
-    let Some(b) = button_of(hit) else { return false };
-    let Some((pressed, frame)) = with_state(tb, |t: &mut TitleBar| (t.pressed.take(), t.frame)) else {
-        return true;
+    if button_of(hit).is_none() {
+        return false;
+    }
+    release(tb, hit);
+    true
+}
+
+/// Ends a press; the button's action runs if the mouse is released over the button pressed.
+fn release(tb: HWND, hit: u32) {
+    let Some((pressed, frame)) = with_state(tb, |t: &mut TitleBar| {
+        let pressed = t.pressed.take();
+        t.hot = button_of(hit).map_or(Hot::None, Hot::Button);
+        (pressed, t.frame)
+    }) else {
+        return;
     };
-    invalidate(tb);
-    if pressed == Some(b) {
-        let cmd = match b {
-            Button::Minimize => SC_MINIMIZE,
-            Button::Maximize if unsafe { IsZoomed(frame) }.as_bool() => SC_RESTORE,
-            Button::Maximize => SC_MAXIMIZE,
-            Button::Close => SC_CLOSE,
-        };
-        unsafe {
-            let _ = PostMessageW(Some(frame), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+    unsafe {
+        if GetCapture() == frame {
+            let _ = ReleaseCapture();
         }
     }
-    true
+    invalidate(tb);
+    let Some(b) = pressed.filter(|&b| button_of(hit) == Some(b)) else { return };
+    let cmd = match b {
+        Button::Minimize => SC_MINIMIZE,
+        Button::Maximize if unsafe { IsZoomed(frame) }.as_bool() => SC_RESTORE,
+        Button::Maximize => SC_MAXIMIZE,
+        Button::Close => SC_CLOSE,
+    };
+    unsafe {
+        let _ = PostMessageW(Some(frame), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+    }
+}
+
+/// The frame lost the mouse while a button was held (`WM_CAPTURECHANGED`): no action.
+pub fn capture_lost(tb: HWND) {
+    if with_state(tb, |t: &mut TitleBar| t.pressed.take().is_some()) == Some(true) {
+        invalidate(tb);
+    }
 }
 
 // MARK: Menus
@@ -369,6 +471,10 @@ pub fn menu_for_mnemonic(tb: HWND, c: char) -> Option<usize> {
 pub fn key_menu(tb: HWND, key: u16) -> bool {
     if key == u16::from(b' ') {
         return false;
+    }
+    if is_tracking() {
+        // A menu is open (its own loop has the keys): nothing opens over it.
+        return true;
     }
     if key == 0 {
         let in_keyboard = with_state(tb, |t: &mut TitleBar| t.keyboard.is_some()).unwrap_or(false);
@@ -393,14 +499,36 @@ pub fn key_menu(tb: HWND, key: u16) -> bool {
 
 fn enter_keyboard(tb: HWND) {
     let prev = unsafe { GetFocus() };
-    with_state(tb, |t: &mut TitleBar| {
-        t.keyboard = Some(0);
+    let Some(first) = with_state(tb, |t: &mut TitleBar| {
+        let first = t.targets().first().copied()?;
+        t.keyboard = Some(first);
         t.restore_focus = prev;
-    });
+        Some(first)
+    })
+    .flatten() else {
+        return;
+    };
+    // The window's name is the selected title, so a screen reader says which one has the focus.
+    set_name(tb, Some(first), false);
     unsafe {
         let _ = SetFocus(Some(tb));
     }
     invalidate(tb);
+}
+
+/// Names the window after target `i` (or back to "menu bar"); `notify`: tell screen readers.
+fn set_name(tb: HWND, i: Option<usize>, notify: bool) {
+    let name = match i {
+        Some(i) => with_state(tb, |t: &mut TitleBar| t.target_name(i)).unwrap_or_default(),
+        None => "メニュー バー".to_string(),
+    };
+    let w = crate::util::wide(&name);
+    unsafe {
+        let _ = SetWindowTextW(tb, PCWSTR(w.as_ptr()));
+        if notify {
+            windows::Win32::UI::Accessibility::NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, tb, OBJID_CLIENT.0, CHILDID_SELF as i32);
+        }
+    }
 }
 
 fn leave_keyboard(tb: HWND) {
@@ -409,6 +537,7 @@ fn leave_keyboard(tb: HWND) {
     }) else {
         return;
     };
+    set_name(tb, None, false);
     invalidate(tb);
     unsafe {
         if GetFocus() == tb && IsWindow(Some(prev)).as_bool() {
@@ -434,6 +563,11 @@ struct Track {
 
 thread_local! {
     static TRACK: RefCell<Option<Track>> = const { RefCell::new(None) };
+}
+
+/// One of the title bar's menus is open.
+fn is_tracking() -> bool {
+    TRACK.with(|t| t.borrow().is_some())
 }
 
 /// The frame's `WM_MENUSELECT`, while one of the title bar's menus is open.
@@ -493,7 +627,7 @@ unsafe fn filter_menu_message(msg: &MSG) -> Option<bool> {
                 _ => Some(false),
             }
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN if index < count => {
             let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
             if vk == VK_LEFT && current == root {
                 set_next(Some(((index + count - 1) % count, true)));
@@ -512,15 +646,20 @@ unsafe fn filter_menu_message(msg: &MSG) -> Option<bool> {
 /// Opens menu `index` under its title and runs it (a modal loop) until it closes, going on to
 /// another menu when the user moves to one. `select_first`: opened from the keyboard.
 pub fn open_menu(tb: HWND, mut index: usize, mut select_first: bool) {
+    if is_tracking() {
+        return;
+    }
     loop {
-        let Some((frame, popup, item, count)) = with_state(tb, |t: &mut TitleBar| {
-            let item = t.items.get(index).copied()?;
+        let Some((frame, popup, item, count, overflow)) = with_state(tb, |t: &mut TitleBar| {
+            let item = t.anchor(index)?;
+            let overflow = index == t.more_index();
+            let popup = if overflow { overflow_menu(&t.menus)? } else { t.menus.get(index)?.popup };
             t.open = Some(index);
             t.hot = Hot::Menu(index);
-            Some((t.frame, t.menus[index].popup, item, t.menus.len()))
+            Some((t.frame, popup, item, t.menus.len(), overflow))
         })
         .flatten() else {
-            return;
+            break;
         };
         unsafe {
             let _ = InvalidateRect(Some(tb), None, false);
@@ -554,6 +693,13 @@ pub fn open_menu(tb: HWND, mut index: usize, mut select_first: bool) {
                 frame,
                 Some(&params),
             );
+            if overflow {
+                // The submenus are the menu bar's: detach them so they outlive this menu.
+                for i in (0..GetMenuItemCount(Some(popup)).max(0)).rev() {
+                    let _ = RemoveMenu(popup, i as u32, MF_BYPOSITION);
+                }
+                let _ = DestroyMenu(popup);
+            }
             let next = TRACK.with(|t| t.borrow_mut().take()).and_then(|t| {
                 if !t.hook.is_invalid() {
                     let _ = UnhookWindowsHookEx(t.hook);
@@ -601,17 +747,34 @@ fn track_leave(tb: HWND) {
     }
 }
 
+/// A popup with every menu as a submenu, for the "more" button (destroyed after use, without
+/// its submenus).
+fn overflow_menu(menus: &[Menu]) -> Option<HMENU> {
+    unsafe {
+        let popup = CreatePopupMenu().ok()?;
+        for m in menus {
+            let _ = AppendMenuW(popup, MF_POPUP | MF_STRING, m.popup.0 as usize, PCWSTR(m.title.as_ptr()));
+        }
+        Some(popup)
+    }
+}
+
 // MARK: Painting
 
 fn paint(tb: HWND, hdc: HDC) {
     let Some((frame, dpi, palette, labels, items, hot, pressed, open, keyboard, active, icon)) =
         with_state(tb, |t: &mut TitleBar| {
+            // The titles, or only the "more" button (with the index the rest of the code uses).
+            let (labels, items): (Vec<(usize, String)>, Vec<RECT>) = match t.more {
+                Some(r) => (vec![(t.more_index(), glyph::MORE.to_string())], vec![r]),
+                None => (t.menus.iter().map(|m| m.label.clone()).enumerate().collect(), t.items.clone()),
+            };
             (
                 t.frame,
                 t.dpi,
                 t.palette,
-                t.menus.iter().map(|m| m.label.clone()).collect::<Vec<_>>(),
-                t.items.clone(),
+                labels,
+                items,
                 t.hot,
                 t.pressed,
                 t.open,
@@ -643,7 +806,8 @@ fn paint(tb: HWND, hdc: HDC) {
         // Menu titles.
         let radius = c.px(4.0);
         let inset = c.px(4.0);
-        for (i, (label, r)) in labels.iter().zip(&items).enumerate() {
+        for ((i, label), r) in labels.iter().zip(&items) {
+            let i = *i;
             let rf = chrome::rect_f(r.left as f32, r.top as f32 + inset, r.right as f32, r.bottom as f32 - inset);
             let lit = open == Some(i) || keyboard == Some(i) || hot == Hot::Menu(i);
             let mut ink = fg;
@@ -652,9 +816,17 @@ fn paint(tb: HWND, hdc: HDC) {
                 ink = palette.hot_fg;
             }
             if keyboard == Some(i) {
-                c.stroke_round(rf, radius, c.px(1.0), palette.accent);
+                // In high contrast the fill is the highlight color: outline it in the highlight's text color.
+                let focus = if palette.high_contrast { palette.hot_fg } else { palette.accent };
+                let w = c.px(if palette.high_contrast { 2.0 } else { 1.0 });
+                c.stroke_round(rf, radius, w, focus);
             }
-            c.text(chrome::rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32), label, Font::Ui, TEXT_DIP, ink);
+            let full = chrome::rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+            if label.chars().count() == 1 && label.starts_with(glyph::MORE) {
+                c.icon(full, glyph::MORE, 12.0, ink);
+            } else {
+                c.text(full, label, Font::Ui, TEXT_DIP, ink);
+            }
         }
 
         // Buttons.
@@ -668,7 +840,8 @@ fn paint(tb: HWND, hdc: HDC) {
             let right = w - bw * k as f32;
             let r = chrome::rect_f(right - bw, 0.0, right, h - 1.0);
             let is_hot = hot == Hot::Button(*b);
-            let is_pressed = pressed == Some(*b);
+            // Held but the mouse is elsewhere: drawn as not pressed (releasing there does nothing).
+            let is_pressed = pressed == Some(*b) && is_hot;
             let mut ink = fg;
             if *b == Button::Close && (is_hot || is_pressed) && !palette.high_contrast {
                 let red = if is_pressed { 0xA32616 } else { 0xC42B1C };
@@ -763,14 +936,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                let Some((Some(i), count)) = with_state(hwnd, |t: &mut TitleBar| (t.keyboard, t.menus.len())) else {
+                let Some((Some(i), targets)) = with_state(hwnd, |t: &mut TitleBar| (t.keyboard, t.targets())) else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
                 match vk {
-                    VK_LEFT | VK_RIGHT if count > 0 => {
-                        let j = if vk == VK_LEFT { (i + count - 1) % count } else { (i + 1) % count };
+                    VK_LEFT | VK_RIGHT if targets.len() > 1 => {
+                        let n = targets.len();
+                        let k = targets.iter().position(|&t| t == i).unwrap_or(0);
+                        let j = targets[if vk == VK_LEFT { (k + n - 1) % n } else { (k + 1) % n }];
                         with_state(hwnd, |t: &mut TitleBar| t.keyboard = Some(j));
+                        set_name(hwnd, Some(j), true);
                         invalidate(hwnd);
                     }
                     VK_DOWN | VK_UP | VK_RETURN | VK_SPACE => {
@@ -794,6 +970,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_KILLFOCUS => {
                 if with_state(hwnd, |t: &mut TitleBar| t.keyboard.take().is_some()) == Some(true) {
+                    set_name(hwnd, None, false);
                     invalidate(hwnd);
                 }
                 LRESULT(0)
