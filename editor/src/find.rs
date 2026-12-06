@@ -250,19 +250,20 @@ pub fn compute_findbar_layout(width_px: i32, dpi: u32, shows_replace: bool) -> F
     let s = |dip: i32| scale_dip(dip, dpi);
     let r = |x: i32, y: i32, cw: i32, ch: i32| CtrlRect { x, y, w: cw, h: ch };
 
-    let row_y1 = s(5);
-    let ctrl_h = s(24);
-    let row_y2 = s(FIND_ROW_H_DIP + 3);
+    let row_y1 = s(4);
+    let ctrl_h = s(26);
+    let row_y2 = s(FIND_ROW_H_DIP + 2);
 
     let pad_n = s(8);
     let gap_n = s(5);
     let mode_n = s(24);
-    let case_n = s(28);
-    let word_n = s(26);
-    let regex_n = s(28);
-    let prev_n = s(48);
-    let next_n = s(48);
-    let close_n = s(54);
+    let case_n = s(30);
+    let word_n = s(30);
+    let regex_n = s(30);
+    // Icon buttons (chevrons and the close cross).
+    let prev_n = s(28);
+    let next_n = s(28);
+    let close_n = s(28);
     let toggles_n = case_n + gap_n + word_n + gap_n + regex_n;
     let right_n = prev_n + gap_n + next_n + gap_n + close_n;
 
@@ -326,12 +327,12 @@ pub fn compute_findbar_layout(width_px: i32, dpi: u32, shows_replace: bool) -> F
         let pad = s(4);
         let gap = s(2);
         let mode_c = s(22);
-        let case_c = s(24);
-        let word_c = s(22);
-        let regex_c = s(24);
-        let prev_c = s(36);
-        let next_c = s(36);
-        let close_c = s(42);
+        let case_c = s(26);
+        let word_c = s(26);
+        let regex_c = s(26);
+        let prev_c = s(24);
+        let next_c = s(24);
+        let close_c = s(24);
         let toggles_c = case_c + gap + word_c + gap + regex_c;
         let right_c = prev_c + gap + next_c + gap + close_c;
 

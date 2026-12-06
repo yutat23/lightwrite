@@ -52,7 +52,7 @@ use crate::edit::beep;
 use crate::settings::{self, ThemeColors};
 use crate::util::{color, log, rect, set_state, take_state, wide, with_state};
 use crate::view::{utf8_len, View};
-use crate::{darkmode, frame, ime, view};
+use crate::{chrome, darkmode, frame, ime, view};
 
 const BAR_CLASS: PCWSTR = w!("LightWriteFindBar");
 const GOTO_CLASS: PCWSTR = w!("LightWriteGoTo");
@@ -418,22 +418,24 @@ struct BarPalette {
 }
 
 impl BarPalette {
-    fn from_theme(colors: ThemeColors) -> Self {
+    fn from_theme(colors: ThemeColors, chrome: &chrome::Palette) -> Self {
         let error_fg = if colors.is_dark { rgb(248, 113, 113) } else { rgb(220, 38, 38) };
         Self {
             is_dark: colors.is_dark,
-            bar_bg: d2d_to_colorref(colors.gutter_bg),
-            edit_bg: d2d_to_colorref(colors.bg),
-            fg: d2d_to_colorref(colors.fg),
-            muted: d2d_to_colorref(colors.gutter_current),
-            error_fg,
-            border: d2d_to_colorref(colors.gutter_border),
+            bar_bg: d2d_to_colorref(chrome.bg),
+            edit_bg: d2d_to_colorref(chrome.field),
+            fg: d2d_to_colorref(chrome.fg),
+            muted: d2d_to_colorref(if chrome.high_contrast { chrome.fg } else { colors.gutter_current }),
+            error_fg: if chrome.high_contrast { d2d_to_colorref(chrome.fg) } else { error_fg },
+            border: d2d_to_colorref(chrome.separator),
         }
     }
 }
 
 struct BarBrushes {
     palette: BarPalette,
+    /// The colors the custom-drawn parts use (`chrome`).
+    chrome: chrome::Palette,
     bar_bg: HBRUSH,
     edit_bg: HBRUSH,
     border: HBRUSH,
@@ -441,9 +443,11 @@ struct BarBrushes {
 
 impl BarBrushes {
     fn create(colors: ThemeColors) -> Self {
-        let palette = BarPalette::from_theme(colors);
+        let chrome = chrome::Palette::from_theme(&colors);
+        let palette = BarPalette::from_theme(colors, &chrome);
         unsafe {
             Self {
+                chrome,
                 bar_bg: CreateSolidBrush(palette.bar_bg),
                 edit_bg: CreateSolidBrush(palette.edit_bg),
                 border: CreateSolidBrush(palette.border),
@@ -630,6 +634,26 @@ impl FindControls {
     }
 }
 
+/// The mode button's name (its accessible name and tooltip; the chevron is drawn).
+const MODE_SHOW_REPLACE: &str = "置換を表示";
+const MODE_HIDE_REPLACE: &str = "置換を隠す";
+
+fn mode_name(shows_replace: bool) -> &'static str {
+    if shows_replace { MODE_HIDE_REPLACE } else { MODE_SHOW_REPLACE }
+}
+
+/// Names the mode button after what it does now (and redraws its chevron).
+fn set_mode_name(fb: HWND, shows_replace: bool) {
+    let Some((mode, tt)) = with_state(fb, |s: &mut FindBarState| (s.controls.mode, s.tooltip)) else {
+        return;
+    };
+    let name = mode_name(shows_replace);
+    set_window_text(mode, name);
+    if !tt.is_invalid() {
+        chrome::set_tooltip_text(tt, fb, mode, name);
+    }
+}
+
 fn apply_control_themes(c: &FindControls) {
     for (h, part) in c.themed_parts() {
         darkmode::apply_control(h, part);
@@ -671,6 +695,8 @@ struct ReplaceAllMsg {
 struct FindBarState {
     frame: HWND,
     view: HWND,
+    /// Names of the icon and toggle buttons (`chrome::create_tooltip`; may be invalid).
+    tooltip: HWND,
     alive: Arc<AtomicBool>,
     controls: FindControls,
     dpi: u32,
@@ -823,6 +849,7 @@ pub fn create(parent_frame: HWND, view_hwnd: HWND) -> Result<HWND> {
             FindBarState {
                 frame: parent_frame,
                 view: view_hwnd,
+                tooltip: HWND::default(),
                 alive: Arc::new(AtomicBool::new(true)),
                 controls,
                 dpi,
@@ -863,6 +890,12 @@ pub fn create(parent_frame: HWND, view_hwnd: HWND) -> Result<HWND> {
         set_cue_banner(controls.replace_edit, "置換後の文字列（正規表現では $1, \\n など）");
         layout_bar_children(hwnd);
         apply_control_themes(&controls);
+        if let Some(tt) = chrome::create_tooltip(hwnd) {
+            for b in [controls.mode, controls.case_btn, controls.word_btn, controls.regex_btn, controls.prev_btn, controls.next_btn, controls.close_btn] {
+                chrome::add_tooltip(tt, hwnd, b, &get_window_text(b));
+            }
+            with_state(hwnd, |s: &mut FindBarState| s.tooltip = tt);
+        }
         Ok(hwnd)
     }
 }
@@ -888,7 +921,7 @@ unsafe fn create_bar_children(
         "EDIT",
         "",
         edit_style,
-        WS_EX_CLIENTEDGE,
+        WINDOW_EX_STYLE::default(),
         ID_FIND_EDIT,
     )?);
     let replace_edit = guard.push_child(create_ctrl_hidden(
@@ -897,14 +930,14 @@ unsafe fn create_bar_children(
         "EDIT",
         "",
         edit_style,
-        WS_EX_CLIENTEDGE,
+        WINDOW_EX_STYLE::default(),
         ID_REPLACE_EDIT,
     )?);
     let case_btn = guard.push_child(create_ctrl(
         parent,
         instance,
         "BUTTON",
-        "Aa",
+        "大文字と小文字を区別",
         toggle_style,
         WINDOW_EX_STYLE::default(),
         ID_CASE,
@@ -913,7 +946,7 @@ unsafe fn create_bar_children(
         parent,
         instance,
         "BUTTON",
-        "W",
+        "単語単位",
         toggle_style,
         WINDOW_EX_STYLE::default(),
         ID_WORD,
@@ -922,7 +955,7 @@ unsafe fn create_bar_children(
         parent,
         instance,
         "BUTTON",
-        ".*",
+        "正規表現",
         toggle_style,
         WINDOW_EX_STYLE::default(),
         ID_REGEX,
@@ -940,7 +973,7 @@ unsafe fn create_bar_children(
         parent,
         instance,
         "BUTTON",
-        "前へ",
+        "前を検索 (Shift+F3)",
         btn_style,
         WINDOW_EX_STYLE::default(),
         ID_PREV,
@@ -949,7 +982,7 @@ unsafe fn create_bar_children(
         parent,
         instance,
         "BUTTON",
-        "次へ",
+        "次を検索 (F3)",
         btn_style,
         WINDOW_EX_STYLE::default(),
         ID_NEXT,
@@ -985,7 +1018,7 @@ unsafe fn create_bar_children(
         parent,
         instance,
         "BUTTON",
-        "閉じる",
+        "閉じる (Esc)",
         btn_style,
         WINDOW_EX_STYLE::default(),
         ID_CLOSE,
@@ -994,7 +1027,7 @@ unsafe fn create_bar_children(
         parent,
         instance,
         "BUTTON",
-        "▸",
+        MODE_SHOW_REPLACE,
         btn_style,
         WINDOW_EX_STYLE::default(),
         ID_MODE,
@@ -1168,7 +1201,7 @@ fn layout_bar_children(fb: HWND) {
     let w = (rc.right - rc.left).max(0);
     let layout = compute_findbar_layout(w, dpi, shows_replace);
     apply_ctrl_rect(c.mode, layout.mode);
-    apply_ctrl_rect(c.find_edit, layout.find_edit);
+    apply_ctrl_rect(c.find_edit, layout.find_edit.map(|r| field_inner(r, dpi, true)));
     apply_ctrl_rect(c.case_btn, layout.case_btn);
     apply_ctrl_rect(c.word_btn, layout.word_btn);
     apply_ctrl_rect(c.regex_btn, layout.regex_btn);
@@ -1176,10 +1209,79 @@ fn layout_bar_children(fb: HWND) {
     apply_ctrl_rect(c.prev_btn, layout.prev_btn);
     apply_ctrl_rect(c.next_btn, layout.next_btn);
     apply_ctrl_rect(c.close_btn, layout.close_btn);
-    apply_ctrl_rect(c.replace_edit, layout.replace_edit);
+    apply_ctrl_rect(c.replace_edit, layout.replace_edit.map(|r| field_inner(r, dpi, false)));
     apply_ctrl_rect(c.replace_btn, layout.replace_btn);
     apply_ctrl_rect(c.replace_all_btn, layout.replace_all_btn);
     apply_ctrl_rect(c.in_selection, layout.in_selection);
+    // The field frames are painted by the bar.
+    unsafe {
+        let _ = InvalidateRect(Some(fb), None, false);
+    }
+}
+
+/// Where the borderless EDIT goes inside a field drawn by [`paint_bar`]: after the search icon
+/// (find field), vertically centered.
+fn field_inner(field: CtrlRect, dpi: u32, with_icon: bool) -> CtrlRect {
+    let left = scale_px(if with_icon { FIELD_ICON_W_DIP } else { 8 }, dpi);
+    let right = scale_px(6, dpi);
+    let h = scale_px(18, dpi).min(field.h);
+    CtrlRect { x: field.x + left, y: field.y + (field.h - h) / 2, w: (field.w - left - right).max(0), h }
+}
+
+/// Width of the search icon at the left of the find field.
+const FIELD_ICON_W_DIP: i32 = 26;
+
+/// Paints the bar: background, the bottom separator, and the frames of the visible text fields.
+fn paint_bar(fb: HWND, hdc: HDC) {
+    let Some((c, dpi, shows_replace, palette)) = with_state(fb, |s: &mut FindBarState| {
+        (s.controls, s.dpi, s.shows_replace, s.brushes.chrome)
+    }) else {
+        return;
+    };
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(fb, &mut rc);
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let layout = compute_findbar_layout(w, dpi, shows_replace);
+    let focus = unsafe { GetFocus() };
+    chrome::paint(hdc, &rc, dpi, |cv| {
+        cv.fill(chrome::rect_f(0.0, 0.0, w as f32, h as f32), palette.bg);
+        cv.fill(chrome::rect_f(0.0, (h - 1) as f32, w as f32, h as f32), palette.separator);
+        for (field, edit, icon) in [(layout.find_edit, c.find_edit, true), (layout.replace_edit, c.replace_edit, false)] {
+            let Some(r) = field else { continue };
+            let fr = chrome::rect_f(r.x as f32, r.y as f32, r.right() as f32, (r.y + r.h) as f32);
+            chrome::draw_field(cv, fr, focus == edit, &palette);
+            if icon {
+                let ir = chrome::rect_f(fr.left, fr.top, fr.left + cv.px(FIELD_ICON_W_DIP as f32), fr.bottom);
+                cv.icon(ir, chrome::glyph::SEARCH, 12.0, palette.muted);
+            }
+        }
+    });
+}
+
+/// How the bar draws one of its buttons, or `None` for the ones left to the system and `darkmode`
+/// (the 選択範囲内 check box, and everything in high contrast).
+fn button_look(fb: HWND, button: HWND) -> Option<(chrome::Look<'static>, chrome::Palette, u32)> {
+    use chrome::{glyph, Look};
+    let (c, palette, dpi, shows_replace) =
+        with_state(fb, |s: &mut FindBarState| (s.controls, s.brushes.chrome, s.dpi, s.shows_replace))?;
+    if palette.high_contrast {
+        return None;
+    }
+    let look = match button {
+        b if b == c.mode => Look::Icon(if shows_replace { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }),
+        b if b == c.prev_btn => Look::Icon(glyph::CHEVRON_UP),
+        b if b == c.next_btn => Look::Icon(glyph::CHEVRON_DOWN),
+        b if b == c.close_btn => Look::Icon(glyph::CLOSE),
+        b if b == c.case_btn => Look::Toggle("Aa"),
+        b if b == c.word_btn => Look::Toggle("W"),
+        b if b == c.regex_btn => Look::Toggle(".*"),
+        b if b == c.replace_btn || b == c.replace_all_btn => Look::Push,
+        _ => return None,
+    };
+    Some((look, palette, dpi))
 }
 
 // MARK: Public frame-level operations
@@ -1289,7 +1391,7 @@ pub fn show(fb: HWND, replace: bool) {
     })
     .unwrap_or(replace);
 
-    set_window_text(controls.mode, if shows_rep { "▾" } else { "▸" });
+    set_mode_name(fb, shows_rep);
     sync_ui(fb);
     frame::relayout(frame_hwnd);
     layout_bar_children(fb);
@@ -1332,13 +1434,13 @@ pub fn hide(fb: HWND) {
 }
 
 fn toggle_replace_mode(fb: HWND) {
-    let Some((frame_hwnd, mode_btn, shows_rep)) = with_state(fb, |s: &mut FindBarState| {
+    let Some((frame_hwnd, shows_rep)) = with_state(fb, |s: &mut FindBarState| {
         s.shows_replace = !s.shows_replace;
-        (s.frame, s.controls.mode, s.shows_replace)
+        (s.frame, s.shows_replace)
     }) else {
         return;
     };
-    set_window_text(mode_btn, if shows_rep { "▾" } else { "▸" });
+    set_mode_name(fb, shows_rep);
     frame::relayout(frame_hwnd);
     layout_bar_children(fb);
 }
@@ -3087,8 +3189,12 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     unsafe {
         match msg {
             WM_NOTIFY if (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                let nmcd = lparam.0 as *const NMCUSTOMDRAW;
+                if let Some((look, palette, dpi)) = button_look(hwnd, (*nmcd).hdr.hwndFrom) {
+                    return chrome::draw_button(nmcd, look, &palette, dpi);
+                }
                 // The check box text in dark mode (themes ignore `WM_CTLCOLORBTN`'s text color).
-                match darkmode::custom_draw_button(lparam.0 as *const NMCUSTOMDRAW) {
+                match darkmode::custom_draw_button(nmcd) {
                     Some(r) => r,
                     None => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
@@ -3136,22 +3242,7 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if let Some((bg, border)) =
-                    with_state(hwnd, |s: &mut FindBarState| (s.brushes.bar_bg, s.brushes.border))
-                {
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let _ = FillRect(hdc, &rc, bg);
-                    if rc.bottom > rc.top {
-                        let line = RECT {
-                            left: rc.left,
-                            top: rc.bottom - 1,
-                            right: rc.right,
-                            bottom: rc.bottom,
-                        };
-                        let _ = FillRect(hdc, &line, border);
-                    }
-                }
+                paint_bar(hwnd, hdc);
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
@@ -3205,6 +3296,11 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as u16;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if (code == EN_SETFOCUS || code == EN_KILLFOCUS) && matches!(id, ID_FIND_EDIT | ID_REPLACE_EDIT) {
+                    // The field frame shows the focus.
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if code == EN_CHANGE {
                     match id {
                         ID_FIND_EDIT => on_find_edit_changed(hwnd),
