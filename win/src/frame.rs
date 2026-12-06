@@ -230,6 +230,7 @@ pub fn apply_settings(hwnd: HWND) {
     if let Some(view) = view_of(hwnd) {
         view::apply_settings(view);
         prefs::apply_view_settings(view);
+        view::follow_composition(view);
     }
 }
 

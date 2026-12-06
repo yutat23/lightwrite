@@ -1,18 +1,25 @@
 #!/bin/bash
 # Regenerates Sources/CLightWriteFFI/include/lightwrite_ffi.h from ffi/src with cbindgen.
 # --check: fail if the committed header differs from a fresh generation (changes nothing).
+# --if-available: without cbindgen $WANT, keep the committed header with a warning (app builds).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HEADER="$ROOT/Sources/CLightWriteFFI/include/lightwrite_ffi.h"
 WANT="0.29.4"
-if ! command -v cbindgen >/dev/null; then
-    echo "cbindgen not found: cargo install cbindgen --version $WANT --locked" >&2
+unavailable() {
+    if [ "${1:-}" = "--if-available" ]; then
+        echo "warning: $2; using the committed header" >&2
+        exit 0
+    fi
+    echo "$2" >&2
     exit 1
+}
+if ! command -v cbindgen >/dev/null; then
+    unavailable "${1:-}" "cbindgen not found: cargo install cbindgen --version $WANT --locked"
 fi
 HAVE="$(cbindgen --version | awk '{print $2}')"
 if [ "$HAVE" != "$WANT" ]; then
-    echo "cbindgen $HAVE found, $WANT expected: cargo install cbindgen --version $WANT --locked --force" >&2
-    exit 1
+    unavailable "${1:-}" "cbindgen $HAVE found, $WANT expected: cargo install cbindgen --version $WANT --locked --force"
 fi
 TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT

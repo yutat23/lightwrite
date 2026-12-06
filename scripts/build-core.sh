@@ -9,7 +9,7 @@ before="$(stat -f %m:%z "$LIB" 2>/dev/null || true)"
 # The same minimum macOS as Package.swift, for the C code (PCRE2) too; cc defaults to this Mac's version.
 export MACOSX_DEPLOYMENT_TARGET=14.0
 cargo build --manifest-path "$ROOT/Cargo.toml" -p lightwrite-ffi --release --target-dir "$ROOT/target/swift"
-"$ROOT/scripts/gen-header.sh"
+"$ROOT/scripts/gen-header.sh" --if-available
 # SwiftPM does not notice a changed archive, so touch a source of the C target to force a relink.
 if [ "$(stat -f %m:%z "$LIB")" != "$before" ]; then
     touch "$ROOT/Sources/CLightWriteFFI/shim.c"

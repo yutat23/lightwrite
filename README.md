@@ -12,6 +12,7 @@
 ## ビルド
 
 Xcode は不要です（Command Line Tools と Rust（cargo）があれば可）。`bundle.sh` が先に Rust コアの静的ライブラリを作ります。
+Rust コアの C API（`ffi/`）を変えるときは、ヘッダーを作り直すために cbindgen 0.29.4 も入れてください（`cargo install cbindgen --version 0.29.4 --locked`）。ない場合はリポジトリに入っているヘッダーをそのまま使います。
 
 ```sh
 scripts/bundle.sh            # build/LightWrite.app を生成（release）
@@ -49,6 +50,8 @@ Windows 上で Rust（MSVC ツールチェーン）と Visual Studio の C++ ビ
 cargo build --release -p lightwrite-win          # target\release\lightwrite.exe
 scripts\package-windows.ps1                       # build\LightWrite-1.0-windows-{arm64,x64}.zip（ポータブル版）
 ```
+
+zip は、Rust のターゲット（`aarch64-pc-windows-msvc` / `x86_64-pc-windows-msvc`）が入っているアーキテクチャの分だけ作られます（ないものは警告して飛ばします）。
 
 - `lightwrite.exe --register` で、エクスプローラーの「プログラムから開く」と右クリックの「LightWriteで開く」「LightWriteでGrep」を登録します（HKCU のみ、管理者権限は不要）。`--unregister` で外します。
 - アプリ内の自動テストは `LIGHTWRITE_SELFTEST=1` を付けて起動します。

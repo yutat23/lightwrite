@@ -998,7 +998,7 @@ pub fn save(frame_hwnd: HWND) -> bool {
     }
     let Some((path, opts)) = view::save_target(view_hwnd) else { return false };
     match path {
-        Some(p) => save_interactive(frame_hwnd, view_hwnd, load_generation(view_hwnd), &p, opts),
+        Some(p) => save_interactive(frame_hwnd, view_hwnd, load_generation(view_hwnd), &p, opts, false),
         None => save_as(frame_hwnd),
     }
 }
@@ -1031,15 +1031,19 @@ pub fn save_as(frame_hwnd: HWND) -> bool {
             return false;
         }
     };
-    // A file open in another window: saving over it here would leave that window's document to
-    // save over this one later, without a word.
-    if open_elsewhere(frame_hwnd, &choice.path) {
-        let name = choice.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        show_error(frame_hwnd, &format!("「{name}」はほかのウィンドウで開いているため、この名前では保存できません。"));
+    let save_opts = SaveOptions::new(choice.encoding, choice.has_bom, choice.line_ending);
+    save_interactive(frame_hwnd, view_hwnd, before, &choice.path, save_opts, true)
+}
+
+/// Save As onto a file open in another window would leave that window's document to save over
+/// this one later, without a word: refused (with a message).
+fn refuse_open_elsewhere(frame_hwnd: HWND, path: &Path) -> bool {
+    if !open_elsewhere(frame_hwnd, path) {
         return false;
     }
-    let save_opts = SaveOptions::new(choice.encoding, choice.has_bom, choice.line_ending);
-    save_interactive(frame_hwnd, view_hwnd, before, &choice.path, save_opts)
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    show_error(frame_hwnd, &format!("「{name}」はほかのウィンドウで開いているため、この名前では保存できません。"));
+    true
 }
 
 /// Whether `path` is open (or loading) in a window other than `frame_hwnd`.
@@ -1068,6 +1072,7 @@ fn save_interactive(
     before: Option<u64>,
     path: &Path,
     mut options: SaveOptions,
+    new_name: bool,
 ) -> bool {
     let unchanged = || {
         let same = !view::is_loading(view_hwnd) && load_generation(view_hwnd) == before;
@@ -1076,7 +1081,7 @@ fn save_interactive(
         }
         same
     };
-    if !unchanged() {
+    if !unchanged() || (new_name && refuse_open_elsewhere(frame_hwnd, path)) {
         return false;
     }
     let Some((table, _state_id)) = view::snapshot_for_save(view_hwnd) else { return false };
@@ -1088,6 +1093,10 @@ fn save_interactive(
             return false;
         }
         options.allow_lossy = true;
+        // The file may have been opened elsewhere while the question was up.
+        if new_name && refuse_open_elsewhere(frame_hwnd, path) {
+            return false;
+        }
     }
     match save_view_to_path(view_hwnd, path, options) {
         Ok(()) => {
