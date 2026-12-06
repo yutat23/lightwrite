@@ -1,5 +1,9 @@
-//! A document's top-level window: menu, title, status bar, and the editor child window.
-//! Later stages add the find bar, ruler and minimap as siblings of the editor.
+//! A document's top-level window: the title bar (with the menus), the find bar, the editor child
+//! window and the status bar.
+//!
+//! The caption is LightWrite's own (`titlebar.rs`): `WM_NCCALCSIZE` gives the whole window but the
+//! borders to the client area, and `WM_NCHITTEST` tells the system where the caption, its buttons
+//! and the resize edge are, so dragging, snapping and snap layouts stay the system's.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -10,18 +14,19 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::{self, Command, MenuHandles};
 use crate::util::{set_state, take_state, wide, with_state};
-use crate::{app, file, findbar, grep, prefs, settings, statusbar, view};
+use crate::{app, file, findbar, grep, prefs, settings, statusbar, titlebar, view};
 
 const CLASS: PCWSTR = w!("LightWriteFrame");
 
 pub struct Frame {
+    pub titlebar: HWND,
     pub view: HWND,
     pub findbar: HWND,
     pub statusbar: HWND,
@@ -88,17 +93,19 @@ fn create_frame_window(
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             None,
-            Some(menus.bar),
+            None,
             Some(instance.into()),
             None,
         )?;
+        // The menu bar is not the window's: its menus are shown by the title bar.
+        let tb = titlebar::create(hwnd, menus.bar)?;
         let view = match initial {
             Some((table, doc)) => view::create_with_doc(hwnd, doc_id, table, doc)?,
             None => view::create(hwnd, doc_id)?,
         };
         let fb = findbar::create(hwnd, view)?;
         let sb = statusbar::create(hwnd)?;
-        set_state(hwnd, Frame { view, findbar: fb, statusbar: sb, menus });
+        set_state(hwnd, Frame { titlebar: tb, view, findbar: fb, statusbar: sb, menus });
         app::window_opened(doc_id, hwnd);
         DragAcceptFiles(hwnd, true);
         let colors = settings::active_colors();
@@ -113,7 +120,7 @@ fn create_frame_window(
             0,
             (1000.0 * scale) as i32,
             (720.0 * scale) as i32,
-            SWP_NOMOVE | SWP_NOZORDER,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         layout_children(hwnd);
         update_title(hwnd);
@@ -122,6 +129,10 @@ fn create_frame_window(
         let _ = SetFocus(Some(view));
         Ok(hwnd)
     }
+}
+
+pub fn titlebar_of(hwnd: HWND) -> Option<HWND> {
+    with_state(hwnd, |f: &mut Frame| f.titlebar)
 }
 
 pub fn view_of(hwnd: HWND) -> Option<HWND> {
@@ -154,6 +165,9 @@ pub fn update_title(hwnd: HWND) {
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
     }
+    if let Some(tb) = titlebar_of(hwnd) {
+        titlebar::invalidate(tb);
+    }
 }
 
 pub fn update_status(hwnd: HWND) {
@@ -171,18 +185,15 @@ pub fn flash_status(hwnd: HWND, msg: &str) {
 }
 
 pub fn apply_theme(hwnd: HWND) {
-    let Some((view, fb, sb)) =
-        with_state(hwnd, |f: &mut Frame| (f.view, f.findbar, f.statusbar))
+    let Some((tb, view, fb, sb)) =
+        with_state(hwnd, |f: &mut Frame| (f.titlebar, f.view, f.findbar, f.statusbar))
     else {
         return;
     };
     let colors = settings::active_colors();
     settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
     crate::darkmode::apply_control(view, crate::darkmode::Part::Scrolling);
-    // The menu bar is drawn by `darkmode::menubar_proc`: repaint it with the new colors.
-    unsafe {
-        let _ = DrawMenuBar(hwnd);
-    }
+    titlebar::set_colors(tb, &colors);
     view::set_colors(view, colors);
     findbar::apply_theme(fb);
     statusbar::set_colors(sb, colors);
@@ -218,11 +229,12 @@ pub fn force_close(hwnd: HWND) {
 }
 
 fn layout_children(hwnd: HWND) {
-    let Some((view, fb, sb)) =
-        with_state(hwnd, |f: &mut Frame| (f.view, f.findbar, f.statusbar))
+    let Some((tb, view, fb, sb)) =
+        with_state(hwnd, |f: &mut Frame| (f.titlebar, f.view, f.findbar, f.statusbar))
     else {
         return;
     };
+    let tb_h = titlebar::height_px(hwnd);
     let fb_h = findbar::height_px(fb);
     let show_sb = settings::current().show_status_bar;
     let sb_h = statusbar::height_px(hwnd, show_sb);
@@ -231,17 +243,18 @@ fn layout_children(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut r);
         let w = (r.right - r.left).max(0);
         let h = (r.bottom - r.top).max(0);
+        let _ = MoveWindow(tb, 0, 0, w, tb_h.min(h), true);
         if fb_h > 0 {
             let _ = ShowWindow(fb, SW_SHOW);
-            let _ = MoveWindow(fb, 0, 0, w, fb_h, true);
+            let _ = MoveWindow(fb, 0, tb_h, w, fb_h, true);
         } else {
             let _ = ShowWindow(fb, SW_HIDE);
         }
-        let view_h = (h - fb_h - sb_h).max(0);
-        let _ = MoveWindow(view, 0, fb_h, w, view_h, true);
+        let view_h = (h - tb_h - fb_h - sb_h).max(0);
+        let _ = MoveWindow(view, 0, tb_h + fb_h, w, view_h, true);
         if show_sb && sb_h > 0 {
             let _ = ShowWindow(sb, SW_SHOW);
-            let _ = MoveWindow(sb, 0, fb_h + view_h, w, sb_h, true);
+            let _ = MoveWindow(sb, 0, tb_h + fb_h + view_h, w, sb_h, true);
         } else {
             let _ = ShowWindow(sb, SW_HIDE);
         }
@@ -325,12 +338,129 @@ fn command(hwnd: HWND, cmd: Command) {
     }
 }
 
+/// The mouse is over `hit` of the non-client area: the title bar's buttons light up, and the frame
+/// hears when the mouse leaves.
+unsafe fn nc_hover(hwnd: HWND, hit: u32) {
+    let Some(tb) = titlebar_of(hwnd) else { return };
+    titlebar::nc_mouse_move(tb, hit);
+    if is_caption_button(hit) {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE | TME_NONCLIENT,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        let _ = TrackMouseEvent(&mut tme);
+    }
+}
+
+fn is_caption_button(hit: u32) -> bool {
+    matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
+}
+
+/// Where `lparam`'s screen point is in the window: the system's answer for the borders, the top
+/// resize edge (which the caption covers), then the title bar's.
+unsafe fn nc_hit_test(hwnd: HWND, lparam: LPARAM) -> u32 {
+    let def = DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), lparam).0 as u32;
+    if def != HTCLIENT {
+        return def;
+    }
+    let Some(tb) = titlebar_of(hwnd) else { return def };
+    let mut pt = POINT { x: crate::util::lo(lparam.0), y: crate::util::hi(lparam.0) };
+    let _ = ScreenToClient(hwnd, &mut pt);
+    if !IsZoomed(hwnd).as_bool() && pt.y >= 0 && pt.y < titlebar::resize_band(hwnd) {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let corner = titlebar::resize_band(hwnd) * 2;
+        return if pt.x < corner {
+            HTTOPLEFT
+        } else if pt.x >= rc.right - corner {
+            HTTOPRIGHT
+        } else {
+            HTTOP
+        };
+    }
+    titlebar::hit_test(tb, pt)
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if let Some(r) = crate::darkmode::menubar_proc(hwnd, msg, wparam, lparam) {
-            return r;
-        }
         match msg {
+            WM_NCCALCSIZE if wparam.0 != 0 => {
+                // No caption: the client area starts at the window's top (below the frame's
+                // invisible border when maximized, which would otherwise be off the screen).
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let top = params.rgrc[0].top;
+                let r = DefWindowProcW(hwnd, msg, wparam, lparam);
+                params.rgrc[0].top = top;
+                if IsZoomed(hwnd).as_bool() {
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    params.rgrc[0].top +=
+                        GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+                r
+            }
+            WM_NCHITTEST => {
+                let hit = nc_hit_test(hwnd, lparam);
+                // The caption buttons' hover follows the hit test: over the maximize button
+                // Windows 11 keeps `WM_NCMOUSEMOVE` for its snap layouts. Only the mouse's own
+                // hit test counts (not `WindowFromPoint` and the like for another point).
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor).is_ok()
+                    && (cursor.x, cursor.y) == (crate::util::lo(lparam.0), crate::util::hi(lparam.0))
+                {
+                    nc_hover(hwnd, hit);
+                }
+                LRESULT(hit as isize)
+            }
+            WM_NCMOUSEMOVE => {
+                let hit = wparam.0 as u32;
+                nc_hover(hwnd, hit);
+                if is_caption_button(hit) {
+                    // The system would draw its own caption buttons there.
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCMOUSELEAVE => {
+                if let Some(tb) = titlebar_of(hwnd) {
+                    titlebar::nc_mouse_leave(tb);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if is_caption_button(wparam.0 as u32) => {
+                if let Some(tb) = titlebar_of(hwnd) {
+                    titlebar::nc_button_down(tb, wparam.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_NCLBUTTONUP if is_caption_button(wparam.0 as u32) => {
+                if let Some(tb) = titlebar_of(hwnd) {
+                    titlebar::nc_button_up(tb, wparam.0 as u32);
+                }
+                LRESULT(0)
+            }
+            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if is_caption_button(wparam.0 as u32) => {
+                LRESULT(0)
+            }
+            WM_NCACTIVATE => {
+                if let Some(tb) = titlebar_of(hwnd) {
+                    titlebar::set_active(tb, wparam.0 != 0);
+                }
+                // -1: the system does not repaint a caption that is not there.
+                DefWindowProcW(hwnd, msg, wparam, LPARAM(-1))
+            }
+            WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU => {
+                // Alt or F10 (lparam 0), Alt+letter (the letter), Alt+Space (the system menu).
+                match titlebar_of(hwnd) {
+                    Some(tb) if titlebar::key_menu(tb, lparam.0 as u16) => LRESULT(0),
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            WM_MENUSELECT => {
+                titlebar::on_menu_select(wparam, lparam);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_SIZE => {
                 layout_children(hwnd);
                 LRESULT(0)
@@ -444,7 +574,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_NCDESTROY => {
-                let _ = take_state::<Frame>(hwnd);
+                if let Some(f) = take_state::<Frame>(hwnd) {
+                    // The menu bar was never attached to the window, so it is not freed with it.
+                    let _ = DestroyMenu(f.menus.bar);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

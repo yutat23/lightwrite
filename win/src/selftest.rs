@@ -22,7 +22,9 @@ use lightwrite_editor::document::{
 use lightwrite_editor::settings::{AppSettings, Platform};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::UpdateWindow;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Input::Ime::{ATTR_INPUT, ATTR_TARGET_CONVERTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,7 +36,7 @@ use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
 use crate::util::{log, wide};
 use crate::view::View;
-use crate::{app, clipboard, darkmode, file, findbar, frame, grep, prefs, settings, statusbar, view};
+use crate::{app, clipboard, darkmode, file, findbar, frame, grep, prefs, settings, statusbar, titlebar, view};
 
 struct Checks {
     failed: usize,
@@ -422,6 +424,7 @@ pub fn start() -> Result<()> {
     file_and_status_checks(hwnd, view, &mut c);
     file_review_fix_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
+    titlebar_checks(hwnd, view, &mut c);
     findbar_checks(hwnd, view, &mut c);
     prefs_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
@@ -445,6 +448,92 @@ pub fn start() -> Result<()> {
 }
 
 /// Syntax highlighting, toggle comment through the language, and the display settings (4g).
+/// The title bar: no system menu bar, the menus' mnemonics, where the caption and its buttons
+/// are, the editor below it, Alt alone, and maximizing (the client area then starts at the top of
+/// the work area).
+fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    c.eq("mnemonic: Japanese", titlebar::split_mnemonic("ファイル(&F)"), ("ファイル".to_string(), Some('F')));
+    c.eq("mnemonic: inline", titlebar::split_mnemonic("&View"), ("View".to_string(), Some('V')));
+    c.eq("mnemonic: none", titlebar::split_mnemonic("Help"), ("Help".to_string(), None));
+    let tw = crate::chrome::text_width("ファイル", crate::chrome::Font::Ui, 12.0, 96);
+    c.check(&format!("menu title width ({tw})"), (20.0..80.0).contains(&tw));
+    let Some(tb) = frame::titlebar_of(frame_hwnd) else {
+        c.check("frame has a title bar", false);
+        return;
+    };
+    unsafe {
+        c.check("no system menu bar", GetMenu(frame_hwnd).is_invalid());
+        c.eq("menu for F", titlebar::menu_for_mnemonic(tb, 'f'), Some(0));
+        c.eq("menu for E", titlebar::menu_for_mnemonic(tb, 'E'), Some(1));
+        c.eq("menu for S", titlebar::menu_for_mnemonic(tb, 'S'), Some(2));
+        c.eq("menu for V", titlebar::menu_for_mnemonic(tb, 'V'), Some(3));
+        c.eq("no menu for Z", titlebar::menu_for_mnemonic(tb, 'Z'), None);
+
+        let layout = |c: &mut Checks, label: &str| {
+            let mut client = RECT::default();
+            let _ = GetClientRect(frame_hwnd, &mut client);
+            let mut tr = RECT::default();
+            let _ = GetWindowRect(tb, &mut tr);
+            let mut vr = RECT::default();
+            let _ = GetWindowRect(view, &mut vr);
+            let mut origin = POINT::default();
+            let _ = ClientToScreen(frame_hwnd, &mut origin);
+            let h = titlebar::height_px(frame_hwnd);
+            c.eq(&format!("{label}: title bar at the top"), (tr.left - origin.x, tr.top - origin.y), (0, 0));
+            c.eq(&format!("{label}: title bar size"), (tr.right - tr.left, tr.bottom - tr.top), (client.right, h));
+            c.check(&format!("{label}: editor below the title bar"), vr.top - origin.y >= h);
+            (client.right, h, origin)
+        };
+        let (w, h, origin) = layout(c, "title bar");
+        let s = |dip: i32| (dip as f32 * windows::Win32::UI::HiDpi::GetDpiForWindow(frame_hwnd) as f32 / 96.0).round() as i32;
+        let y = h / 2 + 2;
+        let hits = [
+            ("close", w - 2, HTCLOSE),
+            ("maximize", w - s(46) - 2, HTMAXBUTTON),
+            ("minimize", w - s(46) * 2 - 2, HTMINBUTTON),
+            ("icon", s(8), HTSYSMENU),
+            ("first menu", s(40) + s(12), HTCLIENT),
+            ("caption", w / 2, HTCAPTION),
+        ];
+        for (name, x, want) in hits {
+            c.eq(&format!("hit test: {name}"), titlebar::hit_test(tb, POINT { x, y }), want);
+        }
+        c.eq("hit test: below", titlebar::hit_test(tb, POINT { x: w / 2, y: h + 4 }), HTCLIENT);
+        let nc_hit = |x: i32, y: i32| {
+            let lp = (((origin.y + y) as u16 as isize) << 16) | ((origin.x + x) as u16 as isize);
+            SendMessageW(frame_hwnd, WM_NCHITTEST, None, Some(LPARAM(lp))).0 as u32
+        };
+        c.eq("frame hit test: caption", nc_hit(w / 2, y), HTCAPTION);
+        c.eq("frame hit test: top edge", nc_hit(w / 2, 1), HTTOP);
+        c.eq("frame hit test: close", nc_hit(w - 2, y), HTCLOSE);
+
+        // Alt alone: keyboard menu mode on the title bar, and again back to the editor.
+        let _ = SetFocus(Some(view));
+        let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+        c.check("Alt focuses the title bar", GetFocus() == tb);
+        let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+        c.check("Alt again gives the focus back", GetFocus() == view);
+
+        // The maximize button.
+        titlebar::nc_button_down(tb, HTMAXBUTTON);
+        titlebar::nc_button_up(tb, HTMAXBUTTON);
+        pump_messages_once();
+        c.check("maximize button maximizes", IsZoomed(frame_hwnd).as_bool());
+        if IsZoomed(frame_hwnd).as_bool() {
+            let (_, _, origin) = layout(c, "maximized");
+            let monitor = MonitorFromWindow(frame_hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(monitor, &mut mi);
+            c.eq("maximized: client starts at the work area's top", origin.y, mi.rcWork.top);
+            titlebar::nc_button_down(tb, HTMAXBUTTON);
+            titlebar::nc_button_up(tb, HTMAXBUTTON);
+            pump_messages_once();
+            c.check("maximize button restores", !IsZoomed(frame_hwnd).as_bool());
+        }
+    }
+    let _ = unsafe { SetFocus(Some(view)) };
+}
+
 fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     use lightwrite_core::syntax::TokenType;
     view::with_view(view, |v| {

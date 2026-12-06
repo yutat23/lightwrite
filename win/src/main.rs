@@ -55,6 +55,8 @@ mod statusbar;
 #[cfg(windows)]
 mod text;
 #[cfg(windows)]
+mod titlebar;
+#[cfg(windows)]
 mod util;
 #[cfg(windows)]
 mod view;

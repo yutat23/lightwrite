@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::commands;
 use crate::render::CellRenderer;
 use crate::util::log;
-use crate::{file, findbar, frame, grep, prefs, selftest, settings, shell, statusbar, view};
+use crate::{file, findbar, frame, grep, prefs, selftest, settings, shell, statusbar, titlebar, view};
 
 pub struct Shared {
     pub d2d: ID2D1Factory,
@@ -112,9 +112,7 @@ pub fn settings_changed() {
 
 /// Makes the standard parts (menus, scroll bars, controls) follow the editor theme's appearance.
 pub fn apply_app_appearance() {
-    let colors = settings::active_colors();
-    crate::darkmode::set_chrome_colors(&colors);
-    crate::darkmode::set_app_dark(colors.is_dark);
+    crate::darkmode::set_app_dark(settings::active_colors().is_dark);
 }
 
 pub fn refresh_theme_all_frames() {
@@ -177,6 +175,7 @@ fn start() -> Result<i32> {
         view::register()?;
         findbar::register()?;
         statusbar::register()?;
+        titlebar::register()?;
         grep::register()?;
         prefs::register()?;
         file::register_message_window()?;

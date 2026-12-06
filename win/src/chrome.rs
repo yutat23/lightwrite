@@ -32,6 +32,9 @@ pub mod glyph {
     pub const CHEVRON_UP: char = '\u{E70E}';
     pub const CLOSE: char = '\u{E8BB}';
     pub const SEARCH: char = '\u{E721}';
+    pub const MINIMIZE: char = '\u{E921}';
+    pub const MAXIMIZE: char = '\u{E922}';
+    pub const RESTORE: char = '\u{E923}';
 }
 
 /// The colors of the chrome, from the editor theme (or the system in high contrast).
@@ -131,7 +134,7 @@ pub enum Font {
 
 thread_local! {
     static TARGET: RefCell<Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)>> = const { RefCell::new(None) };
-    static FORMATS: RefCell<HashMap<(Font, u32), IDWriteTextFormat>> = RefCell::new(HashMap::new());
+    static FORMATS: RefCell<HashMap<(Font, u32, bool), IDWriteTextFormat>> = RefCell::new(HashMap::new());
     static ICON_FAMILY: RefCell<Option<&'static str>> = const { RefCell::new(None) };
     /// Targets lost in a row (a target that keeps failing must not repaint forever).
     static LOST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -163,8 +166,9 @@ fn icon_family() -> &'static str {
     })
 }
 
-fn text_format(font: Font, size_px: f32) -> Option<IDWriteTextFormat> {
-    let key = (font, (size_px * 4.0).round() as u32);
+/// A text format: centered, or (`leading`) left-aligned and cut with an ellipsis.
+fn text_format(font: Font, size_px: f32, leading: bool) -> Option<IDWriteTextFormat> {
+    let key = (font, (size_px * 4.0).round() as u32, leading);
     if let Some(f) = FORMATS.with(|m| m.borrow().get(&key).cloned()) {
         return Some(f);
     }
@@ -180,9 +184,15 @@ fn text_format(font: Font, size_px: f32) -> Option<IDWriteTextFormat> {
             .dw
             .CreateTextFormat(&family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size_px, w!("ja-jp"))
             .ok()?;
-        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt.SetTextAlignment(if leading { DWRITE_TEXT_ALIGNMENT_LEADING } else { DWRITE_TEXT_ALIGNMENT_CENTER });
         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if leading {
+            if let Ok(sign) = sh.dw.CreateEllipsisTrimmingSign(&fmt) {
+                let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                let _ = fmt.SetTrimming(&trim, &sign);
+            }
+        }
         fmt
     };
     FORMATS.with(|m| m.borrow_mut().insert(key, fmt.clone()));
@@ -238,7 +248,16 @@ impl Canvas<'_> {
 
     /// Draws one line of text centered in `r`.
     pub fn text(&self, r: D2D_RECT_F, s: &str, font: Font, size_dip: f32, c: D2D1_COLOR_F) {
-        let Some(fmt) = text_format(font, size_dip * self.scale) else { return };
+        self.draw_text(r, s, font, size_dip, c, false);
+    }
+
+    /// Draws one line of text left-aligned in `r`, cut with an ellipsis if it does not fit.
+    pub fn text_leading(&self, r: D2D_RECT_F, s: &str, font: Font, size_dip: f32, c: D2D1_COLOR_F) {
+        self.draw_text(r, s, font, size_dip, c, true);
+    }
+
+    fn draw_text(&self, r: D2D_RECT_F, s: &str, font: Font, size_dip: f32, c: D2D1_COLOR_F, leading: bool) {
+        let Some(fmt) = text_format(font, size_dip * self.scale, leading) else { return };
         let units: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             self.brush.SetColor(&c);
@@ -260,6 +279,21 @@ pub enum Painted {
     No,
     /// The target was lost while drawing: a new one is made next time, so paint again.
     Retry,
+}
+
+/// The width in pixels of one line of `s` at `size_dip` and `dpi`.
+pub fn text_width(s: &str, font: Font, size_dip: f32, dpi: u32) -> f32 {
+    let Some(fmt) = text_format(font, size_dip * dpi.max(96) as f32 / 96.0, false) else { return 0.0 };
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let sh = app::shared();
+    unsafe {
+        let Ok(layout) = sh.dw.CreateTextLayout(&units, &fmt, 1.0e6, 1.0e6) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut m).is_err() {
+            return 0.0;
+        }
+        m.widthIncludingTrailingWhitespace.ceil()
+    }
 }
 
 /// Binds the cached DC render target to `rc` of `hdc` and runs `f` between `BeginDraw` and

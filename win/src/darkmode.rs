@@ -1,5 +1,5 @@
-//! Dark mode for the Win32 standard parts: popup menus, the menu bar, scroll bars, buttons, check
-//! boxes, edits, combo boxes and list views.
+//! Dark mode for the Win32 standard parts: popup menus, scroll bars, buttons, check boxes, edits,
+//! combo boxes and list views. (The title bar and its menus are drawn by `titlebar.rs`.)
 //!
 //! Windows has no public API for this. The undocumented uxtheme exports that Explorer, Notepad++
 //! and PowerToys use are resolved here, and only here, on builds where their meaning is known
@@ -8,7 +8,7 @@
 //! is then `false` and the helpers do nothing.
 //!
 //! What the themes cannot do is drawn here: the text of check boxes and radio buttons (themed
-//! buttons ignore `WM_CTLCOLORBTN`'s text color) and the menu bar (`WM_UAHDRAWMENU*`).
+//! buttons ignore `WM_CTLCOLORBTN`'s text color).
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -23,8 +23,6 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-use crate::settings::ThemeColors;
 
 /// Windows 10 1809, the first build with dark mode for Win32 parts.
 const BUILD_1809: u32 = 17763;
@@ -55,28 +53,11 @@ struct Api {
     flush_menu_themes: unsafe extern "system" fn(),
 }
 
-/// Colors of the parts drawn here (menu bar), from the editor theme.
-#[derive(Clone, Copy)]
-pub struct ChromeColors {
-    pub bg: COLORREF,
-    pub fg: COLORREF,
-    pub muted: COLORREF,
-    pub hot: COLORREF,
-}
-
 thread_local! {
     static API: Cell<Option<Option<Api>>> = const { Cell::new(None) };
     /// The app's appearance (the editor theme is dark).
     static DARK: Cell<bool> = const { Cell::new(false) };
     static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
-    static CHROME: Cell<ChromeColors> = const {
-        Cell::new(ChromeColors {
-            bg: COLORREF(0x1F1F1F),
-            fg: COLORREF(0xE6E6E6),
-            muted: COLORREF(0x8A8A8A),
-            hot: COLORREF(0x3A3A3A),
-        })
-    };
 }
 
 fn api() -> Option<Api> {
@@ -179,23 +160,6 @@ pub fn set_app_dark(dark: bool) {
         (api.refresh_policy)();
         (api.flush_menu_themes)();
     }
-}
-
-/// Takes the colors of the parts drawn here from the editor theme.
-pub fn set_chrome_colors(colors: &ThemeColors) {
-    let c = |v: D2D1_COLOR_F| colorref(v);
-    CHROME.with(|ch| {
-        ch.set(ChromeColors {
-            bg: c(colors.gutter_bg),
-            fg: c(colors.fg),
-            muted: c(colors.gutter_fg),
-            hot: c(colors.current_line),
-        })
-    });
-}
-
-pub fn chrome_colors() -> ChromeColors {
-    CHROME.with(|c| c.get())
 }
 
 pub fn colorref(c: D2D1_COLOR_F) -> COLORREF {
@@ -395,138 +359,9 @@ pub unsafe fn custom_draw_button(nmcd: *const NMCUSTOMDRAW) -> Option<LRESULT> {
     Some(LRESULT(CDRF_SKIPDEFAULT as isize))
 }
 
-fn has(state: ODS_FLAGS, flag: ODS_FLAGS) -> bool {
-    state.0 & flag.0 != 0
-}
-
 /// The color halfway between `a` and `b` (disabled text).
 pub fn blend(a: COLORREF, b: COLORREF) -> COLORREF {
     let ch = |c: COLORREF, s: u32| (c.0 >> s) & 0xFF;
     let mix = |s: u32| ((ch(a, s) + ch(b, s)) / 2) << s;
     COLORREF(mix(0) | mix(8) | mix(16))
-}
-
-// MARK: Menu bar (`WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`)
-
-const WM_UAHDRAWMENU: u32 = 0x0091;
-const WM_UAHDRAWMENUITEM: u32 = 0x0092;
-
-#[repr(C)]
-struct UahMenu {
-    hmenu: HMENU,
-    hdc: HDC,
-    flags: u32,
-}
-
-#[repr(C)]
-struct UahMenuItem {
-    position: i32,
-    /// `UAHMENUITEMMETRICS` (a union of `SIZE[2]` and `SIZE[4]`).
-    metrics: [SIZE; 4],
-    /// `UAHMENUPOPUPMETRICS`.
-    popup: [u32; 5],
-}
-
-#[repr(C)]
-struct UahDrawMenuItem {
-    dis: DRAWITEMSTRUCT,
-    um: UahMenu,
-    umi: UahMenuItem,
-}
-
-/// The menu bar's rectangle, in window coordinates.
-unsafe fn menubar_rect(hwnd: HWND) -> Option<RECT> {
-    let mut mbi = MENUBARINFO { cbSize: size_of::<MENUBARINFO>() as u32, ..Default::default() };
-    GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mut mbi).ok()?;
-    let mut wr = RECT::default();
-    GetWindowRect(hwnd, &mut wr).ok()?;
-    let mut r = mbi.rcBar;
-    let _ = OffsetRect(&mut r, -wr.left, -wr.top);
-    Some(r)
-}
-
-/// Draws the one-pixel line Windows leaves between the menu bar and the client area.
-unsafe fn paint_menubar_line(hwnd: HWND) {
-    let mut client = RECT::default();
-    if GetClientRect(hwnd, &mut client).is_err() {
-        return;
-    }
-    let mut pts = [POINT { x: client.left, y: client.top }, POINT { x: client.right, y: client.bottom }];
-    MapWindowPoints(Some(hwnd), None, &mut pts);
-    let mut wr = RECT::default();
-    if GetWindowRect(hwnd, &mut wr).is_err() {
-        return;
-    }
-    let line = RECT {
-        left: pts[0].x - wr.left,
-        top: pts[0].y - wr.top - 1,
-        right: pts[1].x - wr.left,
-        bottom: pts[0].y - wr.top,
-    };
-    let hdc = GetWindowDC(Some(hwnd));
-    if hdc.is_invalid() {
-        return;
-    }
-    let brush = CreateSolidBrush(chrome_colors().bg);
-    FillRect(hdc, &line, brush);
-    let _ = DeleteObject(brush.into());
-    ReleaseDC(Some(hwnd), hdc);
-}
-
-/// Draws the menu bar dark. Call it first in the window procedure of a window with a menu bar;
-/// `Some` is the message's result.
-///
-/// # Safety
-/// Must be called from the window procedure of `hwnd` with that message's parameters.
-pub unsafe fn menubar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    if !active() {
-        return None;
-    }
-    match msg {
-        WM_UAHDRAWMENU => {
-            let um = &*(lparam.0 as *const UahMenu);
-            let rc = menubar_rect(hwnd)?;
-            let brush = CreateSolidBrush(chrome_colors().bg);
-            FillRect(um.hdc, &rc, brush);
-            let _ = DeleteObject(brush.into());
-            Some(LRESULT(0))
-        }
-        WM_UAHDRAWMENUITEM => {
-            let item = &mut *(lparam.0 as *mut UahDrawMenuItem);
-            let colors = chrome_colors();
-            let mut buf = [0u16; 256];
-            let mut info = MENUITEMINFOW {
-                cbSize: size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_STRING,
-                dwTypeData: PWSTR(buf.as_mut_ptr()),
-                cch: buf.len() as u32 - 1,
-                ..Default::default()
-            };
-            GetMenuItemInfoW(item.um.hmenu, item.umi.position as u32, true, &mut info).ok()?;
-            let mut text = buf[..info.cch as usize].to_vec();
-            let state = item.dis.itemState;
-            let hot = has(state, ODS_HOTLIGHT) || has(state, ODS_SELECTED);
-            let dim = has(state, ODS_INACTIVE) || has(state, ODS_GRAYED) || has(state, ODS_DISABLED);
-            let hdc = item.um.hdc;
-            let rc = item.dis.rcItem;
-            let brush = CreateSolidBrush(if hot { colors.hot } else { colors.bg });
-            FillRect(hdc, &rc, brush);
-            let _ = DeleteObject(brush.into());
-            let mut flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
-            if has(state, ODS_NOACCEL) {
-                flags |= DT_HIDEPREFIX;
-            }
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, if dim { colors.muted } else { colors.fg });
-            let mut r = rc;
-            DrawTextW(hdc, &mut text, &mut r, flags);
-            Some(LRESULT(0))
-        }
-        WM_NCPAINT | WM_NCACTIVATE => {
-            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
-            paint_menubar_line(hwnd);
-            Some(result)
-        }
-        _ => None,
-    }
 }
