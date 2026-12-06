@@ -846,7 +846,15 @@ struct SaveDialogEvents {
 }
 
 impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
-    fn OnFileOk(&self, _pfd: Ref<IFileDialog>) -> Result<()> {
+    fn OnFileOk(&self, pfd: Ref<IFileDialog>) -> Result<()> {
+        // The name is final: what was noted about another name, or about this one before the
+        // user said no and it went away, is not what the user agreed to overwrite.
+        let chosen = pfd.ok().ok().and_then(|d| unsafe { d.GetResult() }.ok()).and_then(|i| unsafe { shell_item_path(&i) });
+        let mut noted = self.noted.borrow_mut();
+        let keep = matches!((&*noted, &chosen), (Some((asked, _)), Some(path)) if asked == path && disk_stamp(path).is_some());
+        if !keep {
+            *noted = None;
+        }
         Ok(())
     }
     fn OnFolderChanging(&self, _pfd: Ref<IFileDialog>, _psifolder: Ref<IShellItem>) -> Result<()> {
