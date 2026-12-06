@@ -2447,6 +2447,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 layout_children(hwnd);
                 LRESULT(0)
             }
+            WM_SYSCOLORCHANGE => {
+                // A contrast theme changed (or was switched on or off): the system colors are new.
+                darkmode::refresh_high_contrast();
+                app::refresh_theme_all_frames();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_SETTINGCHANGE => {
                 let contrast = darkmode::refresh_high_contrast();
                 if settings::refresh_system_dark() | contrast {

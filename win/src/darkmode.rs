@@ -3,7 +3,7 @@
 //!
 //! Windows has no public API for this. The undocumented uxtheme exports that Explorer, Notepad++
 //! and PowerToys use are resolved here, and only here, on builds where their meaning is known
-//! (ordinal 135 is `AllowDarkModeForApp(BOOL)` on 1809 and `SetPreferredAppMode` from 1903). If
+//! (ordinal 135 is `AllowDarkModeForApp(bool)` on 1809 and `SetPreferredAppMode` from 1903). If
 //! they cannot be resolved, or high contrast is on, every part keeps the standard look: [`active`]
 //! is then `false` and the helpers do nothing.
 //!
@@ -36,12 +36,19 @@ const APP_MODE_FORCE_DARK: i32 = 2;
 const APP_MODE_FORCE_LIGHT: i32 = 3;
 
 #[derive(Clone, Copy)]
+enum AppMode {
+    /// 1809: `bool AllowDarkModeForApp(bool)`.
+    AllowForApp(unsafe extern "system" fn(bool) -> bool),
+    /// 1903 and later: `PreferredAppMode SetPreferredAppMode(PreferredAppMode)` (an `int` enum).
+    SetPreferred(unsafe extern "system" fn(i32) -> i32),
+}
+
+#[derive(Clone, Copy)]
 struct Api {
-    build: u32,
-    /// Ordinal 133 `AllowDarkModeForWindow(HWND, BOOL)`.
-    allow_dark_for_window: unsafe extern "system" fn(HWND, BOOL) -> BOOL,
-    /// Ordinal 135: `AllowDarkModeForApp(BOOL)` on 1809, `SetPreferredAppMode(int)` later.
-    app_mode: unsafe extern "system" fn(i32) -> i32,
+    /// Ordinal 133 `bool AllowDarkModeForWindow(HWND, bool)` (C++ `bool`, one byte).
+    allow_dark_for_window: unsafe extern "system" fn(HWND, bool) -> bool,
+    /// Ordinal 135, whose type depends on the build.
+    app_mode: AppMode,
     /// Ordinal 104 `RefreshImmersiveColorPolicyState()`.
     refresh_policy: unsafe extern "system" fn(),
     /// Ordinal 136 `FlushMenuThemes()`.
@@ -107,9 +114,12 @@ unsafe fn resolve() -> Option<Api> {
     let flush = ordinal(136)?;
     type Proc = unsafe extern "system" fn() -> isize;
     Some(Api {
-        build,
-        allow_dark_for_window: std::mem::transmute::<Proc, unsafe extern "system" fn(HWND, BOOL) -> BOOL>(allow),
-        app_mode: std::mem::transmute::<Proc, unsafe extern "system" fn(i32) -> i32>(mode),
+        allow_dark_for_window: std::mem::transmute::<Proc, unsafe extern "system" fn(HWND, bool) -> bool>(allow),
+        app_mode: if build >= BUILD_1903 {
+            AppMode::SetPreferred(std::mem::transmute::<Proc, unsafe extern "system" fn(i32) -> i32>(mode))
+        } else {
+            AppMode::AllowForApp(std::mem::transmute::<Proc, unsafe extern "system" fn(bool) -> bool>(mode))
+        },
         refresh_policy: std::mem::transmute::<Proc, unsafe extern "system" fn()>(refresh),
         flush_menu_themes: std::mem::transmute::<Proc, unsafe extern "system" fn()>(flush),
     })
@@ -158,10 +168,13 @@ pub fn set_app_dark(dark: bool) {
     let Some(api) = api() else { return };
     let on = active();
     unsafe {
-        if api.build >= BUILD_1903 {
-            let _ = (api.app_mode)(if on { APP_MODE_FORCE_DARK } else { APP_MODE_FORCE_LIGHT });
-        } else {
-            let _ = (api.app_mode)(on as i32);
+        match api.app_mode {
+            AppMode::SetPreferred(f) => {
+                let _ = f(if on { APP_MODE_FORCE_DARK } else { APP_MODE_FORCE_LIGHT });
+            }
+            AppMode::AllowForApp(f) => {
+                let _ = f(on);
+            }
         }
         (api.refresh_policy)();
         (api.flush_menu_themes)();
@@ -195,7 +208,7 @@ pub fn colorref(c: D2D1_COLOR_F) -> COLORREF {
 pub fn apply_window(hwnd: HWND) {
     if let Some(api) = api() {
         unsafe {
-            let _ = (api.allow_dark_for_window)(hwnd, active().into());
+            let _ = (api.allow_dark_for_window)(hwnd, active());
         }
     }
 }
@@ -229,7 +242,7 @@ pub fn apply_control(hwnd: HWND, part: Part) {
     };
     unsafe {
         if let Some(api) = api() {
-            let _ = (api.allow_dark_for_window)(hwnd, on.into());
+            let _ = (api.allow_dark_for_window)(hwnd, on);
         }
         let _ = SetWindowTheme(hwnd, name.unwrap_or(PCWSTR::null()), PCWSTR::null());
         if part == Part::ComboBox {
@@ -237,7 +250,7 @@ pub fn apply_control(hwnd: HWND, part: Part) {
             let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
             if GetComboBoxInfo(hwnd, &mut info).is_ok() && !info.hwndList.is_invalid() {
                 if let Some(api) = api() {
-                    let _ = (api.allow_dark_for_window)(info.hwndList, on.into());
+                    let _ = (api.allow_dark_for_window)(info.hwndList, on);
                 }
                 let list = if on { w!("DarkMode_Explorer") } else { PCWSTR::null() };
                 let _ = SetWindowTheme(info.hwndList, list, PCWSTR::null());
@@ -283,14 +296,6 @@ pub unsafe fn custom_draw_button(nmcd: *const NMCUSTOMDRAW) -> Option<LRESULT> {
     let rc = cd.rc;
     let parent = GetParent(hwnd).unwrap_or_default();
 
-    // Background and text color, as the parent paints the control.
-    let brush = SendMessageW(parent, WM_CTLCOLORBTN, Some(WPARAM(hdc.0 as usize)), Some(LPARAM(hwnd.0 as isize)));
-    let fg = GetTextColor(hdc);
-    let bg = GetBkColor(hdc);
-    if brush.0 != 0 {
-        FillRect(hdc, &rc, HBRUSH(brush.0 as *mut c_void));
-    }
-
     let disabled = cd.uItemState.contains(CDIS_DISABLED) || !IsWindowEnabled(hwnd).as_bool();
     let hot = cd.uItemState.contains(CDIS_HOT);
     let pressed = cd.uItemState.contains(CDIS_SELECTED);
@@ -313,17 +318,38 @@ pub unsafe fn custom_draw_button(nmcd: *const NMCUSTOMDRAW) -> Option<LRESULT> {
         };
     let part = if is_radio { BP_RADIOBUTTON.0 } else { BP_CHECKBOX.0 };
 
+    // Without the theme's box the check state could not be seen: leave the control to the system.
     let theme = OpenThemeData(Some(hwnd), w!("Button"));
-    let mut text_left = rc.left;
-    if !theme.is_invalid() {
-        if let Ok(size) = GetThemePartSize(theme, Some(hdc), part, state, None, TS_DRAW) {
-            let top = rc.top + (rc.bottom - rc.top - size.cy) / 2;
-            let glyph = RECT { left: rc.left, top, right: rc.left + size.cx, bottom: top + size.cy };
-            let _ = DrawThemeBackground(theme, hdc, part, state, &glyph, None);
-            text_left = glyph.right + (size.cx / 3).max(3);
-        }
-        let _ = CloseThemeData(theme);
+    if theme.is_invalid() {
+        return None;
     }
+    let Ok(size) = GetThemePartSize(theme, Some(hdc), part, state, None, TS_DRAW) else {
+        let _ = CloseThemeData(theme);
+        return None;
+    };
+
+    // Background and text color, as the parent paints the control.
+    let brush = SendMessageW(parent, WM_CTLCOLORBTN, Some(WPARAM(hdc.0 as usize)), Some(LPARAM(hwnd.0 as isize)));
+    let fg = GetTextColor(hdc);
+    let bg = GetBkColor(hdc);
+    if brush.0 != 0 {
+        FillRect(hdc, &rc, HBRUSH(brush.0 as *mut c_void));
+    }
+
+    let top = rc.top + (rc.bottom - rc.top - size.cy) / 2;
+    let mut glyph = RECT { left: rc.left, top, right: rc.left + size.cx, bottom: top + size.cy };
+    if DrawThemeBackground(theme, hdc, part, state, &glyph, None).is_err() {
+        let mut flags = if is_radio { DFCS_BUTTONRADIO } else { DFCS_BUTTONCHECK };
+        if checked == BST_CHECKED.0 {
+            flags |= DFCS_CHECKED;
+        }
+        if disabled {
+            flags |= DFCS_INACTIVE;
+        }
+        let _ = DrawFrameControl(hdc, &mut glyph, DFC_BUTTON, flags);
+    }
+    let _ = CloseThemeData(theme);
+    let text_left = glyph.right + (size.cx / 3).max(3);
 
     // Text.
     let len = GetWindowTextLengthW(hwnd);

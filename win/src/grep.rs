@@ -399,7 +399,8 @@ impl GrepPalette {
                 fg,
                 muted,
                 sel_bg,
-                sel_inactive_bg: window_bg,
+                // Keep the highlight: highlight text on the face color can be unreadable.
+                sel_inactive_bg: sel_bg,
                 sel_fg,
                 match_bg: sel_bg,
                 match_fg: sel_fg,
@@ -2034,6 +2035,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_TIMER if wparam.0 == TIMER_DRAIN => {
                 drain_events(hwnd);
                 LRESULT(0)
+            }
+            WM_SYSCOLORCHANGE => {
+                // A contrast theme changed (or was switched on or off): the system colors are new.
+                darkmode::refresh_high_contrast();
+                app::refresh_theme_all_frames();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SETTINGCHANGE => {
                 let contrast = darkmode::refresh_high_contrast();

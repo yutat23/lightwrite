@@ -411,6 +411,8 @@ struct BarPalette {
     is_dark: bool,
     bar_bg: COLORREF,
     edit_bg: COLORREF,
+    /// Text on `edit_bg` (high contrast pairs it with the window color, not the button face).
+    edit_fg: COLORREF,
     fg: COLORREF,
     muted: COLORREF,
     error_fg: COLORREF,
@@ -424,6 +426,7 @@ impl BarPalette {
             is_dark: colors.is_dark,
             bar_bg: d2d_to_colorref(chrome.bg),
             edit_bg: d2d_to_colorref(chrome.field),
+            edit_fg: d2d_to_colorref(chrome.field_fg),
             fg: d2d_to_colorref(chrome.fg),
             muted: d2d_to_colorref(if chrome.high_contrast { chrome.fg } else { colors.gutter_current }),
             error_fg: if chrome.high_contrast { d2d_to_colorref(chrome.fg) } else { error_fg },
@@ -1233,8 +1236,8 @@ const FIELD_ICON_W_DIP: i32 = 26;
 
 /// Paints the bar: background, the bottom separator, and the frames of the visible text fields.
 fn paint_bar(fb: HWND, hdc: HDC) {
-    let Some((c, dpi, shows_replace, palette)) = with_state(fb, |s: &mut FindBarState| {
-        (s.controls, s.dpi, s.shows_replace, s.brushes.chrome)
+    let Some((c, dpi, shows_replace, palette, gdi)) = with_state(fb, |s: &mut FindBarState| {
+        (s.controls, s.dpi, s.shows_replace, s.brushes.chrome, (s.brushes.bar_bg, s.brushes.edit_bg, s.brushes.border))
     }) else {
         return;
     };
@@ -1246,7 +1249,7 @@ fn paint_bar(fb: HWND, hdc: HDC) {
     let h = rc.bottom - rc.top;
     let layout = compute_findbar_layout(w, dpi, shows_replace);
     let focus = unsafe { GetFocus() };
-    chrome::paint(hdc, &rc, dpi, |cv| {
+    let painted = chrome::paint(hdc, &rc, dpi, |cv| {
         cv.fill(chrome::rect_f(0.0, 0.0, w as f32, h as f32), palette.bg);
         cv.fill(chrome::rect_f(0.0, (h - 1) as f32, w as f32, h as f32), palette.separator);
         for (field, edit, icon) in [(layout.find_edit, c.find_edit, true), (layout.replace_edit, c.replace_edit, false)] {
@@ -1259,17 +1262,30 @@ fn paint_bar(fb: HWND, hdc: HDC) {
             }
         }
     });
+    if painted != chrome::Painted::Yes {
+        // Without Direct2D: flat GDI fills, so the fields can still be seen.
+        let (bar_bg, edit_bg, border) = gdi;
+        unsafe {
+            FillRect(hdc, &rc, bar_bg);
+            FillRect(hdc, &RECT { top: rc.bottom - 1, ..rc }, border);
+            for r in [layout.find_edit, layout.replace_edit].into_iter().flatten() {
+                let fr = RECT { left: r.x, top: r.y, right: r.right(), bottom: r.y + r.h };
+                FillRect(hdc, &fr, edit_bg);
+                FrameRect(hdc, &fr, border);
+            }
+            if painted == chrome::Painted::Retry {
+                let _ = InvalidateRect(Some(fb), None, false);
+            }
+        }
+    }
 }
 
-/// How the bar draws one of its buttons, or `None` for the ones left to the system and `darkmode`
-/// (the 選択範囲内 check box, and everything in high contrast).
+/// How the bar draws one of its buttons (in high contrast too, with the system colors), or `None`
+/// for the 選択範囲内 check box, which is left to the system and `darkmode`.
 fn button_look(fb: HWND, button: HWND) -> Option<(chrome::Look<'static>, chrome::Palette, u32)> {
     use chrome::{glyph, Look};
     let (c, palette, dpi, shows_replace) =
         with_state(fb, |s: &mut FindBarState| (s.controls, s.brushes.chrome, s.dpi, s.shows_replace))?;
-    if palette.high_contrast {
-        return None;
-    }
     let look = match button {
         b if b == c.mode => Look::Icon(if shows_replace { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }),
         b if b == c.prev_btn => Look::Icon(glyph::CHEVRON_UP),
@@ -3282,7 +3298,7 @@ extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_CTLCOLOREDIT => {
                 let info = with_state(hwnd, |s: &mut FindBarState| {
-                    (s.brushes.palette.fg, s.brushes.palette.edit_bg, s.brushes.edit_bg)
+                    (s.brushes.palette.edit_fg, s.brushes.palette.edit_bg, s.brushes.edit_bg)
                 });
                 if let Some((fg, bg, brush)) = info {
                     let hdc = HDC(wparam.0 as *mut c_void);
@@ -3449,7 +3465,7 @@ extern "system" fn goto_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             }
             WM_CTLCOLOREDIT => {
                 let info = with_state(hwnd, |s: &mut GoToDialog| {
-                    (s.brushes.palette.fg, s.brushes.palette.edit_bg, s.brushes.edit_bg)
+                    (s.brushes.palette.edit_fg, s.brushes.palette.edit_bg, s.brushes.edit_bg)
                 });
                 if let Some((fg, bg, brush)) = info {
                     let hdc = HDC(wparam.0 as *mut c_void);

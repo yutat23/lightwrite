@@ -41,7 +41,12 @@ pub struct Palette {
     pub bg: D2D1_COLOR_F,
     /// Inside text fields and push buttons.
     pub field: D2D1_COLOR_F,
+    /// Text on `field` (text fields and push buttons).
+    pub field_fg: D2D1_COLOR_F,
+    /// Text and icons on `bg`.
     pub fg: D2D1_COLOR_F,
+    /// Text and icons on `hover`, `pressed` and `accent_soft` (high contrast's highlight text).
+    pub hot_fg: D2D1_COLOR_F,
     pub muted: D2D1_COLOR_F,
     pub border: D2D1_COLOR_F,
     pub hover: D2D1_COLOR_F,
@@ -70,13 +75,17 @@ fn sys(index: SYS_COLOR_INDEX) -> D2D1_COLOR_F {
 impl Palette {
     pub fn from_theme(colors: &ThemeColors) -> Self {
         if crate::darkmode::high_contrast() {
+            // Each color is used only with its pair: face/button text, window/window text,
+            // highlight/highlight text.
             let bg = sys(COLOR_BTNFACE);
             let fg = sys(COLOR_BTNTEXT);
             let hl = sys(COLOR_HIGHLIGHT);
             return Self {
                 bg,
                 field: sys(COLOR_WINDOW),
+                field_fg: sys(COLOR_WINDOWTEXT),
                 fg,
+                hot_fg: sys(COLOR_HIGHLIGHTTEXT),
                 muted: sys(COLOR_GRAYTEXT),
                 border: fg,
                 hover: hl,
@@ -93,7 +102,9 @@ impl Palette {
         Self {
             bg,
             field: colors.bg,
+            field_fg: fg,
             fg,
+            hot_fg: fg,
             muted: colors.gutter_fg,
             border: mix(colors.bg, fg, if colors.is_dark { 0.22 } else { 0.18 }),
             hover: mix(bg, fg, if colors.is_dark { 0.12 } else { 0.07 }),
@@ -122,6 +133,8 @@ thread_local! {
     static TARGET: RefCell<Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)>> = const { RefCell::new(None) };
     static FORMATS: RefCell<HashMap<(Font, u32), IDWriteTextFormat>> = RefCell::new(HashMap::new());
     static ICON_FAMILY: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+    /// Targets lost in a row (a target that keeps failing must not repaint forever).
+    static LOST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Segoe Fluent Icons where it is installed (Windows 11), else Segoe MDL2 Assets.
@@ -239,11 +252,21 @@ impl Canvas<'_> {
     }
 }
 
+/// What [`paint`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Painted {
+    Yes,
+    /// Nothing was drawn (no render target): draw another way.
+    No,
+    /// The target was lost while drawing: a new one is made next time, so paint again.
+    Retry,
+}
+
 /// Binds the cached DC render target to `rc` of `hdc` and runs `f` between `BeginDraw` and
 /// `EndDraw`. `dpi` sets [`Canvas::scale`].
-pub fn paint(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) {
+pub fn paint(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) -> Painted {
     if rc.right <= rc.left || rc.bottom <= rc.top {
-        return;
+        return Painted::Yes;
     }
     let target = TARGET.with(|t| {
         if t.borrow().is_none() {
@@ -251,18 +274,25 @@ pub fn paint(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) {
         }
         t.borrow().clone()
     });
-    let Some((rt, brush)) = target else { return };
+    let Some((rt, brush)) = target else { return Painted::No };
     unsafe {
         if rt.BindDC(hdc, rc).is_err() {
-            return;
+            return Painted::No;
         }
         rt.BeginDraw();
         f(&Canvas { rt: &rt, brush: &brush, scale: dpi.max(96) as f32 / 96.0 });
         if rt.EndDraw(None, None).is_err() {
             // D2DERR_RECREATE_TARGET and the like: make a new one next time.
             TARGET.with(|t| *t.borrow_mut() = None);
+            let lost = LOST.with(|l| {
+                l.set(l.get() + 1);
+                l.get()
+            });
+            return if lost <= 3 { Painted::Retry } else { Painted::No };
         }
     }
+    LOST.with(|l| l.set(0));
+    Painted::Yes
 }
 
 fn create_target() -> Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
@@ -317,7 +347,7 @@ pub unsafe fn draw_button(nmcd: *const NMCUSTOMDRAW, look: Look, palette: &Palet
         _ => String::new(),
     };
     let rc = cd.rc;
-    paint(cd.hdc, &rc, dpi, |c| {
+    let painted = paint(cd.hdc, &rc, dpi, |c| {
         let w = (rc.right - rc.left) as f32;
         let h = (rc.bottom - rc.top) as f32;
         let full = rect_f(0.0, 0.0, w, h);
@@ -326,42 +356,51 @@ pub unsafe fn draw_button(nmcd: *const NMCUSTOMDRAW, look: Look, palette: &Palet
         c.fill(full, palette.bg);
         match look {
             Look::Icon(g) => {
-                if pressed {
-                    c.fill_round(full, radius, palette.pressed);
-                } else if hot {
-                    c.fill_round(full, radius, palette.hover);
+                let mut ink = fg;
+                if pressed || hot {
+                    c.fill_round(full, radius, if pressed { palette.pressed } else { palette.hover });
+                    ink = if disabled { fg } else { palette.hot_fg };
                 }
-                c.icon(full, g, 12.0, fg);
+                c.icon(full, g, 12.0, ink);
             }
             Look::Toggle(text) => {
+                let mut ink = fg;
                 if checked {
                     c.fill_round(full, radius, palette.accent_soft);
                     c.stroke_round(full, radius, c.px(1.0), palette.accent);
-                } else if pressed {
-                    c.fill_round(full, radius, palette.pressed);
-                } else if hot {
-                    c.fill_round(full, radius, palette.hover);
+                    ink = palette.hot_fg;
+                } else if pressed || hot {
+                    c.fill_round(full, radius, if pressed { palette.pressed } else { palette.hover });
+                    ink = palette.hot_fg;
                 }
-                c.text(full, text, Font::Mono, 12.0, fg);
+                c.text(full, text, Font::Mono, 12.0, if disabled { palette.muted } else { ink });
             }
             Look::Push => {
-                let fill = if pressed {
-                    palette.pressed
+                let (fill, ink) = if pressed {
+                    (palette.pressed, palette.hot_fg)
                 } else if hot {
-                    palette.hover
+                    (palette.hover, palette.hot_fg)
                 } else {
-                    palette.field
+                    (palette.field, palette.field_fg)
                 };
                 c.fill_round(full, radius, fill);
                 c.stroke_round(full, radius, c.px(1.0), palette.border);
-                c.text(full, &label, Font::Ui, 12.0, fg);
+                c.text(full, &label, Font::Ui, 12.0, if disabled { palette.muted } else { ink });
             }
         }
         if focus {
             c.stroke_round(full, radius, c.px(2.0), palette.accent);
         }
     });
-    LRESULT(CDRF_SKIPDEFAULT as isize)
+    match painted {
+        Painted::Yes => LRESULT(CDRF_SKIPDEFAULT as isize),
+        Painted::No => LRESULT(CDRF_DODEFAULT as isize),
+        Painted::Retry => {
+            // Show the system's button now, and ours again with the new target.
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(CDRF_DODEFAULT as isize)
+        }
+    }
 }
 
 /// Draws a text field's frame around `r` (the field, not the EDIT inside it): rounded, with the

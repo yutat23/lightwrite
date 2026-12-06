@@ -404,6 +404,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 file::handle_drop_files(hwnd, HDROP(wparam.0 as *mut c_void));
                 LRESULT(0)
             }
+            WM_SYSCOLORCHANGE => {
+                // A contrast theme changed (or was switched on or off): the system colors are new.
+                crate::darkmode::refresh_high_contrast();
+                app::refresh_theme_all_frames();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_SETTINGCHANGE => {
                 let contrast = crate::darkmode::refresh_high_contrast();
                 if settings::refresh_system_dark() | contrast {
