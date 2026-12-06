@@ -201,7 +201,6 @@ pub fn apply_window(hwnd: HWND) {
 }
 
 /// What a control is, which decides the theme it gets.
-#[allow(dead_code)] // `ListView`, `Header` and `Spin` are for the Grep and Settings windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     /// Push buttons, check boxes, radio buttons.

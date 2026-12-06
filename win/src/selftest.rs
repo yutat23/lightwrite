@@ -22,6 +22,7 @@ use lightwrite_editor::document::{
 use lightwrite_editor::settings::{AppSettings, Platform};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Input::Ime::{ATTR_INPUT, ATTR_TARGET_CONVERTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,7 +34,7 @@ use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
 use crate::util::{log, wide};
 use crate::view::View;
-use crate::{app, clipboard, file, findbar, frame, grep, prefs, settings, statusbar, view};
+use crate::{app, clipboard, darkmode, file, findbar, frame, grep, prefs, settings, statusbar, view};
 
 struct Checks {
     failed: usize,
@@ -2020,6 +2021,33 @@ fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     c.eq("grep selection follows its row when folding", grep::selected_row_for_test(grep_hwnd), Some(2));
     c.check("grep unfold the first file", grep::toggle_row_for_test(grep_hwnd, 0));
     c.eq("grep selection follows its row when unfolding", grep::selected_row_for_test(grep_hwnd), Some(4));
+
+    // Dark / light theme switching on the open Grep window (controls, ListView, custom draw).
+    {
+        use lightwrite_editor::settings::AppearanceMode;
+        let prev_appearance = settings::current().appearance;
+        settings::update(|s| s.appearance = AppearanceMode::Dark);
+        grep::apply_theme();
+        unsafe {
+            let _ = UpdateWindow(grep_hwnd);
+        }
+        pump_messages_once();
+        c.check("grep dark appearance active", settings::is_dark());
+        c.eq(
+            "grep darkmode::active matches support",
+            darkmode::active(),
+            darkmode::supported() && !darkmode::high_contrast(),
+        );
+        settings::update(|s| s.appearance = AppearanceMode::Light);
+        grep::apply_theme();
+        unsafe {
+            let _ = UpdateWindow(grep_hwnd);
+        }
+        pump_messages_once();
+        c.check("grep light appearance active", !settings::is_dark());
+        c.check("grep darkmode inactive in light", !darkmode::active());
+        settings::update(|s| s.appearance = prev_appearance);
+    }
     if rows.len() == 5 {
         c.eq(
             "grep row 0 header a.txt",
@@ -2496,7 +2524,17 @@ fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     let reopened = prefs::open_window().ok();
     c.eq("prefs window is singleton", reopened, Some(dlg));
 
-    // Switch through all 4 tabs.
+    // Switch through all 4 pages via the navigation list box and verify page visibility.
+    c.eq("prefs nav item count", prefs::nav_item_count(dlg), 4);
+    c.check("prefs initial page 0 visible", prefs::is_page_visible(dlg, 0));
+    c.check("prefs initial page 1 hidden", !prefs::is_page_visible(dlg, 1));
+    for page in [1, 2, 3, 0] {
+        c.check(&format!("prefs nav select page {page}"), prefs::select_nav_item(dlg, page));
+        c.eq(&format!("prefs nav active page {page}"), prefs::active_tab(dlg), page);
+        let vis_ok = (0..4).all(|i| prefs::is_page_visible(dlg, i) == (i == page));
+        c.check(&format!("prefs nav visibility page {page}"), vis_ok);
+    }
+    // Direct page switch helper still works (used by Ctrl+Tab).
     for tab in [1, 2, 3, 0] {
         prefs::select_tab(dlg, tab);
         c.eq(&format!("prefs tab {tab}"), prefs::active_tab(dlg), tab);
@@ -2514,11 +2552,33 @@ fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     c.check("prefs appearance dark", prefs::select_combo_by_index(dlg, prefs::ID_APPEARANCE, 2));
     c.eq("prefs appearance is Dark", settings::current().appearance, AppearanceMode::Dark);
     c.check("prefs dark mode active", settings::is_dark());
+    c.eq(
+        "prefs darkmode::active in Dark",
+        darkmode::active(),
+        darkmode::supported() && !darkmode::high_contrast(),
+    );
     view::with_view(view, |v| c.check("view uses dark theme", v.colors.is_dark));
+    prefs::apply_theme();
+    for page in [0, 1, 2, 3, 0] {
+        prefs::select_nav_item(dlg, page);
+        unsafe {
+            let _ = UpdateWindow(dlg);
+        }
+        pump_messages_once();
+    }
 
     c.check("prefs appearance light", prefs::select_combo_by_index(dlg, prefs::ID_APPEARANCE, 1));
     c.eq("prefs appearance is Light", settings::current().appearance, AppearanceMode::Light);
+    c.check("prefs darkmode inactive in Light", !darkmode::active());
     view::with_view(view, |v| c.check("view uses light theme", !v.colors.is_dark));
+    prefs::apply_theme();
+    for page in [0, 1, 2, 3, 0] {
+        prefs::select_nav_item(dlg, page);
+        unsafe {
+            let _ = UpdateWindow(dlg);
+        }
+        pump_messages_once();
+    }
 
     let mono_items = prefs::combo_items(dlg, prefs::ID_FONT_NAME);
     c.check("prefs monospace font list populated", mono_items.len() >= 2);
