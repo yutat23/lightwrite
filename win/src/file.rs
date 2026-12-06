@@ -830,10 +830,18 @@ struct SaveAsChoice {
     encoding: TextEncoding,
     line_ending: LineEnding,
     has_bom: bool,
+    /// The file at `path` as the user agreed to overwrite it (noted before the dialog asked), or
+    /// `None` if there was none.
+    stamp: Option<DiskStamp>,
 }
 
+/// The file the save dialog last asked about overwriting, as it was before the question.
+type Noted = std::rc::Rc<std::cell::RefCell<Option<(PathBuf, Option<DiskStamp>)>>>;
+
 #[implement(IFileDialogEvents, IFileDialogControlEvents)]
-struct SaveDialogEvents;
+struct SaveDialogEvents {
+    noted: Noted,
+}
 
 impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
     fn OnFileOk(&self, _pfd: Ref<IFileDialog>) -> Result<()> {
@@ -861,9 +869,15 @@ impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
     fn OnOverwrite(
         &self,
         _pfd: Ref<IFileDialog>,
-        _psi: Ref<IShellItem>,
+        psi: Ref<IShellItem>,
     ) -> Result<FDE_OVERWRITE_RESPONSE> {
-        Err(E_NOTIMPL.into())
+        // Before the dialog asks: a change made while the question is up is then noticed when
+        // saving (`save_interactive`).
+        if let Some(path) = unsafe { shell_item_path(psi.ok()?) } {
+            let stamp = disk_stamp(&path);
+            *self.noted.borrow_mut() = Some((path, stamp));
+        }
+        Ok(FDEOR_DEFAULT)
     }
 }
 
@@ -914,9 +928,7 @@ fn run_save_as_dialog(
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
         let opts = dialog.GetOptions()?;
-        // No overwrite prompt here: `save_interactive` asks itself, after noting the file as it is
-        // (a change made while the question is up is then noticed).
-        dialog.SetOptions((opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST) & !FOS_OVERWRITEPROMPT)?;
+        dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)?;
         let specs = [
             COMDLG_FILTERSPEC { pszName: w!("テキストファイル (*.txt)"), pszSpec: w!("*.txt") },
             COMDLG_FILTERSPEC { pszName: w!("すべてのファイル (*.*)"), pszSpec: w!("*.*") },
@@ -970,7 +982,8 @@ fn run_save_as_dialog(
             if current_enc.supports_bom() { CDCS_ENABLEDVISIBLE } else { CDCS_VISIBLE },
         )?;
 
-        let events: IFileDialogEvents = SaveDialogEvents.into();
+        let noted: Noted = Default::default();
+        let events: IFileDialogEvents = SaveDialogEvents { noted: noted.clone() }.into();
         let cookie = dialog.Advise(&events)?;
         let show_res = dialog.Show(Some(owner));
         let _ = dialog.Unadvise(cookie);
@@ -996,11 +1009,18 @@ fn run_save_as_dialog(
         let chosen_bom = chosen_enc.supports_bom()
             && cust.GetCheckButtonState(ID_CHECK_BOM).map(|b| b.as_bool()).unwrap_or(false);
 
+        // The file as the dialog asked about it; one it did not ask about was not there when the
+        // name was chosen (as far as the dialog knew), so it is noted now.
+        let stamp = match noted.borrow_mut().take() {
+            Some((asked, stamp)) if asked == path => stamp,
+            _ => disk_stamp(&path),
+        };
         Ok(Some(SaveAsChoice {
             path,
             encoding: chosen_enc,
             line_ending: chosen_eol,
             has_bom: chosen_bom,
+            stamp,
         }))
     }
 }
@@ -1030,7 +1050,7 @@ pub fn save(frame_hwnd: HWND) -> bool {
     }
     let Some((path, opts)) = view::save_target(view_hwnd) else { return false };
     match path {
-        Some(p) => save_interactive(frame_hwnd, view_hwnd, load_generation(view_hwnd), &p, opts, false),
+        Some(p) => save_interactive(frame_hwnd, view_hwnd, load_generation(view_hwnd), &p, opts, None),
         None => save_as(frame_hwnd),
     }
 }
@@ -1064,7 +1084,7 @@ pub fn save_as(frame_hwnd: HWND) -> bool {
         }
     };
     let save_opts = SaveOptions::new(choice.encoding, choice.has_bom, choice.line_ending);
-    save_interactive(frame_hwnd, view_hwnd, before, &choice.path, save_opts, true)
+    save_interactive(frame_hwnd, view_hwnd, before, &choice.path, save_opts, Some(choice.stamp))
 }
 
 /// Save As onto a file open in another window would leave that window's document to save over
@@ -1104,8 +1124,11 @@ fn save_interactive(
     before: Option<u64>,
     path: &Path,
     mut options: SaveOptions,
-    new_name: bool,
+    // Save As: the file at `path` as the user agreed to overwrite it (`None` inside: there was
+    // none). `None`: saving the window's own file.
+    chosen: Option<Option<DiskStamp>>,
 ) -> bool {
+    let new_name = chosen.is_some();
     let unchanged = || {
         let same = !view::is_loading(view_hwnd) && load_generation(view_hwnd) == before;
         if !same {
@@ -1117,19 +1140,10 @@ fn save_interactive(
         return false;
     }
     // Not over a change made on disk without asking. `expected` is the file as the user last agreed
-    // to overwrite it: for Save As, as it was when the name was chosen (`None` inside: there was
+    // to overwrite it: for Save As, as it was when the dialog asked (`None` inside: there was
     // none); otherwise, as the window read or wrote it (`None`: no record, nothing to compare).
     // It is looked at again right before writing, since a question may be up for a while.
-    let mut expected = if new_name { Some(disk_stamp(path)) } else { view::with_view(view_hwnd, |v| v.disk_stamp).flatten().map(Some) };
-    // Save As onto a file that is there: asked here rather than by the save dialog, after the file
-    // was noted above.
-    if let Some(Some(_)) = expected.filter(|_| new_name) {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let question = format!("「{name}」は既にあります。上書きしますか？");
-        if !dialog::confirm(frame_hwnd, &question, "", "上書き(&O)") || !unchanged() {
-            return false;
-        }
-    }
+    let mut expected = chosen.or_else(|| view::with_view(view_hwnd, |v| v.disk_stamp).flatten().map(Some));
     // Every time, before the change is looked at: Save As onto a file that got opened in another
     // window meanwhile is refused.
     let mut disk_agreed = || loop {
