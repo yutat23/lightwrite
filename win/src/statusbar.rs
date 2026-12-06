@@ -692,7 +692,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let id = request.target_node.0;
                     sb.hits.iter().find(|&&(item, ..)| NODE_ITEM + item as u64 == id).map(|&(item, a, _)| (item, a * sb.scale()))
                 });
-                if let Some(Some((item, x))) = target {
+                // Not while the bar is hidden (a screen reader may still hold its items).
+                if let Some(Some((item, x))) = target.filter(|_| IsWindowVisible(hwnd).as_bool()) {
                     open_menu(hwnd, item, x as i32);
                 }
                 LRESULT(0)

@@ -166,7 +166,7 @@ pub fn unregister(root: &str, exe: &Path) -> Result<()> {
     for key in [OPEN_VERB, GREP_VERB, GREP_BACKGROUND_VERB] {
         delete_tree(&format!(r"{root}\{key}"))?;
     }
-    delete_tree(&registered_key(root))?;
+    forget_registered(&registered_key(root))?;
     notify();
     Ok(())
 }
@@ -217,6 +217,34 @@ fn delete_tree(path: &str) -> Result<()> {
     let path = HSTRING::from(path);
     let e = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &path) };
     if e == ERROR_FILE_NOT_FOUND { Ok(()) } else { check(e) }
+}
+
+/// Removes the registered executable's name, and its key if nothing else is kept there (the key
+/// may hold other values, such as later settings, which stay).
+fn forget_registered(path: &str) -> Result<()> {
+    let key_path = HSTRING::from(path);
+    let name = HSTRING::from(REGISTERED_EXE);
+    unsafe {
+        let e = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key_path, &name);
+        if e != ERROR_FILE_NOT_FOUND {
+            check(e)?;
+        }
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &key_path, None, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return Ok(());
+        }
+        let (mut subkeys, mut values) = (0u32, 0u32);
+        let e = RegQueryInfoKeyW(key, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None);
+        let _ = RegCloseKey(key);
+        check(e)?;
+        if subkeys == 0 && values == 0 {
+            let e = RegDeleteKeyW(HKEY_CURRENT_USER, &key_path);
+            if e != ERROR_FILE_NOT_FOUND {
+                check(e)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads a `REG_SZ` value under HKCU (`None` is the default value). For the self-test.

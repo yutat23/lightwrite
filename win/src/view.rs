@@ -394,6 +394,10 @@ pub fn menu_state(view: HWND) -> Option<(bool, Option<String>)> {
 /// The settings changed (`frame::apply_settings`).
 pub fn apply_settings(view: HWND) {
     with_view(view, |v: &mut View| v.apply_settings());
+    // The text may have moved under a composition (wrapping, the scroll bar lanes, the font).
+    if has_comp(view) {
+        update_ime_windows(view);
+    }
 }
 
 pub fn command(view: HWND, cmd: Command) {

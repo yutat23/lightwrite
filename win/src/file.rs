@@ -991,6 +991,7 @@ unsafe fn shell_item_path(item: &IShellItem) -> Option<PathBuf> {
 /// Refuses to save while a background load is in progress.
 pub fn save(frame_hwnd: HWND) -> bool {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return false };
+    commit_composition(view_hwnd);
     if view::is_loading(view_hwnd) {
         frame::flash_status(frame_hwnd, "読み込み中は保存できません");
         return false;
@@ -1006,6 +1007,7 @@ pub fn save(frame_hwnd: HWND) -> bool {
 /// Refuses to save while a background load is in progress.
 pub fn save_as(frame_hwnd: HWND) -> bool {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return false };
+    commit_composition(view_hwnd);
     if view::is_loading(view_hwnd) {
         frame::flash_status(frame_hwnd, "読み込み中は保存できません");
         return false;
@@ -1029,8 +1031,29 @@ pub fn save_as(frame_hwnd: HWND) -> bool {
             return false;
         }
     };
+    // A file open in another window: saving over it here would leave that window's document to
+    // save over this one later, without a word.
+    if open_elsewhere(frame_hwnd, &choice.path) {
+        let name = choice.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        show_error(frame_hwnd, &format!("「{name}」はほかのウィンドウで開いているため、この名前では保存できません。"));
+        return false;
+    }
     let save_opts = SaveOptions::new(choice.encoding, choice.has_bom, choice.line_ending);
     save_interactive(frame_hwnd, view_hwnd, before, &choice.path, save_opts)
+}
+
+/// Whether `path` is open (or loading) in a window other than `frame_hwnd`.
+pub fn open_elsewhere(frame_hwnd: HWND, path: &Path) -> bool {
+    find_open_frame_for_path(path).is_some_and(|other| other != frame_hwnd)
+}
+
+/// Text still being composed (IME) becomes part of the document before it is saved or its
+/// changes are asked about: a close from the title bar or the menus leaves the editor's focus, so
+/// the IME has not committed it.
+fn commit_composition(view_hwnd: HWND) {
+    if crate::ime::has_comp(view_hwnd) {
+        crate::ime::complete_composition(view_hwnd);
+    }
 }
 
 /// Which load the window's document came from (`None`: no window): changes when another file is
@@ -1189,6 +1212,7 @@ pub fn handle_drop_files(frame_hwnd: HWND, hdrop: HDROP) {
 /// Returns `true` if the window may be closed, `false` if closing was cancelled or saving failed.
 pub fn confirm_close(frame_hwnd: HWND) -> bool {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return true };
+    commit_composition(view_hwnd);
     let Some((name, dirty)) = view::title_info(view_hwnd) else { return true };
     if !dirty {
         return true;

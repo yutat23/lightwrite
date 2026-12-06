@@ -1269,6 +1269,7 @@ fn file_review_fix_checks(_frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             let reopened_a = file::open_path_in_app(None, alt_case_a);
             c.eq("item3: committed path reuses existing frame", reopened_a.ok(), Some(f3a));
             c.eq("item3: no extra frame for committed path", app::open_frames().len(), frames_before);
+            c.check("save as: the window's own file is not elsewhere", !file::open_elsewhere(f3a, &doc_a));
 
             // Also test a window that is still loading doc_b (pending_load_path only).
             if let Ok(f3b) = frame::open(None) {
@@ -1284,6 +1285,8 @@ fn file_review_fix_checks(_frame_hwnd: HWND, view: HWND, c: &mut Checks) {
                         app::open_frames().len(),
                         frames_with_b,
                     );
+                    c.check("save as: a file open in another window is refused", file::open_elsewhere(f3b, &doc_a));
+                    c.check("save as: a file loading in another window is refused", file::open_elsewhere(f3a, &doc_b));
                     view::cancel_load(v3b);
                 }
                 frame::force_close(f3b);
@@ -2602,6 +2605,13 @@ fn shell_checks(c: &mut Checks) {
     let _ = shell::register(&format!(r"{root}\Other"), &exe);
     c.check("unregister", shell::unregister(&root, &exe).is_ok());
     c.check("unregister twice", shell::unregister(&root, &exe).is_ok());
+    c.check("registered key removed when empty", !shell::exists(&format!(r"{root}\Software\LightWrite")));
+    // Something else kept beside the registered name stays.
+    c.check("register again", shell::register(&root, &exe).is_ok());
+    shell::set_for_test(&format!(r"{root}\Software\LightWrite"), Some("Other"), "kept");
+    c.check("unregister beside another value", shell::unregister(&root, &exe).is_ok());
+    c.eq("other value kept", shell::read(&format!(r"{root}\Software\LightWrite"), Some("Other")), Some("kept".to_string()));
+    c.eq("registered name removed", shell::read(&format!(r"{root}\Software\LightWrite"), Some("RegisteredExe")), None);
     for key in [r"Applications\lightwrite.exe", r"*\OpenWithList\lightwrite.exe", r"*\shell\LightWrite.Open", r"Directory\shell\LightWrite.Grep", r"Directory\Background\shell\LightWrite.Grep"] {
         c.check(&format!("unregistered {key}"), !shell::exists(&format!(r"{root}\{key}")));
     }
