@@ -13,6 +13,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod backdrop;
+#[cfg(windows)]
 mod chrome;
 #[cfg(windows)]
 mod clipboard;

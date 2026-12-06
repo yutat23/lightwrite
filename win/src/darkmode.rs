@@ -71,6 +71,11 @@ fn api() -> Option<Api> {
     })
 }
 
+/// The Windows build number (0 if it cannot be read).
+pub fn build() -> u32 {
+    unsafe { build_number() }.unwrap_or(0)
+}
+
 /// The Windows build number (`RtlGetNtVersionNumbers`, which is not subject to the manifest's
 /// version lie).
 unsafe fn build_number() -> Option<u32> {

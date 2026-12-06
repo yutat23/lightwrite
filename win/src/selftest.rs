@@ -487,6 +487,23 @@ fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         let (w, h, origin) = layout(c, "title bar");
         let s = |dip: i32| (dip as f32 * windows::Win32::UI::HiDpi::GetDpiForWindow(frame_hwnd) as f32 / 96.0).round() as i32;
         let y = h / 2 + 2;
+        // Over the backdrop (Mica, Windows 11 22H2 and later) the caption buttons are the system's.
+        let mica = frame::backdrop(frame_hwnd, None);
+        c.eq("backdrop where it can be used", mica, crate::backdrop::available());
+        if mica {
+            let nc_hit = |x: i32, y: i32| {
+                let lp = (((origin.y + y) as u16 as isize) << 16) | ((origin.x + x) as u16 as isize);
+                SendMessageW(frame_hwnd, WM_NCHITTEST, None, Some(LPARAM(lp))).0 as u32
+            };
+            c.eq("backdrop: title bar leaves the buttons to the system", titlebar::hit_test(tb, POINT { x: w - 2, y }), HTCAPTION);
+            c.eq("backdrop: the system's close button", nc_hit(w - s(23), s(12)), HTCLOSE);
+            c.eq("backdrop: the system's maximize button", nc_hit(w - s(46) - s(23), s(12)), HTMAXBUTTON);
+            c.eq("backdrop: the system's minimize button", nc_hit(w - s(92) - s(23), s(12)), HTMINBUTTON);
+            c.eq("backdrop: caption", nc_hit(w / 2, y), HTCAPTION);
+            c.eq("backdrop: menu title", titlebar::hit_test(tb, POINT { x: s(40) + s(12), y }), HTCLIENT);
+            c.check("backdrop: off on request", !frame::backdrop(frame_hwnd, Some(false)));
+        }
+        // The title bar's own buttons (without the backdrop) from here on.
         let hits = [
             ("close", w - 2, HTCLOSE),
             ("maximize", w - s(46) - 2, HTMAXBUTTON),
@@ -579,6 +596,9 @@ fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.eq("narrow: mnemonic still works", titlebar::menu_for_mnemonic(tb, 'V'), Some(3));
         let _ = SetWindowPos(frame_hwnd, None, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
         c.check("wide again: menus not folded", !titlebar::is_folded(tb));
+        if mica {
+            c.check("backdrop: on again", frame::backdrop(frame_hwnd, Some(true)));
+        }
     }
     let _ = unsafe { SetFocus(Some(view)) };
 }

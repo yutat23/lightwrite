@@ -136,6 +136,8 @@ pub enum Font {
 
 thread_local! {
     static TARGET: RefCell<Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)>> = const { RefCell::new(None) };
+    /// The same with an alpha channel, for parts over the window's backdrop (Mica).
+    static ALPHA_TARGET: RefCell<Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)>> = const { RefCell::new(None) };
     static FORMATS: RefCell<HashMap<(Font, u32, bool), IDWriteTextFormat>> = RefCell::new(HashMap::new());
     static ICON_FAMILY: RefCell<Option<&'static str>> = const { RefCell::new(None) };
     /// Targets lost in a row (a target that keeps failing must not repaint forever).
@@ -249,6 +251,11 @@ impl Canvas<'_> {
     }
 
     /// Draws one line of text centered in `r`.
+    /// Sets every pixel to `c`, alpha included (with [`paint_alpha`], transparent shows the backdrop).
+    pub fn clear(&self, c: D2D1_COLOR_F) {
+        unsafe { self.rt.Clear(Some(&c)) };
+    }
+
     pub fn text(&self, r: D2D_RECT_F, s: &str, font: Font, size_dip: f32, c: D2D1_COLOR_F) {
         self.draw_text(r, s, font, size_dip, c, false);
     }
@@ -301,12 +308,25 @@ pub fn text_width(s: &str, font: Font, size_dip: f32, dpi: u32) -> f32 {
 /// Binds the cached DC render target to `rc` of `hdc` and runs `f` between `BeginDraw` and
 /// `EndDraw`. `dpi` sets [`Canvas::scale`].
 pub fn paint(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) -> Painted {
+    paint_with(&TARGET, false, hdc, rc, dpi, f)
+}
+
+/// [`paint`] onto a 32-bit DIB whose alpha is kept (a buffered paint over the window's backdrop):
+/// what `f` leaves clear shows the backdrop. Text is antialiased in grayscale (ClearType needs an
+/// opaque background).
+pub fn paint_alpha(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) -> Painted {
+    paint_with(&ALPHA_TARGET, true, hdc, rc, dpi, f)
+}
+
+type Slot = std::thread::LocalKey<RefCell<Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)>>>;
+
+fn paint_with(slot: &'static Slot, alpha: bool, hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) -> Painted {
     if rc.right <= rc.left || rc.bottom <= rc.top {
         return Painted::Yes;
     }
-    let target = TARGET.with(|t| {
+    let target = slot.with(|t| {
         if t.borrow().is_none() {
-            *t.borrow_mut() = create_target();
+            *t.borrow_mut() = create_target(alpha);
         }
         t.borrow().clone()
     });
@@ -319,7 +339,7 @@ pub fn paint(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) -> Painted 
         f(&Canvas { rt: &rt, brush: &brush, scale: dpi.max(96) as f32 / 96.0 });
         if rt.EndDraw(None, None).is_err() {
             // D2DERR_RECREATE_TARGET and the like: make a new one next time.
-            TARGET.with(|t| *t.borrow_mut() = None);
+            slot.with(|t| *t.borrow_mut() = None);
             let lost = LOST.with(|l| {
                 l.set(l.get() + 1);
                 l.get()
@@ -331,11 +351,12 @@ pub fn paint(hdc: HDC, rc: &RECT, dpi: u32, f: impl FnOnce(&Canvas)) -> Painted 
     Painted::Yes
 }
 
-fn create_target() -> Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
+fn create_target(alpha: bool) -> Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
     let sh = app::shared();
+    let mode = if alpha { D2D1_ALPHA_MODE_PREMULTIPLIED } else { D2D1_ALPHA_MODE_IGNORE };
     let props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: mode },
         dpiX: 96.0,
         dpiY: 96.0,
         usage: D2D1_RENDER_TARGET_USAGE_NONE,
@@ -343,6 +364,9 @@ fn create_target() -> Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
     };
     unsafe {
         let rt = sh.d2d.CreateDCRenderTarget(&props).ok()?;
+        if alpha {
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
         let brush = rt.CreateSolidColorBrush(&color(0), None).ok()?;
         Some((rt, brush))
     }

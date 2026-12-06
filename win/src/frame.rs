@@ -31,6 +31,10 @@ pub struct Frame {
     pub findbar: HWND,
     pub statusbar: HWND,
     pub menus: MenuHandles,
+    /// The title bar's height the backdrop (Mica) was extended by, if it is on.
+    pub mica_top: Option<i32>,
+    /// Mica may be used (the self-test turns it off to test the title bar's own buttons).
+    pub mica_allowed: bool,
 }
 
 pub fn register() -> Result<()> {
@@ -124,11 +128,12 @@ fn create_frame_window(
                 return Err(e);
             }
         };
-        set_state(hwnd, Frame { titlebar: tb, view, findbar: fb, statusbar: sb, menus });
+        set_state(hwnd, Frame { titlebar: tb, view, findbar: fb, statusbar: sb, menus, mica_top: None, mica_allowed: true });
         app::window_opened(doc_id, hwnd);
         DragAcceptFiles(hwnd, true);
         let colors = settings::active_colors();
         settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
+        update_backdrop(hwnd, true);
 
         // Size in DIPs scaled to the window's monitor.
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
@@ -212,6 +217,7 @@ pub fn apply_theme(hwnd: HWND) {
     let colors = settings::active_colors();
     settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
     titlebar::set_colors(tb, &colors);
+    update_backdrop(hwnd, true);
     view::set_colors(view, colors);
     findbar::apply_theme(fb);
     statusbar::set_colors(sb, colors);
@@ -246,6 +252,31 @@ pub fn force_close(hwnd: HWND) {
     }
 }
 
+/// Turns Mica on behind the title bar where it can be used (`backdrop.rs`), or off. `force`: ask
+/// again (the theme or high contrast changed); otherwise only a new title bar height is applied.
+fn update_backdrop(hwnd: HWND, force: bool) {
+    let Some((tb, top, allowed)) = with_state(hwnd, |f: &mut Frame| (f.titlebar, f.mica_top, f.mica_allowed)) else { return };
+    let h = titlebar::height_px(hwnd);
+    if !force && top.is_none_or(|t| t == h) {
+        return;
+    }
+    let on = crate::backdrop::apply(hwnd, h, allowed);
+    with_state(hwnd, |f: &mut Frame| f.mica_top = on.then_some(h));
+    titlebar::set_mica(tb, on);
+}
+
+/// Whether the title bar is over the backdrop now; with `allow`, first allows it or not.
+pub fn backdrop(hwnd: HWND, allow: Option<bool>) -> bool {
+    if let Some(allow) = allow {
+        with_state(hwnd, |f: &mut Frame| f.mica_allowed = allow);
+        update_backdrop(hwnd, true);
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+        }
+    }
+    mica(hwnd)
+}
+
 fn layout_children(hwnd: HWND) {
     let Some((tb, view, fb, sb)) =
         with_state(hwnd, |f: &mut Frame| (f.titlebar, f.view, f.findbar, f.statusbar))
@@ -253,6 +284,7 @@ fn layout_children(hwnd: HWND) {
         return;
     };
     let tb_h = titlebar::height_px(hwnd);
+    update_backdrop(hwnd, false);
     let fb_h = findbar::height_px(fb);
     let show_sb = settings::current().show_status_bar;
     let sb_h = statusbar::height_px(hwnd, show_sb);
@@ -439,8 +471,21 @@ unsafe fn nc_hit_test(hwnd: HWND, lparam: LPARAM) -> u32 {
     titlebar::hit_test(tb, pt)
 }
 
+/// Whether the title bar is over the backdrop, with the system's caption buttons (`backdrop.rs`).
+fn mica(hwnd: HWND) -> bool {
+    with_state(hwnd, |f: &mut Frame| f.mica_top.is_some()) == Some(true)
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        // Over the backdrop the caption buttons are the system's: DWM hit-tests them and shows
+        // their hover (and the snap layouts) first.
+        if mica(hwnd) {
+            let mut r = LRESULT(0);
+            if windows::Win32::Graphics::Dwm::DwmDefWindowProc(hwnd, msg, wparam, lparam, &mut r).as_bool() {
+                return r;
+            }
+        }
         match msg {
             WM_NCCALCSIZE if wparam.0 != 0 => {
                 // No caption: the client area starts at the window's top (below the frame's
@@ -473,7 +518,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_NCMOUSEMOVE => {
                 let hit = wparam.0 as u32;
                 nc_hover(hwnd, hit);
-                if is_caption_button(hit) {
+                if is_caption_button(hit) && !mica(hwnd) {
                     // The system would draw its own caption buttons there.
                     return LRESULT(0);
                 }
@@ -485,19 +530,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if is_caption_button(wparam.0 as u32) => {
+            // The title bar's own buttons (the system's over the backdrop take the default).
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if is_caption_button(wparam.0 as u32) && !mica(hwnd) => {
                 if let Some(tb) = titlebar_of(hwnd) {
                     titlebar::nc_button_down(tb, wparam.0 as u32);
                 }
                 LRESULT(0)
             }
-            WM_NCLBUTTONUP if is_caption_button(wparam.0 as u32) => {
+            WM_NCLBUTTONUP if is_caption_button(wparam.0 as u32) && !mica(hwnd) => {
                 if let Some(tb) = titlebar_of(hwnd) {
                     titlebar::nc_button_up(tb, wparam.0 as u32);
                 }
                 LRESULT(0)
             }
-            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if is_caption_button(wparam.0 as u32) => {
+            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if is_caption_button(wparam.0 as u32) && !mica(hwnd) => {
                 LRESULT(0)
             }
             // A caption button is held: the frame has the mouse (see `titlebar::nc_button_down`).

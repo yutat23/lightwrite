@@ -24,7 +24,10 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::UI::Controls::{
+    BeginBufferedPaint, BufferedPaintInit, EndBufferedPaint, BPBF_TOPDOWNDIB, BPPF_ERASE, BP_PAINTPARAMS, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -87,6 +90,10 @@ struct TitleBar {
     active: bool,
     tracking_leave: bool,
     icon: HICON,
+    /// The theme is dark (the backdrop's tint follows it).
+    dark: bool,
+    /// Drawn over the window's backdrop (Mica, `backdrop.rs`): the background is left clear.
+    mica: bool,
 }
 
 impl TitleBar {
@@ -189,6 +196,8 @@ pub fn register() -> Result<()> {
         if RegisterClassW(&wc) == 0 {
             return Err(Error::from_thread());
         }
+        // For drawing over the backdrop (`paint`); the UI thread's, kept for the process.
+        let _ = BufferedPaintInit();
         Ok(())
     }
 }
@@ -253,6 +262,8 @@ pub fn create(frame: HWND, bar: HMENU) -> Result<HWND> {
             open: None,
             keyboard: None,
             restore_focus: HWND::default(),
+            dark: false,
+            mica: false,
             active: true,
             tracking_leave: false,
             icon: load_icon(dpi),
@@ -292,8 +303,35 @@ pub fn resize_band(hwnd: HWND) -> i32 {
 
 pub fn set_colors(tb: HWND, colors: &crate::settings::ThemeColors) {
     let palette = Palette::from_theme(colors);
-    with_state(tb, |t: &mut TitleBar| t.palette = palette);
+    with_state(tb, |t: &mut TitleBar| {
+        t.palette = palette;
+        t.dark = colors.is_dark;
+    });
     invalidate(tb);
+}
+
+/// Whether the title bar is drawn over the window's backdrop (Mica) or in the theme's colours.
+/// Over the backdrop the minimize, maximize and close buttons are the system's: it draws them in
+/// the frame's extended area, under what the title bar draws, so the title bar leaves them clear.
+pub fn set_mica(tb: HWND, on: bool) {
+    if with_state(tb, |t: &mut TitleBar| std::mem::replace(&mut t.mica, on) != on) == Some(true) {
+        invalidate(tb);
+    }
+}
+
+/// The colours over Mica: the background clear, text and hover as Windows 11 draws them on its
+/// backdrop (black or white, the hover a faint wash of it), the rest the theme's.
+fn over_backdrop(p: Palette, dark: bool) -> Palette {
+    let ink = |a: f32| if dark { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a } } else { D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a } };
+    Palette {
+        bg: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+        fg: ink(if dark { 1.0 } else { 0.9 }),
+        hot_fg: ink(if dark { 1.0 } else { 0.9 }),
+        muted: ink(if dark { 0.6 } else { 0.5 }),
+        hover: ink(if dark { 0.07 } else { 0.06 }),
+        pressed: ink(0.04),
+        ..p
+    }
 }
 
 pub fn invalidate(tb: HWND) {
@@ -314,7 +352,8 @@ pub fn hit_test(tb: HWND, pt: POINT) -> u32 {
     let Some((items_hit, buttons, icon_w, h)) = with_state(tb, |t: &mut TitleBar| {
         (
             t.menu_at(pt).is_some(),
-            [Button::Minimize, Button::Maximize, Button::Close].map(|b| (b, t.button_rect(b))),
+            // Over the backdrop the buttons are the system's (the frame asks `DwmDefWindowProc`).
+            if t.mica { vec![] } else { [Button::Minimize, Button::Maximize, Button::Close].map(|b| (b, t.button_rect(b))).to_vec() },
             t.s(ICON_AREA_DIP),
             t.s(HEIGHT_DIP),
         )
@@ -762,7 +801,7 @@ fn overflow_menu(menus: &[Menu]) -> Option<HMENU> {
 // MARK: Painting
 
 fn paint(tb: HWND, hdc: HDC) {
-    let Some((frame, dpi, palette, labels, items, hot, pressed, open, keyboard, active, icon)) =
+    let Some((frame, dpi, palette, labels, items, hot, pressed, open, keyboard, active, icon, mica)) =
         with_state(tb, |t: &mut TitleBar| {
             // The titles, or only the "more" button (with the index the rest of the code uses).
             let (labels, items): (Vec<(usize, String)>, Vec<RECT>) = match t.more {
@@ -781,11 +820,13 @@ fn paint(tb: HWND, hdc: HDC) {
                 t.keyboard,
                 t.active,
                 t.icon,
+                t.mica,
             )
         })
     else {
         return;
     };
+    let palette = if mica { over_backdrop(palette, with_state(tb, |t: &mut TitleBar| t.dark).unwrap_or(false)) } else { palette };
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(tb, &mut rc);
@@ -799,8 +840,12 @@ fn paint(tb: HWND, hdc: HDC) {
     let title = String::from_utf16_lossy(&title[..n]);
     let fg = if active { palette.fg } else { palette.muted };
 
-    let painted = chrome::paint(hdc, &rc, dpi, |c| {
-        c.fill(chrome::rect_f(0.0, 0.0, w, h), palette.bg);
+    let draw = |c: &chrome::Canvas| {
+        if mica {
+            c.clear(palette.bg);
+        } else {
+            c.fill(chrome::rect_f(0.0, 0.0, w, h), palette.bg);
+        }
         c.fill(chrome::rect_f(0.0, h - 1.0, w, h), palette.separator);
 
         // Menu titles.
@@ -829,14 +874,14 @@ fn paint(tb: HWND, hdc: HDC) {
             }
         }
 
-        // Buttons.
+        // Buttons (over the backdrop the system draws them).
         let bw = s(BUTTON_W_DIP);
         let buttons = [
             (Button::Minimize, glyph::MINIMIZE),
             (Button::Maximize, if zoomed { glyph::RESTORE } else { glyph::MAXIMIZE }),
             (Button::Close, glyph::CLOSE),
         ];
-        for (k, (b, g)) in buttons.iter().rev().enumerate() {
+        for (k, (b, g)) in buttons.iter().rev().enumerate().filter(|_| !mica) {
             let right = w - bw * k as f32;
             let r = chrome::rect_f(right - bw, 0.0, right, h - 1.0);
             let is_hot = hot == Hot::Button(*b);
@@ -863,7 +908,46 @@ fn paint(tb: HWND, hdc: HDC) {
             let x = if centered >= left && centered + tw <= right { centered } else { left };
             c.text_leading(chrome::rect_f(x, 0.0, right, h), &title, Font::Ui, TEXT_DIP, fg);
         }
-    });
+    };
+    let draw_icon = |hdc: HDC| unsafe {
+        if !icon.is_invalid() {
+            let size = s(ICON_DIP) as i32;
+            let x = (s(ICON_AREA_DIP) as i32 - size) / 2;
+            let y = (rc.bottom - size) / 2;
+            let _ = DrawIconEx(hdc, x, y, icon, size, size, 0, None, DI_NORMAL);
+        }
+    };
+    if mica {
+        // A 32-bit buffer whose alpha reaches the window: what is left clear shows the backdrop.
+        let params = BP_PAINTPARAMS { cbSize: size_of::<BP_PAINTPARAMS>() as u32, dwFlags: BPPF_ERASE, ..Default::default() };
+        let mut mem = HDC::default();
+        let buffer = unsafe { BeginBufferedPaint(hdc, &rc, BPBF_TOPDOWNDIB, Some(&params), &mut mem) };
+        if buffer != 0 {
+            let painted = chrome::paint_alpha(mem, &rc, dpi, draw);
+            if painted == chrome::Painted::Yes {
+                draw_icon(mem);
+            }
+            unsafe {
+                let _ = EndBufferedPaint(buffer, painted == chrome::Painted::Yes);
+            }
+            if painted == chrome::Painted::Yes {
+                return;
+            }
+            if painted == chrome::Painted::Retry {
+                invalidate(tb);
+            }
+        }
+        // Not drawn: the theme's background, as when drawing fails without the backdrop.
+        let bg = with_state(tb, |t: &mut TitleBar| t.palette.bg).unwrap_or(palette.bg);
+        unsafe {
+            let brush = CreateSolidBrush(crate::darkmode::colorref(bg));
+            FillRect(hdc, &rc, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        draw_icon(hdc);
+        return;
+    }
+    let painted = chrome::paint(hdc, &rc, dpi, draw);
     unsafe {
         if painted != chrome::Painted::Yes {
             let brush = CreateSolidBrush(crate::darkmode::colorref(palette.bg));
@@ -873,13 +957,8 @@ fn paint(tb: HWND, hdc: HDC) {
                 invalidate(tb);
             }
         }
-        if !icon.is_invalid() {
-            let size = s(ICON_DIP) as i32;
-            let x = (s(ICON_AREA_DIP) as i32 - size) / 2;
-            let y = (rc.bottom - size) / 2;
-            let _ = DrawIconEx(hdc, x, y, icon, size, size, 0, None, DI_NORMAL);
-        }
     }
+    draw_icon(hdc);
 }
 
 // MARK: Window procedure
