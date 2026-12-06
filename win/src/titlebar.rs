@@ -587,19 +587,34 @@ pub fn key_menu(tb: HWND, key: u16) -> bool {
 
 fn enter_keyboard(tb: HWND) {
     let prev = unsafe { GetFocus() };
-    let entered = with_state(tb, |t: &mut TitleBar| {
-        let Some(first) = t.targets().first().copied() else { return false };
-        t.keyboard = Some(first);
-        t.restore_focus = prev;
+    if select_in_keyboard(tb, None, prev) {
+        unsafe {
+            let _ = SetFocus(Some(tb));
+        }
+    }
+}
+
+/// Keyboard menu mode with `index` selected (the first title if `None`, or if it is not shown);
+/// `prev` gets the focus back when it ends. Already in it, only the selection moves. Returns
+/// whether the mode is on.
+fn select_in_keyboard(tb: HWND, index: Option<usize>, prev: HWND) -> bool {
+    let on = with_state(tb, |t: &mut TitleBar| {
+        let targets = t.targets();
+        let Some(i) = index.filter(|i| targets.contains(i)).or(targets.first().copied()) else { return false };
+        if t.keyboard.is_none() {
+            // Where the focus goes back to: the window that had it, or the frame (which hands it
+            // to the editor).
+            let valid = prev != tb && !prev.is_invalid() && unsafe { IsWindow(Some(prev)) }.as_bool();
+            t.restore_focus = if valid { prev } else { t.frame };
+        }
+        t.keyboard = Some(i);
         true
-    });
-    if entered != Some(true) {
-        return;
+    }) == Some(true);
+    if on {
+        invalidate(tb);
+        refresh_access(tb);
     }
-    unsafe {
-        let _ = SetFocus(Some(tb));
-    }
-    invalidate(tb);
+    on
 }
 
 fn leave_keyboard(tb: HWND) {
@@ -999,7 +1014,7 @@ const NODE_MINIMIZE: u64 = 3;
 const NODE_MAXIMIZE: u64 = 4;
 const NODE_CLOSE: u64 = 5;
 /// Menu title `i` (or the "more" button, `menus.len()`) is `NODE_MENU + i`.
-const NODE_MENU: u64 = 100;
+pub const NODE_MENU: u64 = 100;
 
 impl TitleBar {
     /// What screen readers see: the window's title, the menu bar with its titles (each opens its
@@ -1078,7 +1093,8 @@ fn refresh_access(tb: HWND) {
 }
 
 /// What a screen reader asked for: open or close a menu, or press a button.
-fn act(tb: HWND, request: accesskit::ActionRequest) {
+/// Does what a screen reader asked of the title bar (also for the self-test).
+pub fn act(tb: HWND, request: accesskit::ActionRequest) {
     use accesskit::Action;
     let Some((frame, count)) = with_state(tb, |t: &mut TitleBar| (t.frame, t.menus.len())) else { return };
     let id = request.target_node.0;
@@ -1102,6 +1118,15 @@ fn act(tb: HWND, request: accesskit::ActionRequest) {
         return;
     }
     match request.action {
+        // A screen reader moves to a title: keyboard menu mode, with that title selected.
+        Action::Focus if !is_tracking() => {
+            let prev = unsafe { GetFocus() };
+            if select_in_keyboard(tb, Some(i), prev) && prev != tb {
+                unsafe {
+                    let _ = SetFocus(Some(tb));
+                }
+            }
+        }
         // While a menu is open another does not open over it (`open_menu` declines).
         Action::Expand | Action::Click => {
             leave_keyboard(tb);
@@ -1207,6 +1232,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SETFOCUS => {
+                // The title bar has the focus only in keyboard menu mode: given it otherwise (UI
+                // Automation does, when a screen reader focuses a title), the mode starts, and
+                // ends by giving the focus back. Not while a menu is open: it gives the focus back
+                // when it closes.
+                let keyboard = with_state(hwnd, |t: &mut TitleBar| t.keyboard.is_some()).unwrap_or(false);
+                if !keyboard && !is_tracking() {
+                    select_in_keyboard(hwnd, None, HWND(wparam.0 as *mut _));
+                }
                 // Keyboard menu mode: the tree's focus (the selected title) first, then the window's.
                 refresh_access(hwnd);
                 access::raise(with_state(hwnd, |t: &mut TitleBar| t.access.focus(true)).flatten());

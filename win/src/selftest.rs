@@ -492,6 +492,26 @@ fn access_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.eq("access: unfolding moves the focus to the first title", focused(tb).as_deref(), Some("ファイル"));
         // Leaves keyboard menu mode.
         let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+        // A screen reader focuses a title: UI Automation gives the title bar the focus (at its own
+        // time) and asks the title to take it. Either way: keyboard menu mode on that title, and
+        // the focus back in the editor when it ends.
+        let _ = SetFocus(Some(view));
+        let _ = SetFocus(Some(tb));
+        c.check("access: the title bar focused by UI Automation is in keyboard mode", titlebar::keyboard_selection(tb) == Some(0));
+        let request = |action| accesskit::ActionRequest {
+            action,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(titlebar::NODE_MENU + 1),
+            data: None,
+        };
+        titlebar::act(tb, request(accesskit::Action::Focus));
+        c.eq("access: focusing a title selects it", focused(tb).as_deref(), Some("編集"));
+        let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+        c.check("access: leaving gives the focus back to the editor", GetFocus() == view);
+        titlebar::act(tb, request(accesskit::Action::Focus));
+        c.check("access: focusing a title from the editor", GetFocus() == tb && titlebar::keyboard_selection(tb) == Some(1));
+        let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+        c.check("access: and back", GetFocus() == view);
     }
     let v_tree = view::with_view(view, |v| {
         let t = v.access_tree();
