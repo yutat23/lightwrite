@@ -29,10 +29,11 @@ pub fn ask(owner: HWND, instruction: &str, content: &str, buttons: &[(i32, &str)
     show(owner, instruction, content, buttons, default, icon, TDCBF_CANCEL_BUTTON)
 }
 
-/// Asks to do `verb` (the one button besides Cancel). Returns whether it was chosen.
+/// Asks to do `verb` (the one button besides Cancel). Returns whether it was chosen. These
+/// questions are about losing something (unsaved changes, characters), so Enter cancels.
 pub fn confirm(owner: HWND, instruction: &str, content: &str, verb: &str) -> bool {
     const DO: i32 = 100;
-    ask(owner, instruction, content, &[(DO, verb)], DO, Icon::Warning) == DO
+    ask(owner, instruction, content, &[(DO, verb)], CANCEL, Icon::Warning) == DO
 }
 
 /// Shows an error with an OK button.
@@ -80,7 +81,7 @@ fn show(
     if unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, None) }.is_ok() {
         return pressed;
     }
-    message_box(owner, instruction, content, buttons, icon, common)
+    message_box(owner, instruction, content, buttons, default, icon, common)
 }
 
 /// The same question as a message box: one choice is OK / Cancel, two are Yes / No / Cancel.
@@ -89,6 +90,7 @@ fn message_box(
     instruction: &str,
     content: &str,
     buttons: &[(i32, &str)],
+    default: i32,
     icon: Icon,
     common: TASKDIALOG_COMMON_BUTTON_FLAGS,
 ) -> i32 {
@@ -105,7 +107,16 @@ fn message_box(
         0 | 1 => MB_OKCANCEL,
         _ => MB_YESNOCANCEL,
     };
-    let r = unsafe { MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), style | icon) };
+    // The same default button: Cancel is the last one, a choice is its place in `buttons`.
+    let position = match buttons.iter().position(|(id, _)| *id == default) {
+        Some(i) => i,
+        None if default == CANCEL => buttons.len().max(1),
+        None => 0,
+    };
+    let default_style = [MB_DEFBUTTON1, MB_DEFBUTTON2, MB_DEFBUTTON3].get(position).copied().unwrap_or(MB_DEFBUTTON1);
+    let r = unsafe {
+        MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), style | icon | default_style)
+    };
     match (r, buttons) {
         (IDOK, [(id, _), ..]) | (IDYES, [(id, _), ..]) => *id,
         (IDNO, [_, (id, _), ..]) => *id,

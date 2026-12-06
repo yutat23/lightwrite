@@ -363,13 +363,30 @@ pub enum Look<'a> {
     Primary,
 }
 
-/// Black or white, whichever reads better on `c`.
+/// Relative luminance (WCAG 2): sRGB linearized.
+fn luminance(c: D2D1_COLOR_F) -> f32 {
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn contrast(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The contrast of the primary button's label on its fill (for the self-test).
+pub fn primary_contrast(palette: &Palette) -> f32 {
+    contrast(ink_on(palette.accent), palette.accent)
+}
+
+/// Near-black or white, whichever has the higher contrast on `c`.
 fn ink_on(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
-    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    if lum > 0.55 {
-        crate::util::color(0x1B1B1B)
+    let dark = crate::util::color(0x1B1B1B);
+    let white = crate::util::color(0xFFFFFF);
+    if contrast(dark, c) > contrast(white, c) {
+        dark
     } else {
-        crate::util::color(0xFFFFFF)
+        white
     }
 }
 
@@ -449,7 +466,10 @@ pub unsafe fn draw_button_sized(nmcd: *const NMCUSTOMDRAW, look: Look, palette: 
                 c.text(full, &label, Font::Ui, text_dip, palette.muted);
             }
             Look::Primary => {
-                let (fill, ink) = if palette.high_contrast {
+                let (fill, ink) = if palette.high_contrast && pressed {
+                    // Pressed: the face colors, so the press shows (each color with its pair).
+                    (palette.bg, palette.fg)
+                } else if palette.high_contrast {
                     (palette.accent, palette.hot_fg)
                 } else {
                     let fill = if pressed {

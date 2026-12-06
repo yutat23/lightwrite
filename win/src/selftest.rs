@@ -2135,6 +2135,13 @@ fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.check("grep form values readable", false);
     }
 
+    // The Search button's label is readable on every theme's accent (the better of black and white).
+    for theme in settings::themes() {
+        let colors = settings::ThemeColors::from_theme(&theme);
+        let k = crate::chrome::primary_contrast(&crate::chrome::Palette::from_theme(&colors));
+        c.check(&format!("primary button contrast on {} ({k:.2})", theme.name), k >= 4.0);
+    }
+
     // The layout (stage 5d): flat fields inside drawn frames, options as wide as their text.
     let problems = grep::layout_problems(grep_hwnd);
     c.check(&format!("grep layout: {problems:?}"), problems.is_empty());

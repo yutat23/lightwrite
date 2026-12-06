@@ -486,6 +486,8 @@ struct GrepWindow {
     list_border_rect: RECT,
     /// The frames drawn around the search, folder, file and exclude fields (the EDITs sit inside).
     field_rects: [RECT; 4],
+    /// The client height the layout needs at the current width (the results at their smallest).
+    min_client_h: i32,
     results: GrepResults,
     active_search_id: u64,
     searching: bool,
@@ -770,6 +772,7 @@ fn create_grep_window() -> Result<HWND> {
                 brushes,
                 list_border_rect: RECT::default(),
                 field_rects: [RECT::default(); 4],
+                min_client_h: 0,
                 results: GrepResults::new(),
                 active_search_id: 0,
                 searching: false,
@@ -970,6 +973,9 @@ fn configure_children(c: Controls, pal: GrepPalette) {
             Some(LPARAM(&col as *const _ as isize)),
         );
         apply_list_colors(c.list, pal);
+        if let Ok(parent) = GetParent(c.list) {
+            let _ = SetWindowSubclass(c.list, Some(list_subclass), 1, parent.0 as usize);
+        }
     }
 }
 
@@ -1106,12 +1112,14 @@ fn layout_children(hwnd: HWND) {
         y += row_h + px(12);
 
         // The results, inside a rounded frame drawn by the window (2px in, clear of its corners).
+        let min_client_h = y + px(80) + pad;
         let list_h = (h - y - pad).max(px(60));
         let list_w = (w - pad * 2).max(px(120));
         let border_rc = RECT { left: pad, top: y, right: pad + list_w, bottom: y + list_h };
         with_state(hwnd, |s: &mut GrepWindow| {
             s.list_border_rect = border_rc;
             s.field_rects = fields;
+            s.min_client_h = min_client_h;
         });
         let inset = px(2).max(2);
         let _ = MoveWindow(
@@ -1169,6 +1177,13 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, update: &RECT) {
         for r in fields.iter().chain(std::iter::once(&list_rc)) {
             if r.right > r.left {
                 let _ = FrameRect(hdc, r, border);
+            }
+        }
+        // The focused field: a second frame inside the first.
+        for (r, e) in fields.iter().zip(edits) {
+            if focus == e && r.right > r.left {
+                let inner = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
+                let _ = FrameRect(hdc, &inner, border);
             }
         }
         if painted == crate::chrome::Painted::Retry {
@@ -1703,6 +1718,46 @@ fn bring_frame_to_front(frame_hwnd: HWND) {
 
 // MARK: ListView notifications (`LVN_GETDISPINFOW`, `NM_CUSTOMDRAW`, clicks)
 
+/// Draws the empty list's text over the list, after the list has painted itself. (The list's own
+/// empty text, `LVN_GETEMPTYMARKUP`, is asked for once and not again when the search ends.)
+unsafe extern "system" fn list_subclass(
+    list: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    parent: usize,
+) -> LRESULT {
+    let r = DefSubclassProc(list, msg, wparam, lparam);
+    if msg == WM_PAINT && SendMessageW(list, LVM_GETITEMCOUNT, None, None).0 == 0 {
+        let parent = HWND(parent as *mut c_void);
+        let Some((text, font, color)) = with_state(parent, |s: &mut GrepWindow| {
+            (empty_text(s.searching, s.last_summary.as_ref()), s.fonts.ui, s.brushes.palette.muted)
+        }) else {
+            return r;
+        };
+        let hdc = GetDC(Some(list));
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(list, &mut rc);
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+        let mut measure = RECT { left: rc.left + 16, top: 0, right: rc.right - 16, bottom: 0 };
+        DrawTextW(hdc, &mut units, &mut measure, flags | DT_CALCRECT);
+        let h = measure.bottom - measure.top;
+        let mut target = RECT { left: rc.left + 16, top: (rc.bottom - h) / 2, right: rc.right - 16, bottom: (rc.bottom + h) / 2 };
+        DrawTextW(hdc, &mut units, &mut target, flags);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(list), hdc);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(list, Some(list_subclass), 1);
+    }
+    r
+}
+
 /// The text shown in the results list while it is empty.
 fn empty_text(searching: bool, last: Option<&GrepSummary>) -> &'static str {
     match (searching, last) {
@@ -1721,9 +1776,11 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     let hdr = unsafe { &*ptr };
     if hdr.idFrom != ID_LIST as usize {
         if hdr.code == NM_CUSTOMDRAW {
+            // The default button (Enter) is filled: Search, or the push button that has the focus.
+            let is_default = || unsafe { GetWindowLongW(hdr.hwndFrom, GWL_STYLE) } as u32 & 0xF == BS_DEFPUSHBUTTON as u32;
             let look = match hdr.idFrom as u16 {
-                ID_SEARCH => Some(crate::chrome::Look::Primary),
-                ID_STOP | ID_BROWSE => Some(crate::chrome::Look::Push),
+                ID_SEARCH | ID_STOP | ID_BROWSE if is_default() => Some(crate::chrome::Look::Primary),
+                ID_SEARCH | ID_STOP | ID_BROWSE => Some(crate::chrome::Look::Push),
                 _ => None,
             };
             if let Some(look) = look {
@@ -1739,17 +1796,6 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
         return None;
     }
     match hdr.code {
-        LVN_GETEMPTYMARKUP => {
-            // What the empty list says: how to start, that a search runs, or that it found nothing.
-            let text = with_state(hwnd, |s: &mut GrepWindow| empty_text(s.searching, s.last_summary.as_ref()))
-                .unwrap_or_default();
-            let markup = unsafe { &mut *(lparam.0 as *mut NMLVEMPTYMARKUP) };
-            markup.dwFlags = EMF_CENTERED;
-            let units: Vec<u16> = text.encode_utf16().take(markup.szMarkup.len() - 1).collect();
-            markup.szMarkup[..units.len()].copy_from_slice(&units);
-            markup.szMarkup[units.len()] = 0;
-            Some(LRESULT(1))
-        }
         LVN_GETDISPINFOW => {
             let disp = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
             if (disp.item.mask.0 & LVIF_TEXT.0) != 0 && disp.item.iItem >= 0 && disp.item.cchTextMax > 0
@@ -2017,9 +2063,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                let dpi = with_state(hwnd, |s: &mut GrepWindow| s.dpi).unwrap_or(96);
+                let (dpi, need) = with_state(hwnd, |s: &mut GrepWindow| (s.dpi, s.min_client_h)).unwrap_or((96, 0));
                 mmi.ptMinTrackSize.x = scale_px(MIN_WIDTH_DIP, dpi);
-                mmi.ptMinTrackSize.y = scale_px(MIN_HEIGHT_DIP, dpi);
+                // Tall enough for the fields, the options (wrapped when narrow) and some results.
+                let mut frame = RECT { left: 0, top: 0, right: 0, bottom: need };
+                let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+                let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+                let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut frame, style, false, ex, dpi);
+                mmi.ptMinTrackSize.y = scale_px(MIN_HEIGHT_DIP, dpi).max(frame.bottom - frame.top);
                 LRESULT(0)
             }
             WM_DPICHANGED => {
@@ -2047,6 +2098,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_LBUTTONDOWN => {
+                // A click inside a field's frame (outside its EDIT, which is inset) goes to the field.
+                let pt = POINT { x: crate::util::lo(lparam.0), y: crate::util::hi(lparam.0) };
+                let target = with_state(hwnd, |s: &mut GrepWindow| {
+                    let edits = [s.controls.pattern, s.controls.folder, s.controls.files, s.controls.exclude];
+                    s.field_rects.iter().zip(edits).find(|(r, _)| PtInRect(*r, pt).as_bool()).map(|(_, e)| e)
+                })
+                .flatten();
+                if let Some(edit) = target {
+                    let _ = SetFocus(Some(edit));
+                    // The caret where the click was, left or right of the text.
+                    let mut er = RECT::default();
+                    let _ = GetWindowRect(edit, &mut er);
+                    let mut origin = POINT { x: er.left, y: er.top };
+                    let _ = ScreenToClient(hwnd, &mut origin);
+                    let end = if pt.x < origin.x { 0 } else { GetWindowTextLengthW(edit).max(0) as usize };
+                    SendMessageW(edit, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
