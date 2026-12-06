@@ -6,10 +6,12 @@ use lightwrite_core::model::Selection;
 use lightwrite_core::nav::TextNavigation;
 use lightwrite_editor::rect::RectSelection;
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::scrollbar;
 use crate::ime::{complete_composition, has_comp, update_ime_windows};
 use crate::util::{hi, lo, with_state};
 use crate::view::View;
@@ -307,6 +309,12 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 if has_comp(hwnd) {
                     complete_composition(hwnd);
                 }
+                // A press on a scroll bar pages or takes its thumb.
+                if with_state(hwnd, |v: &mut View| v.scroll_bar_press(px, py)) == Some(true) {
+                    SetCapture(hwnd);
+                    update_ime_windows(hwnd);
+                    return Some(LRESULT(0));
+                }
                 let clicks = click_count(hwnd, msg, wparam.0, px, py);
                 // A press on the selection may start dragging it.
                 if clicks == 1 && crate::dnd::press(hwnd, px, py, wparam.0) {
@@ -320,6 +328,11 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             }
             WM_MOUSEMOVE => {
                 if wparam.0 & MK_LBUTTON.0 as usize == 0 {
+                    scrollbar::hover(hwnd, px, py);
+                    return Some(LRESULT(0));
+                }
+                if with_state(hwnd, |v: &mut View| v.scroll_bar_drag(px, py)) == Some(true) {
+                    update_ime_windows(hwnd);
                     return Some(LRESULT(0));
                 }
                 let outside = with_state(hwnd, |v: &mut View| {
@@ -350,12 +363,26 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                if with_state(hwnd, |v: &mut View| v.scroll_bar_release()) == Some(true) {
+                    let _ = ReleaseCapture();
+                    scrollbar::hover(hwnd, px, py);
+                    return Some(LRESULT(0));
+                }
                 let _ = KillTimer(Some(hwnd), TIMER_AUTOSCROLL);
                 with_state(hwnd, |v: &mut View| v.mouse_up());
                 let _ = ReleaseCapture();
                 Some(LRESULT(0))
             }
+            WM_MOUSELEAVE => {
+                if with_state(hwnd, |v: &mut View| v.scroll_bar_leave()) == Some(true) {
+                    scrollbar::start_timer(hwnd);
+                }
+                Some(LRESULT(0))
+            }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if with_state(hwnd, |v: &mut View| v.scroll_bar_release()) == Some(true) {
+                    scrollbar::start_timer(hwnd);
+                }
                 let _ = KillTimer(Some(hwnd), TIMER_AUTOSCROLL);
                 with_state(hwnd, |v: &mut View| v.mouse_up());
                 None

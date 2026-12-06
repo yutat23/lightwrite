@@ -211,7 +211,6 @@ pub fn apply_theme(hwnd: HWND) {
     };
     let colors = settings::active_colors();
     settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
-    crate::darkmode::apply_control(view, crate::darkmode::Part::Scrolling);
     titlebar::set_colors(tb, &colors);
     view::set_colors(view, colors);
     findbar::apply_theme(fb);

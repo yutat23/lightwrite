@@ -47,6 +47,8 @@ mod prefs;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
+mod scrollbar;
+#[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
 mod settings;

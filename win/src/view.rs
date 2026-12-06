@@ -29,7 +29,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::SetScrollInfo;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -37,6 +37,7 @@ use windows_numerics::Vector2;
 
 use crate::app;
 use crate::clipboard;
+use crate::scrollbar;
 use crate::commands::Command;
 use crate::decor::{self, Display, TIMER_BLINK, TIMER_HIGHLIGHT};
 use crate::overview::{self, MinimapCache};
@@ -136,8 +137,10 @@ pub struct View {
     // Work left for after the state is released (it sends messages).
     pub(crate) title_changed: bool,
     pub(crate) status_changed: bool,
+    /// The scroll position or range may have changed (overlay scroll bars show for a while).
     pub(crate) scrollbars_changed: bool,
     pub(crate) text_changed: bool,
+    pub(crate) bars: crate::scrollbar::ScrollBars,
     /// Time of each `render` up to `EndDraw` (the benchmark reads it).
     pub build_ms: Vec<f64>,
 }
@@ -190,7 +193,7 @@ fn create_inner(
             WINDOW_EX_STYLE::default(),
             CLASS,
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
             100,
@@ -202,7 +205,6 @@ fn create_inner(
         )?;
         let view = View::new(hwnd, doc_id, initial)?;
         set_state(hwnd, view);
-        crate::darkmode::apply_control(hwnd, crate::darkmode::Part::Scrolling);
         crate::dnd::register(hwnd);
         finish(hwnd);
         Ok(hwnd)
@@ -447,13 +449,14 @@ pub fn with_view<R>(view: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
     r
 }
 
-/// Work that sends messages (title, status bar, scroll bars), done with the state released.
+/// Work that sends messages (title, status bar, the overlay scroll bars' timer), done with the
+/// state released.
 fn finish(hwnd: HWND) {
     let Some((title, status, bars, text_changed)) = with_state(hwnd, |v: &mut View| {
         let r = (
             v.title_changed,
             v.status_changed,
-            v.scrollbars_changed.then(|| v.scroll_infos()),
+            v.scrollbars_changed && v.note_scroll_position(),
             v.text_changed,
         );
         v.title_changed = false;
@@ -465,9 +468,9 @@ fn finish(hwnd: HWND) {
         return;
     };
     unsafe {
-        if let Some((vert, horz)) = bars {
-            SetScrollInfo(hwnd, SB_VERT, &vert, true);
-            SetScrollInfo(hwnd, SB_HORZ, &horz, true);
+        if bars {
+            // The overlay bars show for a while after scrolling.
+            SetTimer(Some(hwnd), scrollbar::TIMER_SCROLLBARS, scrollbar::TICK_MS, None);
         }
         if title || status || text_changed {
             if let Ok(parent) = GetParent(hwnd) {
@@ -569,6 +572,7 @@ impl View {
             title_changed: true,
             status_changed: true,
             scrollbars_changed: true,
+            bars: Default::default(),
             text_changed: false,
             build_ms: Vec::new(),
         };
@@ -655,14 +659,10 @@ impl View {
         self.dpi / 96.0
     }
 
-    /// Client size in DIPs.
+    /// Size of the text's area in DIPs: the client area less the scroll bars' lanes.
     pub(crate) fn client_size(&self) -> (f32, f32) {
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut r);
-        }
-        let s = self.scale();
-        ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)
+        let (w, h) = self.window_size();
+        ((w - self.v_lane()).max(0.0), (h - self.h_lane()).max(0.0))
     }
 
     /// y of the first row's top when not scrolled within it (DIPs).
@@ -860,74 +860,6 @@ impl View {
         self.invalidate();
     }
 
-    /// DIPs per horizontal scroll bar unit (the bar's range is 32-bit).
-    fn h_unit(&self) -> f64 {
-        ((self.max_scroll_x() + self.text_width() as f64) / 1.0e9).max(1.0)
-    }
-
-    pub(crate) fn scroll_infos(&self) -> (SCROLLINFO, SCROLLINFO) {
-        let visible = self.visible_rows() as i32;
-        let vert = SCROLLINFO {
-            cbSize: size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-            nMin: 0,
-            nMax: (self.max_top_row().min(i32::MAX as usize / 2) as i32 + visible - 1).max(0),
-            nPage: visible as u32,
-            nPos: self.scroll_row.min(i32::MAX as usize) as i32,
-            nTrackPos: 0,
-        };
-        let w = self.text_width();
-        let unit = self.h_unit();
-        let page = w as f64;
-        let horz = SCROLLINFO {
-            cbSize: size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-            nMin: 0,
-            nMax: ((self.max_scroll_x() + page) / unit) as i32,
-            nPage: (page / unit).max(1.0) as u32,
-            nPos: (self.scroll_x / unit) as i32,
-            nTrackPos: 0,
-        };
-        (vert, horz)
-    }
-
-    pub(crate) fn on_scroll(&mut self, bar: SCROLLBAR_CONSTANTS, code: u32) {
-        let mut si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
-        unsafe {
-            let _ = GetScrollInfo(self.hwnd, bar, &mut si);
-        }
-        let vertical = bar == SB_VERT;
-        let (line, page) = if vertical { (1.0, self.visible_rows() as f64) } else { (self.m().half as f64 * 4.0, self.text_width() as f64) };
-        let delta = match SCROLLBAR_COMMAND(code as i32) {
-            SB_LINEUP => -line,
-            SB_LINEDOWN => line,
-            SB_PAGEUP => -page,
-            SB_PAGEDOWN => page,
-            // nTrackPos is valid while tracking; the release keeps where the thumb was.
-            SB_THUMBPOSITION => return,
-            SB_THUMBTRACK => {
-                if vertical {
-                    self.scroll_row = (si.nTrackPos.max(0) as usize).min(self.max_top_row());
-                    self.scroll_sub = 0.0;
-                } else {
-                    self.scroll_x = (si.nTrackPos.max(0) as f64 * self.h_unit()).min(self.max_scroll_x());
-                }
-                self.scrollbars_changed = true;
-                self.invalidate();
-                return;
-            }
-            SB_TOP if vertical => f64::MIN / 4.0,
-            SB_BOTTOM if vertical => f64::MAX / 4.0,
-            SB_LEFT => -self.scroll_x,
-            SB_RIGHT => self.max_scroll_x() - self.scroll_x,
-            _ => return,
-        };
-        if vertical {
-            self.scroll_by_rows(delta);
-        } else {
-            self.scroll_x_by(delta);
-        }
-    }
 
     // MARK: Editing
 
@@ -1518,10 +1450,12 @@ impl View {
                 let text_left = if disp.line_numbers { gutter } else { 0.0 };
                 overview::draw_ruler(rt, &t.misc, &sh.dw, &self.fonts.ruler_format, &colors, text_left, text_right, origin_x, m.half, cx);
             }
+            self.draw_scroll_bars(rt, &t.misc);
             self.build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             // Drawing found a wider line: the horizontal range grows.
             if self.layout.max_cells() != max_cells {
                 self.scrollbars_changed = true;
+                self.invalidate();
             }
             match rt.EndDraw(None, None) {
                 Ok(()) => self.lost_targets = 0,
@@ -1609,10 +1543,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 with_state(hwnd, |v: &mut View| v.blink_tick());
                 LRESULT(0)
             }
-            WM_VSCROLL | WM_HSCROLL => {
-                let bar = if msg == WM_VSCROLL { SB_VERT } else { SB_HORZ };
-                with_state(hwnd, |v: &mut View| v.on_scroll(bar, (wparam.0 & 0xFFFF) as u32));
-                update_ime_windows(hwnd);
+            WM_TIMER if wparam.0 == scrollbar::TIMER_SCROLLBARS => {
+                if with_state(hwnd, |v: &mut View| v.scroll_bars_tick()) != Some(true) {
+                    let _ = KillTimer(Some(hwnd), scrollbar::TIMER_SCROLLBARS);
+                }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -1638,12 +1572,17 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let in_gutter = with_state(hwnd, |v: &mut View| {
                     let (x, y) = (pt.x as f32 / v.scale(), pt.y as f32 / v.scale());
-                    x < v.gutter_width() || x >= v.text_right() || y < v.ruler_height()
+                    x < v.gutter_width()
+                        || x >= v.text_right()
+                        || y < v.ruler_height()
+                        || y >= v.client_size().1
+                        || v.scroll_bar_at(x, y).is_some()
                 }) == Some(true);
                 let _ = SetCursor(LoadCursorW(None, if in_gutter { IDC_ARROW } else { IDC_IBEAM }).ok());
                 LRESULT(1)
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE
+            | WM_MOUSELEAVE => {
                 mouse::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
             }
             WM_TIMER => mouse::handle(hwnd, msg, wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),

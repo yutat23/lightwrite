@@ -86,6 +86,7 @@ pub const ID_INV_SPACES: u16 = 146;
 pub const ID_INV_FULLWIDTH: u16 = 147;
 pub const ID_INV_NEWLINES: u16 = 148;
 pub const ID_INV_EOF: u16 = 149;
+pub const ID_ALWAYS_SCROLL_BARS: u16 = 150;
 // Tab 2: ファイル
 pub const ID_DEFAULT_ENCODING: u16 = 160;
 pub const ID_DEFAULT_EOL: u16 = 161;
@@ -230,6 +231,7 @@ struct Controls {
     minimap: HWND,
     caret_blink: HWND,
     scroll_past_end: HWND,
+    always_scroll_bars: HWND,
     page_guide: HWND,
     page_guide_edit: HWND,
     page_guide_ud: HWND,
@@ -340,6 +342,7 @@ impl Controls {
             self.minimap,
             self.caret_blink,
             self.scroll_past_end,
+            self.always_scroll_bars,
             self.page_guide,
             self.page_guide_edit,
             self.lbl_page_guide_unit,
@@ -372,7 +375,7 @@ impl Controls {
     }
 
     /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
-    fn themed_parts(&self) -> [(HWND, darkmode::Part); 43] {
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 44] {
         use darkmode::Part::{Button, ComboBox, Edit, Scrolling, Spin};
         [
             (self.nav, Scrolling),
@@ -397,6 +400,7 @@ impl Controls {
             (self.minimap, Button),
             (self.caret_blink, Button),
             (self.scroll_past_end, Button),
+            (self.always_scroll_bars, Button),
             (self.page_guide, Button),
             (self.page_guide_edit, Edit),
             (self.page_guide_ud, Spin),
@@ -460,6 +464,7 @@ impl Controls {
             ID_PAGE_GUIDE_EDIT => self.page_guide_edit,
             ID_PAGE_GUIDE_UD => self.page_guide_ud,
             ID_SCROLL_PAST_END => self.scroll_past_end,
+            ID_ALWAYS_SCROLL_BARS => self.always_scroll_bars,
             ID_MINIMAP => self.minimap,
             ID_CARET_BLINK => self.caret_blink,
             ID_CARET_WIDTH => self.caret_width,
@@ -1384,6 +1389,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
         let minimap = check(p1, "ミニマップを表示", ID_MINIMAP)?;
         let caret_blink = check(p1, "カーソルを点滅", ID_CARET_BLINK)?;
         let scroll_past_end = check(p1, "最終行より下までスクロール", ID_SCROLL_PAST_END)?;
+        let always_scroll_bars = check(p1, "スクロールバーを常に表示", ID_ALWAYS_SCROLL_BARS)?;
         let page_guide = check(p1, "ページガイドを表示", ID_PAGE_GUIDE)?;
         let page_guide_edit = num_edit(p1, ID_PAGE_GUIDE_EDIT)?;
         let page_guide_ud = updown(p1, ID_PAGE_GUIDE_UD)?;
@@ -1482,6 +1488,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
             minimap,
             caret_blink,
             scroll_past_end,
+            always_scroll_bars,
             page_guide,
             page_guide_edit,
             page_guide_ud,
@@ -1736,7 +1743,8 @@ fn layout_children(hwnd: HWND) {
         mv(c.current_line, col2_x, sc(174), half_w, ch_h);
         mv(c.minimap, lx, sc(200), half_w, ch_h);
         mv(c.caret_blink, col2_x, sc(200), half_w, ch_h);
-        mv(c.scroll_past_end, lx, sc(226), cw_in, ch_h);
+        mv(c.scroll_past_end, lx, sc(226), half_w, ch_h);
+        mv(c.always_scroll_bars, col2_x, sc(226), half_w, ch_h);
         mv(c.page_guide, lx, sc(256), sc(166), ch_h);
         mv(c.page_guide_edit, lx + sc(172), sc(254), sc(60), rh);
         mv(c.page_guide_ud, lx + sc(232), sc(254), ud_w, rh);
@@ -1903,6 +1911,7 @@ fn sync_from_settings(hwnd: HWND) {
     set_checked(c.minimap, s.show_minimap);
     set_checked(c.caret_blink, s.caret_blink);
     set_checked(c.scroll_past_end, s.scroll_past_end);
+    set_checked(c.always_scroll_bars, s.always_show_scroll_bars);
     set_checked(c.page_guide, s.show_page_guide);
     set_updown_pos(c.page_guide_ud, (s.page_guide_column as i32).clamp(20, 400));
     unsafe {
@@ -2092,6 +2101,10 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
             ID_SCROLL_PAST_END => {
                 let on = is_checked(c.scroll_past_end);
                 settings::update(|s| s.scroll_past_end = on);
+            }
+            ID_ALWAYS_SCROLL_BARS => {
+                let on = is_checked(c.always_scroll_bars);
+                settings::update(|s| s.always_show_scroll_bars = on);
             }
             ID_MINIMAP => {
                 let on = is_checked(c.minimap);

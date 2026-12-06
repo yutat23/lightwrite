@@ -34,6 +34,8 @@ pub(crate) struct Display {
     pub minimap: bool,
     pub ligatures: bool,
     pub scroll_past_end: bool,
+    /// Scroll bars in lanes of their own (otherwise over the text, shown while scrolling).
+    pub always_scroll_bars: bool,
 }
 
 impl Display {
@@ -49,6 +51,7 @@ impl Display {
             minimap: s.show_minimap,
             ligatures: s.use_ligatures,
             scroll_past_end: s.scroll_past_end,
+            always_scroll_bars: s.always_show_scroll_bars,
         }
     }
 
@@ -173,7 +176,8 @@ impl View {
         let display = Display::from_settings(&s);
         let gutter_changed = display.line_numbers != self.display.line_numbers
             || display.minimap != self.display.minimap
-            || display.ruler != self.display.ruler;
+            || display.ruler != self.display.ruler
+            || display.always_scroll_bars != self.display.always_scroll_bars;
         self.display = display;
         self.colors = settings::active_colors();
         let size = (s.font_size as f32).clamp(6.0, 72.0);

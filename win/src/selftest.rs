@@ -750,8 +750,7 @@ fn display_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.eq("scroll past end: last line on the third row", v.max_top_row(), v.total_rows().saturating_sub(3));
         v.display.scroll_past_end = false;
         c.eq("no scroll past end: last line at the bottom", v.max_top_row(), v.total_rows().saturating_sub(v.visible_rows()));
-        let (vert, _) = v.scroll_infos();
-        c.eq("scroll bar ends at the last top row", vert.nMax - vert.nPage as i32 + 1, v.max_top_row() as i32);
+        scroll_bar_checks(c, v);
         v.display.scroll_past_end = saved;
         v.display.ligatures = false;
         c.check("render without ligatures", v.render().is_ok());
@@ -3085,4 +3084,61 @@ fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     c.check("prefs Esc handled by dialog message", prefs::handle_dialog_message(&esc_msg));
     pump_messages_once();
     c.check("prefs window closed by Esc", prefs::window_hwnd().is_none());
+}
+
+/// The editor's own scroll bars (stage 5e): lanes, thumb travel, track paging and thumb drags.
+fn scroll_bar_checks(c: &mut Checks, v: &mut View) {
+    use crate::scrollbar::{Axis, LANE};
+    let saved = (v.display.always_scroll_bars, v.scroll_row, v.scroll_sub);
+    let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+    let (ww, wh) = v.window_size();
+    v.display.always_scroll_bars = true;
+    let (cw, ch) = v.client_size();
+    c.check("scroll bars: a lane at the right", near(cw, ww - LANE));
+    c.check("scroll bars: a lane at the bottom unless wrapping", near(ch, if v.wrap { wh } else { wh - LANE }));
+    c.check("scroll bars: text ends before the lane", v.text_right() <= ww - LANE + 0.01);
+    c.check("scroll bars: vertical bar needed", v.max_top_row() > 0 && v.scroll_bar(Axis::Vertical).is_some());
+    v.scroll_row = v.max_top_row();
+    v.scroll_sub = 0.0;
+    if let Some(b) = v.scroll_bar(Axis::Vertical) {
+        c.check("scroll bars: thumb ends at the track's end at the last top row", near(b.thumb.bottom, b.track.bottom));
+        c.check("scroll bars: vertical bar in the right lane", b.track.left >= ww - LANE - 0.01 && b.track.right <= ww + 0.01);
+    }
+    v.scroll_row = 0;
+    if let Some(b) = v.scroll_bar(Axis::Vertical) {
+        c.check("scroll bars: thumb at the track's start at the top", near(b.thumb.top, b.track.top));
+        c.check("scroll bars: thumb shorter than the track", b.thumb.bottom - b.thumb.top < b.track.bottom - b.track.top);
+        let s = v.scale();
+        let mid_x = (b.thumb.left + b.thumb.right) / 2.0;
+        let on_thumb = v.scroll_bar_at(mid_x, (b.thumb.top + b.thumb.bottom) / 2.0);
+        c.check("scroll bars: hit on the thumb", on_thumb == Some((Axis::Vertical, true)));
+        let below = (b.thumb.bottom + b.track.bottom) / 2.0;
+        c.check("scroll bars: hit on the track", v.scroll_bar_at(mid_x, below) == Some((Axis::Vertical, false)));
+        c.check("scroll bars: text is not a bar", v.scroll_bar_at(v.gutter_width() + 20.0, below).is_none());
+        // A press on the track below the thumb pages down.
+        let pressed = v.scroll_bar_press((mid_x * s) as i32, (below * s) as i32);
+        c.check("scroll bars: track press pages down", pressed && v.scroll_row > 0 && v.scroll_row <= v.visible_rows());
+        // Dragging the thumb past the track's end reaches the last top row.
+        v.scroll_row = 0;
+        v.scroll_sub = 0.0;
+        let grab = (b.thumb.top + 2.0) * s;
+        c.check("scroll bars: thumb press starts a drag", v.scroll_bar_press((mid_x * s) as i32, grab as i32));
+        v.scroll_bar_drag((mid_x * s) as i32, ((b.track.bottom + 50.0) * s) as i32);
+        c.eq("scroll bars: drag to the end reaches the last top row", v.scroll_row, v.max_top_row());
+        v.scroll_bar_drag((mid_x * s) as i32, grab as i32);
+        c.check("scroll bars: drag back returns to the top", v.scroll_row == 0 && v.scroll_sub < 0.01);
+        c.check("scroll bars: release ends the drag", v.scroll_bar_release() && !v.scroll_bar_release());
+    }
+    c.check("render with scroll bar lanes", v.render().is_ok());
+    // Over the text: no lanes, and the bars hide until scrolling shows them.
+    v.display.always_scroll_bars = false;
+    let (cw, ch) = v.client_size();
+    c.check("overlay scroll bars: no lanes", near(cw, ww) && near(ch, wh));
+    v.note_scroll_position();
+    v.scroll_row = 1;
+    c.check("overlay scroll bars: scrolling shows them", v.note_scroll_position() && v.bars_visible());
+    c.check("render with overlay scroll bars", v.render().is_ok());
+    v.display.always_scroll_bars = saved.0;
+    v.scroll_row = saved.1;
+    v.scroll_sub = saved.2;
 }
