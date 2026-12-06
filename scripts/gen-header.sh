@@ -17,8 +17,11 @@ unavailable() {
 if ! command -v cbindgen >/dev/null; then
     unavailable "${1:-}" "cbindgen not found: cargo install cbindgen --version $WANT --locked"
 fi
-HAVE="$(cbindgen --version | awk '{print $2}')"
-if [ "$HAVE" != "$WANT" ]; then
+# A cbindgen that does not run counts as a different version.
+HAVE="$(cbindgen --version 2>/dev/null | awk '{print $2}')" || HAVE=""
+if [ -z "$HAVE" ]; then
+    unavailable "${1:-}" "cbindgen does not run: cargo install cbindgen --version $WANT --locked --force"
+elif [ "$HAVE" != "$WANT" ]; then
     unavailable "${1:-}" "cbindgen $HAVE found, $WANT expected: cargo install cbindgen --version $WANT --locked --force"
 fi
 TMP="$(mktemp)"

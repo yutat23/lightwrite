@@ -90,9 +90,6 @@ pub struct View {
     pub(crate) drop_caret: Option<usize>,
     pub model: TextModel,
     pub path: Option<PathBuf>,
-    /// `path` with links resolved, found when the file was loaded or saved: another name for the
-    /// same file (a symbolic link) is recognized by it without looking at the disk again.
-    pub(crate) real_path: Option<PathBuf>,
     pub doc: DocumentState,
     pub(crate) tab_width: usize,
     pub(crate) soft_tabs: bool,
@@ -249,9 +246,6 @@ pub fn open_paths(view: HWND) -> Vec<PathBuf> {
         if let Some(p) = &v.path {
             out.push(p.clone());
         }
-        if let Some(p) = &v.real_path {
-            out.push(p.clone());
-        }
         if let Some(p) = &v.pending_load_path {
             out.push(p.clone());
         }
@@ -364,7 +358,6 @@ pub fn mark_saved(
     detected_lang: Option<String>,
 ) {
     with_state(view, |v: &mut View| {
-        v.real_path = std::fs::canonicalize(&path).ok();
         v.path = Some(path);
         v.doc.apply_saved(encoding, has_bom, line_ending, state_id);
         if v.doc.language_name.is_none() && detected_lang.is_some() {
@@ -558,7 +551,6 @@ impl View {
             drop_caret: None,
             model,
             path: None,
-            real_path: None,
             doc,
             tab_width,
             soft_tabs,
@@ -659,7 +651,6 @@ impl View {
             loaded.language_name,
             state_id,
         );
-        self.real_path = std::fs::canonicalize(&path).ok();
         self.path = Some(path);
         self.tab_width = s.tab_width_for(self.doc.language_name.as_deref());
         self.wrap = self.doc.initial_wrap_enabled(&s);

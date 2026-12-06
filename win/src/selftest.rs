@@ -1270,23 +1270,6 @@ fn file_review_fix_checks(_frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             c.eq("item3: committed path reuses existing frame", reopened_a.ok(), Some(f3a));
             c.eq("item3: no extra frame for committed path", app::open_frames().len(), frames_before);
             c.check("save as: the window's own file is not elsewhere", !file::open_elsewhere(f3a, &doc_a));
-            // Opened through a link with another name: the file it points to is open too (only
-            // where links may be made: developer mode or an administrator).
-            let link = dir.join("link_to_c.txt");
-            let target = dir.join("doc_c.txt");
-            let _ = std::fs::write(&target, "c");
-            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
-                if let Ok(f3c) = frame::open(None) {
-                    if let Some(v3c) = frame::view_of(f3c) {
-                        c.check("link: load", file::load_view_sync(v3c, &link, None).is_ok());
-                        c.check("save as: a file open through a link is refused", file::open_elsewhere(f3a, &target));
-                    }
-                    frame::force_close(f3c);
-                }
-                let _ = std::fs::remove_file(&link);
-            } else {
-                log("selftest: symbolic links cannot be made here; the link check is skipped");
-            }
 
             // Also test a window that is still loading doc_b (pending_load_path only).
             if let Ok(f3b) = frame::open(None) {
