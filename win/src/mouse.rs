@@ -305,15 +305,17 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         match msg {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let _ = SetFocus(Some(hwnd));
-                // Commit first: the result may rewrap the line, so hit-test afterwards.
-                if has_comp(hwnd) {
-                    complete_composition(hwnd);
-                }
-                // A press on a scroll bar pages or takes its thumb.
-                if with_state(hwnd, |v: &mut View| v.scroll_bar_press(px, py)) == Some(true) {
+                // A press on a scroll bar (or its lane) pages or takes the thumb, and leaves a
+                // composition alone, as the system's scroll bars did.
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                if with_state(hwnd, |v: &mut View| v.scroll_bar_press(px, py, wparam.0, alt)) == Some(true) {
                     SetCapture(hwnd);
                     update_ime_windows(hwnd);
                     return Some(LRESULT(0));
+                }
+                // Commit first: the result may rewrap the line, so hit-test afterwards.
+                if has_comp(hwnd) {
+                    complete_composition(hwnd);
                 }
                 let clicks = click_count(hwnd, msg, wparam.0, px, py);
                 // A press on the selection may start dragging it.
@@ -366,6 +368,7 @@ pub(crate) fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
                 if with_state(hwnd, |v: &mut View| v.scroll_bar_release()) == Some(true) {
                     let _ = ReleaseCapture();
                     scrollbar::hover(hwnd, px, py);
+                    scrollbar::start_timer(hwnd);
                     return Some(LRESULT(0));
                 }
                 let _ = KillTimer(Some(hwnd), TIMER_AUTOSCROLL);

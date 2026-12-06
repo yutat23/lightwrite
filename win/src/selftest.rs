@@ -3116,18 +3116,26 @@ fn scroll_bar_checks(c: &mut Checks, v: &mut View) {
         c.check("scroll bars: hit on the track", v.scroll_bar_at(mid_x, below) == Some((Axis::Vertical, false)));
         c.check("scroll bars: text is not a bar", v.scroll_bar_at(v.gutter_width() + 20.0, below).is_none());
         // A press on the track below the thumb pages down.
-        let pressed = v.scroll_bar_press((mid_x * s) as i32, (below * s) as i32);
+        let pressed = v.scroll_bar_press((mid_x * s) as i32, (below * s) as i32, 0, false);
         c.check("scroll bars: track press pages down", pressed && v.scroll_row > 0 && v.scroll_row <= v.visible_rows());
         // Dragging the thumb past the track's end reaches the last top row.
         v.scroll_row = 0;
         v.scroll_sub = 0.0;
         let grab = (b.thumb.top + 2.0) * s;
-        c.check("scroll bars: thumb press starts a drag", v.scroll_bar_press((mid_x * s) as i32, grab as i32));
+        c.check("scroll bars: thumb press starts a drag", v.scroll_bar_press((mid_x * s) as i32, grab as i32, 0, false));
         v.scroll_bar_drag((mid_x * s) as i32, ((b.track.bottom + 50.0) * s) as i32);
         c.eq("scroll bars: drag to the end reaches the last top row", v.scroll_row, v.max_top_row());
         v.scroll_bar_drag((mid_x * s) as i32, grab as i32);
         c.check("scroll bars: drag back returns to the top", v.scroll_row == 0 && v.scroll_sub < 0.01);
         c.check("scroll bars: release ends the drag", v.scroll_bar_release() && !v.scroll_bar_release());
+        // The lane above the track (beside the ruler) is not text: a press there does nothing.
+        c.check("scroll bars: the right lane is a lane", v.on_scroll_lane(((ww - 2.0) * s) as i32, s as i32));
+        c.check("scroll bars: text is not a lane", !v.on_scroll_lane(((v.gutter_width() + 20.0) * s) as i32, (below * s) as i32));
+        if v.ruler_height() > 2.0 {
+            v.scroll_row = 3;
+            let took = v.scroll_bar_press(((ww - 2.0) * s) as i32, s as i32, 0, false);
+            c.check("scroll bars: a press on the lane beside the ruler is taken and does nothing", took && v.scroll_row == 3);
+        }
     }
     c.check("render with scroll bar lanes", v.render().is_ok());
     // Over the text: no lanes, and the bars hide until scrolling shows them.
@@ -3138,6 +3146,23 @@ fn scroll_bar_checks(c: &mut Checks, v: &mut View) {
     v.scroll_row = 1;
     c.check("overlay scroll bars: scrolling shows them", v.note_scroll_position() && v.bars_visible());
     c.check("render with overlay scroll bars", v.render().is_ok());
+    if let Some(b) = v.scroll_bar(Axis::Vertical) {
+        let s = v.scale();
+        let (px, py) = ((((b.track.left + b.track.right) / 2.0) * s) as i32, ((b.track.bottom - 2.0) * s) as i32);
+        v.bars.shown_until = None;
+        v.bars.hover = None;
+        c.check("overlay scroll bars: a hidden bar lets the press through", !v.scroll_bar_press(px, py, 0, false));
+        v.scroll_bar_hover(px, py);
+        c.check("overlay scroll bars: the pointer near the edge lights the bar", v.bars.hover == Some(Axis::Vertical) && v.bars_visible());
+        c.check("overlay scroll bars: no fade timer while lit", !v.scroll_bars_tick());
+        let shift = windows::Win32::System::SystemServices::MK_SHIFT.0 as usize;
+        c.check("overlay scroll bars: Shift+press selects text", !v.scroll_bar_press(px, py, shift, false));
+        c.check("overlay scroll bars: Alt+press selects text", !v.scroll_bar_press(px, py, 0, true));
+        let row = v.scroll_row;
+        c.check("overlay scroll bars: a plain press on a lit bar pages", v.scroll_bar_press(px, py, 0, false) && v.scroll_row != row);
+        v.scroll_bar_leave();
+        c.check("overlay scroll bars: leaving puts the bar out and fades it", v.bars.hover.is_none() && v.scroll_bars_tick());
+    }
     v.display.always_scroll_bars = saved.0;
     v.scroll_row = saved.1;
     v.scroll_sub = saved.2;

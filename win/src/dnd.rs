@@ -175,13 +175,16 @@ struct DropTarget {
 
 impl DropTarget {
     /// The effect for the keys and what the source allows.
-    fn effect(&self, keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> DROPEFFECT {
-        let loading = with_state(self.hwnd, |v: &mut View| v.loading).unwrap_or(true);
+    fn effect(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+        let (px, py) = self.client_point(pt);
+        // Text is not dropped on the scroll bars' lanes (no place in the text is there).
+        let (loading, on_lane) =
+            with_state(self.hwnd, |v: &mut View| (v.loading, v.on_scroll_lane(px, py))).unwrap_or((true, false));
         let pick = |e: DROPEFFECT| if allowed.0 & e.0 != 0 { e } else { DROPEFFECT_NONE };
         match self.what.get() {
             What::None => DROPEFFECT_NONE,
             What::Files => pick(DROPEFFECT_COPY),
-            What::Text if loading => DROPEFFECT_NONE,
+            What::Text if loading || on_lane => DROPEFFECT_NONE,
             What::Text => {
                 let copy = keys.0 & MK_CONTROL.0 != 0;
                 if !copy && allowed.0 & DROPEFFECT_MOVE.0 != 0 {
@@ -206,7 +209,13 @@ impl DropTarget {
             return;
         }
         let (px, py) = self.client_point(pt);
-        with_view(self.hwnd, |v: &mut View| v.track_drop(px, py));
+        with_view(self.hwnd, |v: &mut View| {
+            if v.on_scroll_lane(px, py) {
+                v.end_drop();
+            } else {
+                v.track_drop(px, py);
+            }
+        });
     }
 }
 
@@ -264,13 +273,13 @@ impl IDropTarget_Impl for DropTarget_Impl {
         };
         self.what.set(what);
         self.track(pt);
-        unsafe { *effect = self.effect(keys, *effect) };
+        unsafe { *effect = self.effect(keys, pt, *effect) };
         Ok(())
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         self.track(pt);
-        unsafe { *effect = self.effect(keys, *effect) };
+        unsafe { *effect = self.effect(keys, pt, *effect) };
         Ok(())
     }
 
@@ -281,7 +290,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 
     fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let chosen = self.effect(keys, unsafe { *effect });
+        let chosen = self.effect(keys, pt, unsafe { *effect });
         let what = self.what.replace(What::None);
         with_view(self.hwnd, |v: &mut View| v.end_drop());
         unsafe { *effect = DROPEFFECT_NONE };

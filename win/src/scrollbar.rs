@@ -43,11 +43,11 @@ pub(crate) enum Axis {
 
 #[derive(Default)]
 pub(crate) struct ScrollBars {
-    hover: Option<Axis>,
+    pub(crate) hover: Option<Axis>,
     /// Dragging a thumb: its axis, the pointer then (DIPs along the axis), the scroll then.
-    drag: Option<(Axis, f32, f64)>,
+    pub(crate) drag: Option<(Axis, f32, f64)>,
     /// Overlay bars show until then (after scrolling, or while the mouse is near).
-    shown_until: Option<Instant>,
+    pub(crate) shown_until: Option<Instant>,
     /// The scroll position last seen: a change shows the overlay bars.
     last_pos: (usize, f32, f64),
     tracking_leave: bool,
@@ -203,11 +203,29 @@ impl View {
         (px as f32 / self.scale(), py as f32 / self.scale())
     }
 
-    /// A button press at client pixel `(px, py)`: on a thumb it starts a drag, on a track it pages
-    /// toward the press. Returns whether a bar took it.
-    pub(crate) fn scroll_bar_press(&mut self, px: i32, py: i32) -> bool {
+    /// Whether client pixel `(px, py)` is on a scroll bar's lane (with lanes; the corner and the
+    /// gutter's part included). Nothing there is text: clicks and dropped text do not reach it.
+    pub(crate) fn on_scroll_lane(&self, px: i32, py: i32) -> bool {
         let (x, y) = self.dips(px, py);
-        let Some((axis, on_thumb)) = self.scroll_bar_at(x, y) else { return false };
+        let (w, h) = self.window_size();
+        (self.v_lane() > 0.0 && x >= w - self.v_lane()) || (self.h_lane() > 0.0 && y >= h - self.h_lane())
+    }
+
+    /// A button press at client pixel `(px, py)` with the mouse `flags` (and Alt): on a thumb it
+    /// starts a drag, on a track it pages toward the press. Returns whether a bar (or a lane) took
+    /// it. Bars over the text take only a plain press while they show: Shift / Ctrl / Alt and
+    /// presses on hidden bars select text.
+    pub(crate) fn scroll_bar_press(&mut self, px: i32, py: i32, flags: usize, alt: bool) -> bool {
+        use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+        let (x, y) = self.dips(px, py);
+        let lane = self.on_scroll_lane(px, py);
+        if !self.display.always_scroll_bars {
+            let selecting = flags & (MK_SHIFT.0 | MK_CONTROL.0) as usize != 0 || alt;
+            if selecting || !self.bars_visible() {
+                return false;
+            }
+        }
+        let Some((axis, on_thumb)) = self.scroll_bar_at(x, y) else { return lane };
         if on_thumb {
             let pos = match axis {
                 Axis::Vertical => self.scroll_row as f64 + self.scroll_sub as f64 / self.m().line_height as f64,
@@ -240,7 +258,11 @@ impl View {
             Axis::Vertical => (b.track.bottom - b.track.top, b.thumb.bottom - b.thumb.top),
             Axis::Horizontal => (b.track.right - b.track.left, b.thumb.right - b.thumb.left),
         };
-        let travel = (track_len - thumb_len).max(1.0) as f64;
+        // A thumb that fills its track cannot move (nor scroll a whole range by a pixel).
+        if track_len - thumb_len < 1.0 {
+            return true;
+        }
+        let travel = (track_len - thumb_len) as f64;
         let moved = (along(axis, x, y) - from) as f64;
         match axis {
             Axis::Vertical => {
@@ -264,7 +286,9 @@ impl View {
     /// Ends a thumb drag. Returns whether one was in progress.
     pub(crate) fn scroll_bar_release(&mut self) -> bool {
         if self.bars.drag.take().is_some() {
-            self.bars.shown_until = Some(Instant::now() + SHOW_FOR);
+            if !self.display.always_scroll_bars {
+                self.bars.shown_until = Some(Instant::now() + SHOW_FOR);
+            }
             self.invalidate();
             return true;
         }
@@ -300,15 +324,26 @@ impl View {
         false
     }
 
-    /// After each message: a new scroll position shows the overlay bars. Returns whether the
-    /// overlay timer should start.
+    /// After a message that may have scrolled or changed the range: a new scroll position shows
+    /// the overlay bars, and a bar that went away (rewrapped, resized) is no longer lit or held.
+    /// Returns whether the overlay timer should start.
     pub(crate) fn note_scroll_position(&mut self) -> bool {
-        let pos = (self.scroll_row, self.scroll_sub, self.scroll_x);
-        if pos == self.bars.last_pos {
-            return false;
+        let gone = |axis: Option<Axis>, v: &View| axis.is_some_and(|a| !v.bar_needed(a));
+        let mut changed = false;
+        if gone(self.bars.hover, self) {
+            self.bars.hover = None;
+            changed = true;
         }
-        self.bars.last_pos = pos;
-        if self.display.always_scroll_bars {
+        if gone(self.bars.drag.map(|(a, ..)| a), self) {
+            self.bars.drag = None;
+            changed = true;
+        }
+        let pos = (self.scroll_row, self.scroll_sub, self.scroll_x);
+        if pos != self.bars.last_pos {
+            self.bars.last_pos = pos;
+            changed = true;
+        }
+        if !changed || self.display.always_scroll_bars {
             return false;
         }
         self.bars.shown_until = Some(Instant::now() + SHOW_FOR);
@@ -316,14 +351,15 @@ impl View {
     }
 
     /// The overlay timer: repaints while the bars fade. Returns whether it should keep running.
+    /// It stops while a bar is lit or held (the bars do not fade then) and starts again after.
     pub(crate) fn scroll_bars_tick(&mut self) -> bool {
+        if self.display.always_scroll_bars || self.bars.hover.is_some() || self.bars.drag.is_some() {
+            return false;
+        }
         let now = Instant::now();
         let fading = self.bars.shown_until.is_some_and(|t| t.saturating_duration_since(now) < FADE);
         if fading {
             self.invalidate();
-        }
-        if self.bars.hover.is_some() || self.bars.drag.is_some() {
-            return true;
         }
         match self.bars.shown_until {
             Some(t) if now < t => true,
