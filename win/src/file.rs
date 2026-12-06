@@ -1114,22 +1114,25 @@ fn save_interactive(
     if !unchanged() || (new_name && refuse_open_elsewhere(frame_hwnd, path)) {
         return false;
     }
-    // Saving over the file it came from: not over a change made since without asking. `expected`
-    // is the file as the user last agreed to overwrite it (first, as the window read or wrote it);
-    // it is looked at again right before writing, since a question may be up for a while.
-    let mut expected = if new_name { None } else { view::with_view(view_hwnd, |v| v.disk_stamp).flatten() };
+    // Not over a change made on disk without asking. `expected` is the file as the user last agreed
+    // to overwrite it: for Save As, as it was when the name was chosen (`None` inside: there was
+    // none); otherwise, as the window read or wrote it (`None`: no record, nothing to compare).
+    // It is looked at again right before writing, since a question may be up for a while.
+    let mut expected = if new_name { Some(disk_stamp(path)) } else { view::with_view(view_hwnd, |v| v.disk_stamp).flatten().map(Some) };
     let mut disk_agreed = || loop {
-        let (Some(was), Some(now)) = (expected, disk_stamp(path)) else { return true };
-        if now == was {
+        let Some(was) = expected else { return true };
+        // A file that is gone is made again.
+        let Some(now) = disk_stamp(path) else { return true };
+        if was == Some(now) {
             return true;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let question = format!("「{name}」は、開いた後にほかで変更されています。上書きしますか？");
+        let question = format!("「{name}」はほかで変更されています。上書きしますか？");
         let detail = "上書きすると、ほかで加えられた変更は失われます。";
         if !dialog::confirm(frame_hwnd, &question, detail, "上書きして保存(&O)") || !unchanged() {
             return false;
         }
-        expected = Some(now);
+        expected = Some(Some(now));
     };
     if !disk_agreed() {
         return false;
