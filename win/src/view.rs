@@ -141,6 +141,8 @@ pub struct View {
     pub(crate) scrollbars_changed: bool,
     pub(crate) text_changed: bool,
     pub(crate) bars: crate::scrollbar::ScrollBars,
+    /// What screen readers see (`access.rs`): the scroll bars, which are drawn here.
+    pub(crate) access: crate::access::Access,
     /// Time of each `render` up to `EndDraw` (the benchmark reads it).
     pub build_ms: Vec<f64>,
 }
@@ -452,12 +454,18 @@ pub fn with_view<R>(view: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
 /// Work that sends messages (title, status bar, the overlay scroll bars' timer), done with the
 /// state released.
 fn finish(hwnd: HWND) {
-    let Some((title, status, bars, text_changed)) = with_state(hwnd, |v: &mut View| {
+    let Some((title, status, bars, text_changed, access)) = with_state(hwnd, |v: &mut View| {
+        // The scroll bars moved or changed: so did what screen readers see of them.
+        let access = (v.scrollbars_changed && v.access.is_active()).then(|| {
+            let tree = v.access_tree();
+            v.access.update(tree)
+        });
         let r = (
             v.title_changed,
             v.status_changed,
             v.scrollbars_changed && v.note_scroll_position(),
             v.text_changed,
+            access.flatten(),
         );
         v.title_changed = false;
         v.status_changed = false;
@@ -467,6 +475,7 @@ fn finish(hwnd: HWND) {
     }) else {
         return;
     };
+    crate::access::raise(access);
     unsafe {
         if bars {
             // The overlay bars show for a while after scrolling.
@@ -573,6 +582,7 @@ impl View {
             status_changed: true,
             scrollbars_changed: true,
             bars: Default::default(),
+            access: crate::access::Access::new(hwnd),
             text_changed: false,
             build_ms: Vec::new(),
         };
@@ -1630,7 +1640,18 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             }
             WM_SETFOCUS => {
                 with_state(hwnd, |v: &mut View| v.set_focused(true));
+                crate::access::raise(with_state(hwnd, |v: &mut View| v.access.focus(true)).flatten());
                 LRESULT(0)
+            }
+            WM_GETOBJECT => {
+                let answer = with_state(hwnd, |v: &mut View| {
+                    let tree = v.access_tree();
+                    v.access.get_object(wparam, lparam, tree)
+                });
+                match answer.flatten() {
+                    Some(a) => a.into(),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
             }
             WM_KILLFOCUS => {
                 // Not every IME commits on its own when the focus leaves.
@@ -1639,6 +1660,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 }
                 app::set_composing(false);
                 with_state(hwnd, |v: &mut View| v.set_focused(false));
+                crate::access::raise(with_state(hwnd, |v: &mut View| v.access.focus(false)).flatten());
                 LRESULT(0)
             }
             WM_IME_SETCONTEXT | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_REQUEST => {

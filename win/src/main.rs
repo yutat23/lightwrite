@@ -11,6 +11,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod access;
+#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod backdrop;

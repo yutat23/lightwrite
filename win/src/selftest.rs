@@ -425,6 +425,7 @@ pub fn start() -> Result<()> {
     file_review_fix_checks(hwnd, view, &mut c);
     display_checks(hwnd, view, &mut c);
     titlebar_checks(hwnd, view, &mut c);
+    access_checks(hwnd, view, &mut c);
     findbar_checks(hwnd, view, &mut c);
     prefs_checks(hwnd, view, &mut c);
     grep_checks(hwnd, view, &mut c);
@@ -451,6 +452,52 @@ pub fn start() -> Result<()> {
 /// The title bar: no system menu bar, the menus' mnemonics, where the caption and its buttons
 /// are, the editor below it, Alt alone, and maximizing (the client area then starts at the top of
 /// the work area).
+/// What screen readers get of the parts LightWrite draws (stage 5f): names, roles and the focus.
+fn access_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
+    use accesskit::Role;
+    let names = |t: &accesskit::TreeUpdate, role: Role| -> Vec<String> {
+        t.nodes.iter().filter(|(_, n)| n.role() == role).map(|(_, n)| n.label().unwrap_or("").to_string()).collect()
+    };
+    let Some(tb) = frame::titlebar_of(frame_hwnd) else { return };
+    let _ = unsafe { SetFocus(Some(view)) };
+    if let Some(t) = titlebar::access_tree_of(tb) {
+        c.eq("access: menu titles", names(&t, Role::MenuItem), ["ファイル", "編集", "検索", "表示"].map(String::from).to_vec());
+        c.eq("access: caption buttons", names(&t, Role::Button), ["最小化", "最大化", "閉じる"].map(String::from).to_vec());
+        c.check("access: a menu bar", !names(&t, Role::MenuBar).is_empty());
+        c.check("access: title bar named after the window", names(&t, Role::TitleBar).first().is_some_and(|n| n.contains("LightWrite")));
+        c.eq("access: no title has the focus outside keyboard mode", t.focus.0, 1);
+        c.check("access: menus open by expanding", t.nodes.iter().any(|(_, n)| n.role() == Role::MenuItem && n.is_expanded() == Some(false)));
+    }
+    unsafe {
+        let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+        if let Some(t) = titlebar::access_tree_of(tb) {
+            let focused = t.nodes.iter().find(|(id, _)| *id == t.focus).map(|(_, n)| n.label().unwrap_or("").to_string());
+            c.eq("access: keyboard menu mode focuses the first title", focused.as_deref(), Some("ファイル"));
+        }
+        let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
+    }
+    let v_tree = view::with_view(view, |v| {
+        let t = v.access_tree();
+        (t, v.max_top_row(), v.scroll_row)
+    });
+    if let Some((t, max, row)) = v_tree {
+        let bar = t.nodes.iter().find(|(_, n)| n.role() == Role::ScrollBar && n.label() == Some("垂直スクロール バー"));
+        c.check("access: vertical scroll bar when there is more than a screen", (max > 0) == bar.is_some());
+        if let Some((_, n)) = bar {
+            c.eq("access: scroll bar value is the top row", n.numeric_value().map(|v| v.floor() as usize), Some(row));
+            c.eq("access: scroll bar maximum is the last top row", n.max_numeric_value(), Some(max as f64));
+        }
+    }
+    if let Some(sb) = frame::statusbar_of(frame_hwnd) {
+        crate::statusbar::render_now(sb);
+        if let Some(t) = crate::statusbar::access_tree_of(sb) {
+            c.check("access: status bar", !names(&t, Role::Status).is_empty());
+            let buttons = names(&t, Role::Button);
+            c.check(&format!("access: status bar items are buttons ({buttons:?})"), buttons.len() >= 2 && buttons.iter().any(|b| b.starts_with('行')));
+        }
+    }
+}
+
 fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     c.eq("mnemonic: Japanese", titlebar::split_mnemonic("ファイル(&F)"), ("ファイル".to_string(), Some('F')));
     c.eq("mnemonic: inline", titlebar::split_mnemonic("&View"), ("View".to_string(), Some('V')));

@@ -450,3 +450,62 @@ fn thumb_span(lo: f32, hi: f32, page: f64, max: f64, pos: f64) -> (f32, f32) {
     let fraction = if max > 0.0 { (pos / max).clamp(0.0, 1.0) } else { 0.0 };
     (lo + (len - thumb) * fraction as f32, thumb)
 }
+
+// MARK: Accessibility
+
+const NODE_EDITOR: u64 = 1;
+const NODE_VERTICAL: u64 = 2;
+const NODE_HORIZONTAL: u64 = 3;
+
+impl View {
+    /// What screen readers see of the editor: the editor (its text is not exposed yet) and its
+    /// scroll bars, with the position as a value (UI Automation's range value, read-only as
+    /// AccessKit gives scroll bars): rows for the vertical bar, DIPs for the horizontal one.
+    pub(crate) fn access_tree(&self) -> accesskit::TreeUpdate {
+        use accesskit::{Orientation, Role};
+        let s = self.scale() as f64;
+        let px = |r: D2D_RECT_F| {
+            crate::access::bounds(r.left as f64 * s, r.top as f64 * s, r.right as f64 * s, r.bottom as f64 * s)
+        };
+        let (w, h) = self.window_size();
+        let mut root = crate::access::node(Role::ScrollView, "エディタ");
+        root.set_bounds(px(rect(0.0, 0.0, w, h)));
+        let mut nodes = Vec::new();
+        let mut children = Vec::new();
+        for (id, axis) in [(NODE_VERTICAL, Axis::Vertical), (NODE_HORIZONTAL, Axis::Horizontal)] {
+            let Some(b) = self.scroll_bar(axis) else { continue };
+            let (label, orientation, value, max, step, page) = match axis {
+                Axis::Vertical => (
+                    "垂直スクロール バー",
+                    Orientation::Vertical,
+                    self.scroll_row as f64 + self.scroll_sub as f64 / self.m().line_height as f64,
+                    self.max_top_row() as f64,
+                    1.0,
+                    self.visible_rows() as f64,
+                ),
+                Axis::Horizontal => (
+                    "水平スクロール バー",
+                    Orientation::Horizontal,
+                    self.scroll_x,
+                    self.max_scroll_x(),
+                    self.m().half as f64 * 4.0,
+                    self.text_width() as f64,
+                ),
+            };
+            let mut n = crate::access::node(Role::ScrollBar, label);
+            n.set_bounds(px(b.track));
+            n.set_orientation(orientation);
+            n.set_numeric_value((value * 100.0).round() / 100.0);
+            n.set_min_numeric_value(0.0);
+            n.set_max_numeric_value(max);
+            n.set_numeric_value_step(step);
+            n.set_numeric_value_jump(page);
+            children.push(accesskit::NodeId(id));
+            nodes.push((id, n));
+        }
+        root.set_children(children);
+        let mut all = vec![(NODE_EDITOR, root)];
+        all.extend(nodes);
+        crate::access::tree(all, NODE_EDITOR)
+    }
+}

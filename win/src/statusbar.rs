@@ -18,6 +18,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
+use crate::access::{self, Access};
 use crate::app;
 use crate::commands::{self, ID_LANG_BASE, ID_REOPEN_BASE};
 use crate::settings::{self, ThemeColors};
@@ -60,6 +61,9 @@ struct StatusBar {
     hwnd: HWND,
     /// Where each clickable item was drawn: x from, x to (DIPs).
     hits: Vec<(Item, f32, f32)>,
+    /// Where the selection and the passing note were drawn (DIPs), for screen readers.
+    selection_at: Option<(f32, f32)>,
+    note_at: Option<(f32, f32)>,
     dpi: f32,
     colors: ThemeColors,
     info: StatusBarInfo,
@@ -68,6 +72,8 @@ struct StatusBar {
     format: IDWriteTextFormat,
     target: Option<Target>,
     lost_targets: u32,
+    /// What screen readers see (`access.rs`): the texts, and the ones that open a menu as buttons.
+    access: Access,
 }
 
 pub fn register() -> Result<()> {
@@ -112,6 +118,8 @@ pub fn create(parent: HWND) -> Result<HWND> {
         let state = StatusBar {
             hwnd,
             hits: Vec::new(),
+            selection_at: None,
+            note_at: None,
             dpi,
             colors,
             info: StatusBarInfo {
@@ -127,6 +135,7 @@ pub fn create(parent: HWND) -> Result<HWND> {
             format,
             target: None,
             lost_targets: 0,
+            access: Access::new(hwnd),
         };
         set_state(hwnd, state);
         Ok(hwnd)
@@ -326,6 +335,8 @@ impl StatusBar {
             let left_limit = (rx - GAP_X).max(PAD_X);
             let mut lx = PAD_X;
             let left_base = [self.info.position.as_str(), self.info.selection.as_str()];
+            self.selection_at = None;
+            self.note_at = None;
             for (k, text) in left_base.into_iter().enumerate() {
                 let avail = left_limit - lx;
                 if avail <= 4.0 {
@@ -336,6 +347,8 @@ impl StatusBar {
                     rt.DrawTextLayout(Vector2 { X: lx, Y: 0.5 }, &layout, &t.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     if k == 0 {
                         hits.push((Item::Position, lx, lx + tw));
+                    } else {
+                        self.selection_at = Some((lx, lx + tw));
                     }
                     lx += tw + GAP_X;
                 }
@@ -350,7 +363,8 @@ impl StatusBar {
             if let Some((note, is_warn)) = status_note {
                 let avail = left_limit - lx;
                 if avail > 8.0 {
-                    if let Some((layout, _)) = self.measure_layout(&sh.dw, note, avail, h) {
+                    if let Some((layout, tw)) = self.measure_layout(&sh.dw, note, avail, h) {
+                        self.note_at = Some((lx, lx + tw));
                         t.brush.SetColor(if is_warn { &self.colors.status_warn } else { &self.colors.gutter_fg });
                         rt.DrawTextLayout(Vector2 { X: lx, Y: 0.5 }, &layout, &t.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     }
@@ -402,6 +416,79 @@ fn facts(view: HWND) -> Option<Facts> {
         mixed: v.doc.mixed_line_endings,
         has_path: v.path.is_some(),
     })
+}
+
+// MARK: Accessibility
+
+const NODE_ROOT: u64 = 1;
+const NODE_SELECTION: u64 = 2;
+const NODE_NOTE: u64 = 3;
+/// The clickable item drawn `n`th (`hits[n]`) is `NODE_ITEM + n`.
+const NODE_ITEM: u64 = 100;
+
+impl StatusBar {
+    /// The caret position and the language, indentation, encoding and line ending as buttons
+    /// (each opens what a click opens), the selection as text, and a passing note (loading, a
+    /// warning) as a polite live region, so a screen reader says it when it appears.
+    fn access_tree(&self) -> accesskit::TreeUpdate {
+        use accesskit::{Action, Live, Role};
+        let s = self.scale() as f64;
+        let (w, h) = self.client_size();
+        let (w, h) = (w as f64 * s, h as f64 * s);
+        let mut root = access::node(Role::Status, "ステータス バー");
+        root.set_bounds(access::bounds(0.0, 0.0, w, h));
+        let mut nodes = Vec::new();
+        let mut children = Vec::new();
+        for (n, &(item, a, b)) in self.hits.iter().enumerate() {
+            let text = match item {
+                Item::Position => &self.info.position,
+                Item::Language => &self.info.language,
+                Item::Indent => &self.info.indent,
+                Item::Encoding => &self.info.encoding,
+                Item::LineEnding => &self.info.line_ending,
+            };
+            let mut node = access::node(Role::Button, text);
+            node.set_bounds(access::bounds(a as f64 * s, 0.0, b as f64 * s, h));
+            node.add_action(Action::Click);
+            let id = NODE_ITEM + n as u64;
+            if item == Item::Position {
+                // The position first, then the selection, as they are drawn.
+                children.insert(0, accesskit::NodeId(id));
+                nodes.insert(0, (id, node));
+                let mut selection = access::node(Role::Label, &self.info.selection);
+                selection.set_value(self.info.selection.as_str());
+                if let Some((a, b)) = self.selection_at {
+                    selection.set_bounds(access::bounds(a as f64 * s, 0.0, b as f64 * s, h));
+                }
+                children.insert(1, accesskit::NodeId(NODE_SELECTION));
+                nodes.insert(1, (NODE_SELECTION, selection));
+            } else {
+                children.push(accesskit::NodeId(id));
+                nodes.push((id, node));
+            }
+        }
+        // A live text is said when it appears (and when it changes).
+        let note = if self.loading { Some("読み込み中...") } else { self.flash.as_deref() };
+        if let Some(note) = note {
+            let mut live = access::node(Role::Label, note);
+            live.set_value(note);
+            live.set_live(Live::Polite);
+            if let Some((a, b)) = self.note_at {
+                live.set_bounds(access::bounds(a as f64 * s, 0.0, b as f64 * s, h));
+            }
+            children.push(accesskit::NodeId(NODE_NOTE));
+            nodes.push((NODE_NOTE, live));
+        }
+        root.set_children(children);
+        let mut all = vec![(NODE_ROOT, root)];
+        all.extend(nodes);
+        access::tree(all, NODE_ROOT)
+    }
+}
+
+/// What screen readers would get now (for the self-test).
+pub fn access_tree_of(hwnd: HWND) -> Option<accesskit::TreeUpdate> {
+    with_state(hwnd, |sb: &mut StatusBar| sb.access_tree())
 }
 
 /// Pops up the menu of `item` above it (`x` in client pixels) and applies the choice.
@@ -574,6 +661,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     log(&format!("statusbar render error: {e}"));
                 }
                 let _ = EndPaint(hwnd, &ps);
+                // What is drawn (and where) is what screen readers see.
+                let events = with_state(hwnd, |sb: &mut StatusBar| {
+                    if !sb.access.is_active() {
+                        return None;
+                    }
+                    let tree = sb.access_tree();
+                    sb.access.update(tree)
+                });
+                access::raise(events.flatten());
+                LRESULT(0)
+            }
+            WM_GETOBJECT => {
+                let answer = with_state(hwnd, |sb: &mut StatusBar| {
+                    let tree = sb.access_tree();
+                    sb.access.get_object(wparam, lparam, tree)
+                });
+                match answer.flatten() {
+                    Some(a) => a.into(),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            access::WM_APP_ACCESS_ACTION => {
+                for request in access::take_actions(hwnd) {
+                    if request.action != accesskit::Action::Click {
+                        continue;
+                    }
+                    let target = with_state(hwnd, |sb: &mut StatusBar| {
+                        let n = request.target_node.0.checked_sub(NODE_ITEM)? as usize;
+                        sb.hits.get(n).map(|&(item, a, _)| (item, a * sb.scale()))
+                    });
+                    if let Some(Some((item, x))) = target {
+                        open_menu(hwnd, item, x as i32);
+                    }
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),

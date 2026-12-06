@@ -32,6 +32,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::access::{self, Access};
 use crate::chrome::{self, glyph, Font, Palette};
 use crate::settings;
 use crate::util::{set_state, take_state, with_state};
@@ -94,6 +95,8 @@ struct TitleBar {
     dark: bool,
     /// Drawn over the window's backdrop (Mica, `backdrop.rs`): the background is left clear.
     mica: bool,
+    /// What screen readers see (`access.rs`): the menu titles and the buttons.
+    access: Access,
 }
 
 impl TitleBar {
@@ -264,6 +267,7 @@ pub fn create(frame: HWND, bar: HMENU) -> Result<HWND> {
             restore_focus: HWND::default(),
             dark: false,
             mica: false,
+            access: Access::new(hwnd),
             active: true,
             tracking_leave: false,
             icon: load_icon(dpi),
@@ -538,36 +542,19 @@ pub fn key_menu(tb: HWND, key: u16) -> bool {
 
 fn enter_keyboard(tb: HWND) {
     let prev = unsafe { GetFocus() };
-    let Some(first) = with_state(tb, |t: &mut TitleBar| {
-        let first = t.targets().first().copied()?;
+    let entered = with_state(tb, |t: &mut TitleBar| {
+        let Some(first) = t.targets().first().copied() else { return false };
         t.keyboard = Some(first);
         t.restore_focus = prev;
-        Some(first)
-    })
-    .flatten() else {
+        true
+    });
+    if entered != Some(true) {
         return;
-    };
-    // The window's name is the selected title, so a screen reader says which one has the focus.
-    set_name(tb, Some(first), false);
+    }
     unsafe {
         let _ = SetFocus(Some(tb));
     }
     invalidate(tb);
-}
-
-/// Names the window after target `i` (or back to "menu bar"); `notify`: tell screen readers.
-fn set_name(tb: HWND, i: Option<usize>, notify: bool) {
-    let name = match i {
-        Some(i) => with_state(tb, |t: &mut TitleBar| t.target_name(i)).unwrap_or_default(),
-        None => "メニュー バー".to_string(),
-    };
-    let w = crate::util::wide(&name);
-    unsafe {
-        let _ = SetWindowTextW(tb, PCWSTR(w.as_ptr()));
-        if notify {
-            windows::Win32::UI::Accessibility::NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, tb, OBJID_CLIENT.0, CHILDID_SELF as i32);
-        }
-    }
 }
 
 fn leave_keyboard(tb: HWND) {
@@ -576,7 +563,6 @@ fn leave_keyboard(tb: HWND) {
     }) else {
         return;
     };
-    set_name(tb, None, false);
     invalidate(tb);
     unsafe {
         if GetFocus() == tb && IsWindow(Some(prev)).as_bool() {
@@ -688,6 +674,7 @@ pub fn open_menu(tb: HWND, mut index: usize, mut select_first: bool) {
     if is_tracking() {
         return;
     }
+    let focus = unsafe { GetFocus() };
     loop {
         let Some((frame, popup, item, count, overflow)) = with_state(tb, |t: &mut TitleBar| {
             let item = t.anchor(index)?;
@@ -769,6 +756,14 @@ pub fn open_menu(tb: HWND, mut index: usize, mut select_first: bool) {
     });
     if over == Some(true) {
         track_leave(tb);
+    }
+    // The title bar has the focus only in keyboard menu mode: a menu opened otherwise (by a
+    // screen reader, say) gives it back to where it was.
+    let keyboard = with_state(tb, |t: &mut TitleBar| t.keyboard.is_some()).unwrap_or(false);
+    unsafe {
+        if !keyboard && GetFocus() == tb && focus != tb && IsWindow(Some(focus)).as_bool() {
+            let _ = SetFocus(Some(focus));
+        }
     }
     invalidate(tb);
 }
@@ -961,6 +956,119 @@ fn paint(tb: HWND, hdc: HDC) {
     draw_icon(hdc);
 }
 
+// MARK: Accessibility
+
+const NODE_ROOT: u64 = 1;
+const NODE_MENU_BAR: u64 = 2;
+const NODE_MINIMIZE: u64 = 3;
+const NODE_MAXIMIZE: u64 = 4;
+const NODE_CLOSE: u64 = 5;
+/// Menu title `i` (or the "more" button, `menus.len()`) is `NODE_MENU + i`.
+const NODE_MENU: u64 = 100;
+
+impl TitleBar {
+    /// What screen readers see: the window's title, the menu bar with its titles (each opens its
+    /// menu: UI Automation's expand), and the minimize, maximize and close buttons. In keyboard
+    /// menu mode the selected title has the focus.
+    fn access_tree(&self) -> accesskit::TreeUpdate {
+        use accesskit::{Action, HasPopup, Role};
+        let rect = |r: &RECT| access::bounds(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
+        let mut title = vec![0u16; 512];
+        let n = unsafe { GetWindowTextW(self.frame, &mut title) } as usize;
+        let mut root = access::node(Role::TitleBar, &String::from_utf16_lossy(&title[..n]));
+        root.set_bounds(access::bounds(0.0, 0.0, self.width() as f64, self.s(HEIGHT_DIP) as f64));
+        let mut nodes = Vec::new();
+        let mut bar = access::node(Role::MenuBar, "メニュー バー");
+        let mut items = Vec::new();
+        let mut span: Option<RECT> = None;
+        for i in self.targets() {
+            let Some(r) = self.anchor(i) else { continue };
+            span = Some(span.map_or(r, |s| RECT { right: r.right, ..s }));
+            let mut item = access::node(Role::MenuItem, &self.target_name(i));
+            item.set_bounds(rect(&r));
+            item.set_has_popup(HasPopup::Menu);
+            item.set_expanded(self.open == Some(i));
+            item.add_action(Action::Expand);
+            item.add_action(Action::Collapse);
+            item.add_action(Action::Click);
+            items.push(accesskit::NodeId(NODE_MENU + i as u64));
+            nodes.push((NODE_MENU + i as u64, item));
+        }
+        if let Some(r) = span {
+            bar.set_bounds(rect(&r));
+        }
+        bar.set_children(items);
+        let zoomed = unsafe { IsZoomed(self.frame) }.as_bool();
+        let buttons = [
+            (NODE_MINIMIZE, Button::Minimize, "最小化"),
+            (NODE_MAXIMIZE, Button::Maximize, if zoomed { "元に戻す" } else { "最大化" }),
+            (NODE_CLOSE, Button::Close, "閉じる"),
+        ];
+        let mut children = vec![accesskit::NodeId(NODE_MENU_BAR)];
+        for (id, b, label) in buttons {
+            let mut n = access::node(Role::Button, label);
+            n.set_bounds(rect(&self.button_rect(b)));
+            n.add_action(Action::Click);
+            children.push(accesskit::NodeId(id));
+            nodes.push((id, n));
+        }
+        root.set_children(children);
+        let focus = self.keyboard.map_or(NODE_ROOT, |i| NODE_MENU + i as u64);
+        let mut all = vec![(NODE_ROOT, root), (NODE_MENU_BAR, bar)];
+        all.extend(nodes);
+        access::tree(all, focus)
+    }
+}
+
+/// What screen readers would get now (for the self-test).
+pub fn access_tree_of(tb: HWND) -> Option<accesskit::TreeUpdate> {
+    with_state(tb, |t: &mut TitleBar| t.access_tree())
+}
+
+/// Builds the tree again (if a screen reader asked for it) and tells it what changed.
+fn refresh_access(tb: HWND) {
+    let events = with_state(tb, |t: &mut TitleBar| {
+        if !t.access.is_active() {
+            return None;
+        }
+        let tree = t.access_tree();
+        t.access.update(tree)
+    });
+    access::raise(events.flatten());
+}
+
+/// What a screen reader asked for: open or close a menu, or press a button.
+fn act(tb: HWND, request: accesskit::ActionRequest) {
+    use accesskit::Action;
+    let Some((frame, count)) = with_state(tb, |t: &mut TitleBar| (t.frame, t.menus.len())) else { return };
+    let id = request.target_node.0;
+    let command = match id {
+        NODE_MINIMIZE => Some(SC_MINIMIZE),
+        NODE_MAXIMIZE => Some(if unsafe { IsZoomed(frame) }.as_bool() { SC_RESTORE } else { SC_MAXIMIZE }),
+        NODE_CLOSE => Some(SC_CLOSE),
+        _ => None,
+    };
+    if let Some(c) = command {
+        if request.action == Action::Click {
+            unsafe {
+                let _ = PostMessageW(Some(frame), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
+            }
+        }
+        return;
+    }
+    let Some(i) = id.checked_sub(NODE_MENU).map(|i| i as usize).filter(|&i| i <= count) else { return };
+    match request.action {
+        Action::Expand | Action::Click => {
+            leave_keyboard(tb);
+            open_menu(tb, i, true);
+        }
+        Action::Collapse => unsafe {
+            let _ = EndMenu();
+        },
+        _ => {}
+    }
+}
+
 // MARK: Window procedure
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1025,7 +1133,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let k = targets.iter().position(|&t| t == i).unwrap_or(0);
                         let j = targets[if vk == VK_LEFT { (k + n - 1) % n } else { (k + 1) % n }];
                         with_state(hwnd, |t: &mut TitleBar| t.keyboard = Some(j));
-                        set_name(hwnd, Some(j), true);
+                        // A screen reader follows the selection (the tree's focus) at once.
+                        refresh_access(hwnd);
                         invalidate(hwnd);
                     }
                     VK_DOWN | VK_UP | VK_RETURN | VK_SPACE => {
@@ -1047,10 +1156,32 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_SETFOCUS => {
+                // Keyboard menu mode: the tree's focus (the selected title) first, then the window's.
+                refresh_access(hwnd);
+                access::raise(with_state(hwnd, |t: &mut TitleBar| t.access.focus(true)).flatten());
+                LRESULT(0)
+            }
             WM_KILLFOCUS => {
                 if with_state(hwnd, |t: &mut TitleBar| t.keyboard.take().is_some()) == Some(true) {
-                    set_name(hwnd, None, false);
                     invalidate(hwnd);
+                }
+                access::raise(with_state(hwnd, |t: &mut TitleBar| t.access.focus(false)).flatten());
+                LRESULT(0)
+            }
+            WM_GETOBJECT => {
+                let answer = with_state(hwnd, |t: &mut TitleBar| {
+                    let tree = t.access_tree();
+                    t.access.get_object(wparam, lparam, tree)
+                });
+                match answer.flatten() {
+                    Some(a) => a.into(),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            access::WM_APP_ACCESS_ACTION => {
+                for request in access::take_actions(hwnd) {
+                    act(hwnd, request);
                 }
                 LRESULT(0)
             }
@@ -1080,6 +1211,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let hdc = BeginPaint(hwnd, &mut ps);
                 paint(hwnd, hdc);
                 let _ = EndPaint(hwnd, &ps);
+                // What changed on screen (an open menu, the title, maximized) changes the tree.
+                refresh_access(hwnd);
                 LRESULT(0)
             }
             WM_NCDESTROY => {

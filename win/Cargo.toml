@@ -18,6 +18,9 @@ lightwrite-editor = { path = "../editor" }
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
 windows-numerics = "0.3"
+# Screen readers for the parts LightWrite draws itself (UI Automation), stage 5f.
+accesskit = "0.25"
+accesskit_windows = "0.35"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
