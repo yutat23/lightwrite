@@ -423,7 +423,7 @@ fn facts(view: HWND) -> Option<Facts> {
 const NODE_ROOT: u64 = 1;
 const NODE_SELECTION: u64 = 2;
 const NODE_NOTE: u64 = 3;
-/// The clickable item drawn `n`th (`hits[n]`) is `NODE_ITEM + n`.
+/// Clickable item `item` is `NODE_ITEM + item as u64` (the same node whatever else fits).
 const NODE_ITEM: u64 = 100;
 
 impl StatusBar {
@@ -439,7 +439,7 @@ impl StatusBar {
         root.set_bounds(access::bounds(0.0, 0.0, w, h));
         let mut nodes = Vec::new();
         let mut children = Vec::new();
-        for (n, &(item, a, b)) in self.hits.iter().enumerate() {
+        for &(item, a, b) in &self.hits {
             let text = match item {
                 Item::Position => &self.info.position,
                 Item::Language => &self.info.language,
@@ -450,7 +450,7 @@ impl StatusBar {
             let mut node = access::node(Role::Button, text);
             node.set_bounds(access::bounds(a as f64 * s, 0.0, b as f64 * s, h));
             node.add_action(Action::Click);
-            let id = NODE_ITEM + n as u64;
+            let id = NODE_ITEM + item as u64;
             if item == Item::Position {
                 // The position first, then the selection, as they are drawn.
                 children.insert(0, accesskit::NodeId(id));
@@ -683,18 +683,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
             }
             access::WM_APP_ACCESS_ACTION => {
-                for request in access::take_actions(hwnd) {
+                // The item asked for, if it is drawn now.
+                let target = with_state(hwnd, |sb: &mut StatusBar| {
+                    let request = sb.access.take_action()?;
                     if request.action != accesskit::Action::Click {
-                        continue;
+                        return None;
                     }
-                    let target = with_state(hwnd, |sb: &mut StatusBar| {
-                        let n = request.target_node.0.checked_sub(NODE_ITEM)? as usize;
-                        sb.hits.get(n).map(|&(item, a, _)| (item, a * sb.scale()))
-                    });
-                    if let Some(Some((item, x))) = target {
-                        open_menu(hwnd, item, x as i32);
-                    }
+                    let id = request.target_node.0;
+                    sb.hits.iter().find(|&&(item, ..)| NODE_ITEM + item as u64 == id).map(|&(item, a, _)| (item, a * sb.scale()))
+                });
+                if let Some(Some((item, x))) = target {
+                    open_menu(hwnd, item, x as i32);
                 }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let active = with_state(hwnd, |sb: &mut StatusBar| sb.access.is_active()).unwrap_or(false);
+                access::disconnect(hwnd, active);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),

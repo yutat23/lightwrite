@@ -70,6 +70,8 @@ struct Menu {
 }
 
 struct TitleBar {
+    /// The title bar's own window.
+    hwnd: HWND,
     frame: HWND,
     dpi: u32,
     palette: Palette,
@@ -134,6 +136,11 @@ impl TitleBar {
             let right = (left + self.s(BUTTON_W_DIP)).min(limit).max(left);
             self.more = Some(RECT { left, top: 0, right, bottom: h });
         }
+        // Keyboard menu mode across folding: the selection moves to what is shown now (the
+        // "more" button, or the first title).
+        if self.keyboard.is_some_and(|i| !self.targets().contains(&i)) {
+            self.keyboard = self.targets().first().copied();
+        }
     }
 
     /// The index of the "more" button.
@@ -175,6 +182,43 @@ impl TitleBar {
             Button::Minimize => 3,
         };
         RECT { left: w - bw * k, top: 0, right: w - bw * (k - 1), bottom: self.s(HEIGHT_DIP) }
+    }
+
+    /// Where button `b` is for screen readers (client pixels): over the backdrop the system's
+    /// (`DWMWA_CAPTION_BUTTON_BOUNDS`, the three side by side), else the title bar's own.
+    fn button_bounds(&self, b: Button) -> RECT {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS};
+        if !self.mica {
+            return self.button_rect(b);
+        }
+        let mut r = RECT::default();
+        let mut window = RECT::default();
+        let got = unsafe {
+            DwmGetWindowAttribute(
+                self.frame,
+                DWMWA_CAPTION_BUTTON_BOUNDS,
+                &mut r as *mut RECT as *mut std::ffi::c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                && GetWindowRect(self.frame, &mut window).is_ok()
+        };
+        if !got || r.right <= r.left {
+            return self.button_rect(b);
+        }
+        // Window coordinates → screen → the title bar's client area.
+        let mut pts = [POINT { x: window.left + r.left, y: window.top + r.top }, POINT { x: window.left + r.right, y: window.top + r.bottom }];
+        unsafe {
+            MapWindowPoints(None, Some(self.hwnd), &mut pts);
+        }
+        let w = (pts[1].x - pts[0].x) / 3;
+        let k = match b {
+            Button::Minimize => 0,
+            Button::Maximize => 1,
+            Button::Close => 2,
+        };
+        let right = if k == 2 { pts[1].x } else { pts[0].x + w * (k + 1) };
+        RECT { left: pts[0].x + w * k, top: pts[0].y, right, bottom: pts[1].y }
     }
 
     fn menu_at(&self, pt: POINT) -> Option<usize> {
@@ -254,6 +298,7 @@ pub fn create(frame: HWND, bar: HMENU) -> Result<HWND> {
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
         let mut tb = TitleBar {
+            hwnd,
             frame,
             dpi,
             palette: Palette::from_theme(&settings::active_colors()),
@@ -821,7 +866,7 @@ fn paint(tb: HWND, hdc: HDC) {
     else {
         return;
     };
-    let palette = if mica { over_backdrop(palette, with_state(tb, |t: &mut TitleBar| t.dark).unwrap_or(false)) } else { palette };
+    let dark = with_state(tb, |t: &mut TitleBar| t.dark).unwrap_or(false);
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(tb, &mut rc);
@@ -833,10 +878,11 @@ fn paint(tb: HWND, hdc: HDC) {
     let mut title = vec![0u16; 512];
     let n = unsafe { GetWindowTextW(frame, &mut title) } as usize;
     let title = String::from_utf16_lossy(&title[..n]);
-    let fg = if active { palette.fg } else { palette.muted };
 
-    let draw = |c: &chrome::Canvas| {
-        if mica {
+    // `backdrop`: drawn over Mica (the background left clear, the buttons the system's).
+    let draw = |c: &chrome::Canvas, palette: &Palette, backdrop: bool| {
+        let fg = if active { palette.fg } else { palette.muted };
+        if backdrop {
             c.clear(palette.bg);
         } else {
             c.fill(chrome::rect_f(0.0, 0.0, w, h), palette.bg);
@@ -876,7 +922,7 @@ fn paint(tb: HWND, hdc: HDC) {
             (Button::Maximize, if zoomed { glyph::RESTORE } else { glyph::MAXIMIZE }),
             (Button::Close, glyph::CLOSE),
         ];
-        for (k, (b, g)) in buttons.iter().rev().enumerate().filter(|_| !mica) {
+        for (k, (b, g)) in buttons.iter().rev().enumerate().filter(|_| !backdrop) {
             let right = w - bw * k as f32;
             let r = chrome::rect_f(right - bw, 0.0, right, h - 1.0);
             let is_hot = hot == Hot::Button(*b);
@@ -914,35 +960,24 @@ fn paint(tb: HWND, hdc: HDC) {
     };
     if mica {
         // A 32-bit buffer whose alpha reaches the window: what is left clear shows the backdrop.
+        let over = over_backdrop(palette, dark);
         let params = BP_PAINTPARAMS { cbSize: size_of::<BP_PAINTPARAMS>() as u32, dwFlags: BPPF_ERASE, ..Default::default() };
         let mut mem = HDC::default();
         let buffer = unsafe { BeginBufferedPaint(hdc, &rc, BPBF_TOPDOWNDIB, Some(&params), &mut mem) };
         if buffer != 0 {
-            let painted = chrome::paint_alpha(mem, &rc, dpi, draw);
+            let painted = chrome::paint_alpha(mem, &rc, dpi, |c| draw(c, &over, true));
             if painted == chrome::Painted::Yes {
                 draw_icon(mem);
             }
-            unsafe {
-                let _ = EndBufferedPaint(buffer, painted == chrome::Painted::Yes);
-            }
-            if painted == chrome::Painted::Yes {
+            let shown = unsafe { EndBufferedPaint(buffer, painted == chrome::Painted::Yes) }.is_ok();
+            if painted == chrome::Painted::Yes && shown {
                 return;
             }
-            if painted == chrome::Painted::Retry {
-                invalidate(tb);
-            }
         }
-        // Not drawn: the theme's background, as when drawing fails without the backdrop.
-        let bg = with_state(tb, |t: &mut TitleBar| t.palette.bg).unwrap_or(palette.bg);
-        unsafe {
-            let brush = CreateSolidBrush(crate::darkmode::colorref(bg));
-            FillRect(hdc, &rc, brush);
-            let _ = DeleteObject(brush.into());
-        }
-        draw_icon(hdc);
-        return;
+        // Not drawn over the backdrop: drawn whole in the theme's colours instead (below), the
+        // buttons included, so the titles never go missing.
     }
-    let painted = chrome::paint(hdc, &rc, dpi, draw);
+    let painted = chrome::paint(hdc, &rc, dpi, |c| draw(c, &palette, false));
     unsafe {
         if painted != chrome::Painted::Yes {
             let brush = CreateSolidBrush(crate::darkmode::colorref(palette.bg));
@@ -1007,7 +1042,7 @@ impl TitleBar {
         let mut children = vec![accesskit::NodeId(NODE_MENU_BAR)];
         for (id, b, label) in buttons {
             let mut n = access::node(Role::Button, label);
-            n.set_bounds(rect(&self.button_rect(b)));
+            n.set_bounds(rect(&self.button_bounds(b)));
             n.add_action(Action::Click);
             children.push(accesskit::NodeId(id));
             nodes.push((id, n));
@@ -1018,6 +1053,11 @@ impl TitleBar {
         all.extend(nodes);
         access::tree(all, focus)
     }
+}
+
+/// The title selected in keyboard menu mode (for the self-test).
+pub fn keyboard_selection(tb: HWND) -> Option<usize> {
+    with_state(tb, |t: &mut TitleBar| t.keyboard).flatten()
 }
 
 /// What screen readers would get now (for the self-test).
@@ -1057,14 +1097,24 @@ fn act(tb: HWND, request: accesskit::ActionRequest) {
         return;
     }
     let Some(i) = id.checked_sub(NODE_MENU).map(|i| i as usize).filter(|&i| i <= count) else { return };
+    // Only a title shown now (the titles, or the "more" button when they are folded).
+    if with_state(tb, |t: &mut TitleBar| t.targets().contains(&i)) != Some(true) {
+        return;
+    }
     match request.action {
+        // While a menu is open another does not open over it (`open_menu` declines).
         Action::Expand | Action::Click => {
             leave_keyboard(tb);
             open_menu(tb, i, true);
         }
-        Action::Collapse => unsafe {
-            let _ = EndMenu();
-        },
+        // Only the menu asked about: one asked to close late must not close the next one.
+        Action::Collapse => {
+            if with_state(tb, |t: &mut TitleBar| t.open == Some(i)) == Some(true) && is_tracking() {
+                unsafe {
+                    let _ = EndMenu();
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1180,7 +1230,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
             }
             access::WM_APP_ACCESS_ACTION => {
-                for request in access::take_actions(hwnd) {
+                if let Some(Some(request)) = with_state(hwnd, |t: &mut TitleBar| t.access.take_action()) {
                     act(hwnd, request);
                 }
                 LRESULT(0)
@@ -1213,6 +1263,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let _ = EndPaint(hwnd, &ps);
                 // What changed on screen (an open menu, the title, maximized) changes the tree.
                 refresh_access(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let active = with_state(hwnd, |t: &mut TitleBar| t.access.is_active()).unwrap_or(false);
+                access::disconnect(hwnd, active);
                 LRESULT(0)
             }
             WM_NCDESTROY => {

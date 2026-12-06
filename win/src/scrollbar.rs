@@ -469,6 +469,8 @@ impl View {
         };
         let (w, h) = self.window_size();
         let mut root = crate::access::node(Role::ScrollView, "エディタ");
+        // It takes the keyboard focus (a screen reader can move the focus to it).
+        root.add_action(accesskit::Action::Focus);
         root.set_bounds(px(rect(0.0, 0.0, w, h)));
         let mut nodes = Vec::new();
         let mut children = Vec::new();

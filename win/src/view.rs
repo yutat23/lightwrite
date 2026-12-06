@@ -1643,6 +1643,19 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 crate::access::raise(with_state(hwnd, |v: &mut View| v.access.focus(true)).flatten());
                 LRESULT(0)
             }
+            crate::access::WM_APP_ACCESS_ACTION => {
+                // A screen reader moving the focus to the editor.
+                let request = with_state(hwnd, |v: &mut View| v.access.take_action()).flatten();
+                if request.is_some_and(|r| r.action == accesskit::Action::Focus) {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let active = with_state(hwnd, |v: &mut View| v.access.is_active()).unwrap_or(false);
+                crate::access::disconnect(hwnd, active);
+                LRESULT(0)
+            }
             WM_GETOBJECT => {
                 let answer = with_state(hwnd, |v: &mut View| {
                     let tree = v.access_tree();

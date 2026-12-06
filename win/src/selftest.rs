@@ -474,6 +474,23 @@ fn access_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             let focused = t.nodes.iter().find(|(id, _)| *id == t.focus).map(|(_, n)| n.label().unwrap_or("").to_string());
             c.eq("access: keyboard menu mode focuses the first title", focused.as_deref(), Some("ファイル"));
         }
+        // Folding the titles (and unfolding) in keyboard menu mode: the focus stays on what is
+        // shown (a focus outside the tree would stop the program).
+        let focused = |tb: HWND| {
+            titlebar::access_tree_of(tb).and_then(|t| {
+                t.nodes.iter().find(|(id, _)| *id == t.focus).map(|(_, n)| n.label().unwrap_or("").to_string())
+            })
+        };
+        let s = |dip: i32| (dip as f32 * windows::Win32::UI::HiDpi::GetDpiForWindow(frame_hwnd) as f32 / 96.0).round() as i32;
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(frame_hwnd, &mut wr);
+        c.check("access: keyboard mode before folding", GetFocus() == tb && titlebar::keyboard_selection(tb) == Some(0));
+        let _ = SetWindowPos(frame_hwnd, None, 0, 0, s(330), wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        c.check("access: folded in keyboard mode", titlebar::is_folded(tb) && GetFocus() == tb);
+        c.eq("access: folding moves the focus to the menu button", focused(tb).as_deref(), Some("メニュー"));
+        let _ = SetWindowPos(frame_hwnd, None, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        c.eq("access: unfolding moves the focus to the first title", focused(tb).as_deref(), Some("ファイル"));
+        // Leaves keyboard menu mode.
         let _ = SendMessageW(frame_hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(0)));
     }
     let v_tree = view::with_view(view, |v| {
@@ -494,6 +511,9 @@ fn access_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             c.check("access: status bar", !names(&t, Role::Status).is_empty());
             let buttons = names(&t, Role::Button);
             c.check(&format!("access: status bar items are buttons ({buttons:?})"), buttons.len() >= 2 && buttons.iter().any(|b| b.starts_with('行')));
+            // Each item keeps its node whatever else fits (the position is the first item kind).
+            let position = t.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with('行')));
+            c.eq("access: the position's node is the same at any width", position.map(|(id, _)| id.0), Some(100));
         }
     }
 }
