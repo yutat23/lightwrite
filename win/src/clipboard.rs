@@ -10,6 +10,20 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+/// Opens the clipboard, waiting a little while another program has it open: clipboard managers
+/// and the clipboard sharing of virtual machines read it right after each copy.
+fn open(hwnd: HWND) -> bool {
+    for attempt in 0..10 {
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+            return true;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
+}
+
 fn marker(kind: ClipboardKind) -> Option<u32> {
     let name = match kind {
         ClipboardKind::Normal => return None,
@@ -49,7 +63,7 @@ fn set_text_marked(hwnd: HWND, text: &str, marker: Option<u32>) -> bool {
         }
         std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
         let _ = GlobalUnlock(mem);
-        if OpenClipboard(Some(hwnd)).is_err() {
+        if !open(hwnd) {
             let _ = GlobalFree(Some(mem));
             return false;
         }
@@ -86,7 +100,9 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
 
 fn read(hwnd: HWND) -> Option<(String, ClipboardKind)> {
     unsafe {
-        OpenClipboard(Some(hwnd)).ok()?;
+        if !open(hwnd) {
+            return None;
+        }
         let text = (|| {
             let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
             let mem = HGLOBAL(h.0);
