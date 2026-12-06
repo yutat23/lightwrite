@@ -846,15 +846,7 @@ struct SaveDialogEvents {
 }
 
 impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
-    fn OnFileOk(&self, pfd: Ref<IFileDialog>) -> Result<()> {
-        // The name is final: what was noted about another name, or about this one before the
-        // user said no and it went away, is not what the user agreed to overwrite.
-        let chosen = pfd.ok().ok().and_then(|d| unsafe { d.GetResult() }.ok()).and_then(|i| unsafe { shell_item_path(&i) });
-        let mut noted = self.noted.borrow_mut();
-        let keep = matches!((&*noted, &chosen), (Some((asked, _)), Some(path)) if asked == path && disk_stamp(path).is_some());
-        if !keep {
-            *noted = None;
-        }
+    fn OnFileOk(&self, _pfd: Ref<IFileDialog>) -> Result<()> {
         Ok(())
     }
     fn OnFolderChanging(&self, _pfd: Ref<IFileDialog>, _psifolder: Ref<IShellItem>) -> Result<()> {
@@ -882,22 +874,27 @@ impl IFileDialogEvents_Impl for SaveDialogEvents_Impl {
         psi: Ref<IShellItem>,
     ) -> Result<FDE_OVERWRITE_RESPONSE> {
         let Some(path) = (unsafe { shell_item_path(psi.ok()?) }) else { return Ok(FDEOR_DEFAULT) };
-        // Open in another window: refused before asking about overwriting (the dialog stays open
-        // for another name).
+        let owner = pfd
+            .ok()
+            .and_then(|d| d.cast::<windows::Win32::System::Ole::IOleWindow>())
+            .and_then(|w| unsafe { w.GetWindow() })
+            .unwrap_or(self.frame);
+        // Open in another window: refused (the dialog stays open for another name).
         if open_elsewhere(self.frame, &path) {
-            let owner = pfd
-                .ok()
-                .and_then(|d| d.cast::<windows::Win32::System::Ole::IOleWindow>())
-                .and_then(|w| unsafe { w.GetWindow() })
-                .unwrap_or(self.frame);
             show_error(owner, &open_elsewhere_message(&path));
             return Ok(FDEOR_REFUSE);
         }
-        // Before the dialog asks: a change made while the question is up is then noticed when
-        // saving (`save_interactive`).
+        // LightWrite asks instead of the dialog, noting the file first: what the user agrees to
+        // overwrite is the file as it was then (a change made while the question is up is noticed
+        // when saving, in `save_interactive`). Noted only on yes, which ends the dialog; no keeps it
+        // open for another name, with nothing noted.
         let stamp = disk_stamp(&path);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !dialog::confirm(owner, &format!("「{name}」は既にあります。上書きしますか？"), "", "上書き(&O)") {
+            return Ok(FDEOR_REFUSE);
+        }
         *self.noted.borrow_mut() = Some((path, stamp));
-        Ok(FDEOR_DEFAULT)
+        Ok(FDEOR_ACCEPT)
     }
 }
 
@@ -1029,9 +1026,8 @@ fn run_save_as_dialog(
         let chosen_bom = chosen_enc.supports_bom()
             && cust.GetCheckButtonState(ID_CHECK_BOM).map(|b| b.as_bool()).unwrap_or(false);
 
-        // The file as the dialog asked about it; one it did not ask about was not there when the
-        // name was chosen (so one that is there by the time it is saved was made since, and is
-        // asked about).
+        // The file as the user agreed to overwrite it; a name not asked about was not there when it
+        // was chosen (so a file there by the time it is saved was made since, and is asked about).
         let stamp = match noted.borrow_mut().take() {
             Some((asked, stamp)) if asked == path => stamp,
             _ => None,
