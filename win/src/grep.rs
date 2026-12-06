@@ -47,7 +47,7 @@ use crate::edit::beep;
 use crate::settings::{self, ThemeColors};
 use crate::util::{env_flag, log, set_state, take_state, wide, with_state};
 use crate::view::View;
-use crate::{app, frame, ime, view};
+use crate::{app, darkmode, frame, ime, view};
 
 const CLASS: PCWSTR = w!("LightWriteGrep");
 const WM_APP_GREP_EVENT: u32 = WM_APP + 20;
@@ -273,6 +273,58 @@ impl Controls {
             self.list,
         ]
     }
+
+    /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 14] {
+        use darkmode::Part::{Button, ComboBox, Edit, ListView};
+        [
+            (self.pattern, Edit),
+            (self.folder, Edit),
+            (self.browse, Button),
+            (self.files, Edit),
+            (self.exclude, Edit),
+            (self.regex, Button),
+            (self.case_sensitive, Button),
+            (self.whole_word, Button),
+            (self.recursive, Button),
+            (self.hidden, Button),
+            (self.encoding, ComboBox),
+            (self.stop, Button),
+            (self.search, Button),
+            (self.list, ListView),
+        ]
+    }
+}
+
+fn apply_control_themes(c: &Controls) {
+    for (h, part) in c.themed_parts() {
+        darkmode::apply_control(h, part);
+    }
+    let header = HWND(unsafe { SendMessageW(c.list, LVM_GETHEADER, None, None).0 as *mut c_void });
+    if !header.0.is_null() {
+        darkmode::apply_control(header, darkmode::Part::Header);
+    }
+}
+
+/// Replaces the ListView's sunken `WS_EX_CLIENTEDGE` (which stays bright in dark mode) with a flat
+/// 1px themed frame drawn by the parent window.
+fn update_list_border(list: HWND, dark: bool) {
+    unsafe {
+        let ex = GetWindowLongW(list, GWL_EXSTYLE) as u32;
+        let next = if dark { ex & !WS_EX_CLIENTEDGE.0 } else { ex | WS_EX_CLIENTEDGE.0 };
+        if next != ex {
+            SetWindowLongW(list, GWL_EXSTYLE, next as i32);
+            let _ = SetWindowPos(
+                list,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +382,30 @@ struct GrepPalette {
 
 impl GrepPalette {
     fn from_theme(colors: ThemeColors) -> Self {
+        if darkmode::high_contrast() {
+            let sys = |idx: SYS_COLOR_INDEX| COLORREF(unsafe { GetSysColor(idx) });
+            let window_bg = sys(COLOR_3DFACE);
+            let list_bg = sys(COLOR_WINDOW);
+            let fg = sys(COLOR_WINDOWTEXT);
+            let muted = sys(COLOR_GRAYTEXT);
+            let sel_bg = sys(COLOR_HIGHLIGHT);
+            let sel_fg = sys(COLOR_HIGHLIGHTTEXT);
+            return Self {
+                is_dark: false,
+                window_bg,
+                edit_bg: list_bg,
+                header_bg: window_bg,
+                list_bg,
+                fg,
+                muted,
+                sel_bg,
+                sel_inactive_bg: window_bg,
+                sel_fg,
+                match_bg: sel_bg,
+                match_fg: sel_fg,
+                border: sys(COLOR_BTNSHADOW),
+            };
+        }
         let window_bg = d2d_to_colorref(colors.gutter_bg);
         let list_bg = d2d_to_colorref(colors.bg);
         let edit_bg = list_bg;
@@ -367,6 +443,7 @@ struct ThemeBrushes {
     palette: GrepPalette,
     window_bg: HBRUSH,
     edit_bg: HBRUSH,
+    border: HBRUSH,
 }
 
 impl ThemeBrushes {
@@ -376,6 +453,7 @@ impl ThemeBrushes {
             Self {
                 window_bg: CreateSolidBrush(palette.window_bg),
                 edit_bg: CreateSolidBrush(palette.edit_bg),
+                border: CreateSolidBrush(palette.border),
                 palette,
             }
         }
@@ -383,13 +461,11 @@ impl ThemeBrushes {
 
     fn destroy(&mut self) {
         unsafe {
-            if !self.window_bg.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.window_bg.0));
-                self.window_bg = HBRUSH::default();
-            }
-            if !self.edit_bg.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.edit_bg.0));
-                self.edit_bg = HBRUSH::default();
+            for b in [&mut self.window_bg, &mut self.edit_bg, &mut self.border] {
+                if !b.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(b.0));
+                    *b = HBRUSH::default();
+                }
             }
         }
     }
@@ -406,6 +482,7 @@ struct GrepWindow {
     dpi: u32,
     fonts: GrepFonts,
     brushes: ThemeBrushes,
+    list_border_rect: RECT,
     results: GrepResults,
     active_search_id: u64,
     searching: bool,
@@ -538,7 +615,7 @@ pub fn shutdown() {
     GREP_HWND.with(|h| h.set(HWND::default()));
 }
 
-/// Refreshes the Grep window colors when the system or app theme changes.
+/// Refreshes the Grep window colors and control themes when the system or app theme changes.
 pub fn apply_theme() {
     let hwnd = GREP_HWND.with(|h| h.get());
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
@@ -548,14 +625,21 @@ pub fn apply_theme() {
     let info = with_state(hwnd, |s: &mut GrepWindow| {
         s.brushes.destroy();
         s.brushes = ThemeBrushes::create(colors);
-        (s.controls.list, s.brushes.palette)
+        (s.controls, s.brushes.palette)
     });
-    let Some((list, pal)) = info else { return };
+    let Some((controls, pal)) = info else { return };
     settings::apply_titlebar_dark_mode(hwnd, pal.is_dark);
-    apply_list_colors(list, pal);
+    apply_control_themes(&controls);
+    update_list_border(controls.list, darkmode::active());
+    apply_list_colors(controls.list, pal);
+    layout_children(hwnd);
     unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, true);
-        let _ = InvalidateRect(Some(list), None, true);
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+        );
     }
 }
 
@@ -681,6 +765,7 @@ fn create_grep_window() -> Result<HWND> {
                 dpi,
                 fonts,
                 brushes,
+                list_border_rect: RECT::default(),
                 results: GrepResults::new(),
                 active_search_id: 0,
                 searching: false,
@@ -697,6 +782,8 @@ fn create_grep_window() -> Result<HWND> {
 
         apply_fonts_to_children(controls, fonts.ui);
         configure_children(controls, palette);
+        apply_control_themes(&controls);
+        update_list_border(controls.list, darkmode::active());
         let prefs = load_prefs();
         apply_prefs_to_controls(controls, &prefs);
 
@@ -975,7 +1062,22 @@ fn layout_children(hwnd: HWND) {
         // Result ListView
         let list_h = (h - y - pad).max(px(60));
         let list_w = (w - pad * 2).max(px(120));
-        let _ = MoveWindow(c.list, pad, y, list_w, list_h, true);
+        let border_rc = RECT { left: pad, top: y, right: pad + list_w, bottom: y + list_h };
+        with_state(hwnd, |s: &mut GrepWindow| {
+            s.list_border_rect = border_rc;
+        });
+        if darkmode::active() {
+            let _ = MoveWindow(
+                c.list,
+                border_rc.left + 1,
+                border_rc.top + 1,
+                (list_w - 2).max(1),
+                (list_h - 2).max(1),
+                true,
+            );
+        } else {
+            let _ = MoveWindow(c.list, border_rc.left, border_rc.top, list_w, list_h, true);
+        }
 
         let mut list_rc = RECT::default();
         let _ = GetClientRect(c.list, &mut list_rc);
@@ -1510,14 +1612,18 @@ fn bring_frame_to_front(frame_hwnd: HWND) {
 
 // MARK: ListView notifications (`LVN_GETDISPINFOW`, `NM_CUSTOMDRAW`, clicks)
 
-unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     let ptr = lparam.0 as *const NMHDR;
     if ptr.is_null() {
-        return LRESULT(0);
+        return None;
     }
     let hdr = unsafe { &*ptr };
     if hdr.idFrom != ID_LIST as usize {
-        return LRESULT(0);
+        if hdr.code == NM_CUSTOMDRAW {
+            // Check box text in dark mode (themes ignore `WM_CTLCOLORBTN`'s text color).
+            return unsafe { darkmode::custom_draw_button(lparam.0 as *const NMCUSTOMDRAW) };
+        }
+        return None;
     }
     match hdr.code {
         LVN_GETDISPINFOW => {
@@ -1547,15 +1653,15 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                     unsafe { dst.add(written).write(0) };
                 }
             }
-            LRESULT(0)
+            Some(LRESULT(0))
         }
-        NM_CUSTOMDRAW => unsafe { handle_custom_draw(hwnd, lparam.0 as *mut NMLVCUSTOMDRAW) },
+        NM_CUSTOMDRAW => Some(unsafe { handle_custom_draw(hwnd, lparam.0 as *mut NMLVCUSTOMDRAW) }),
         NM_DBLCLK => {
             let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
             if act.iItem >= 0 {
                 let _ = activate_row(hwnd, act.iItem as usize);
             }
-            LRESULT(0)
+            Some(LRESULT(0))
         }
         NM_CLICK => {
             let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
@@ -1566,9 +1672,9 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                     change_rows(hwnd, list, |r| r.toggle_header(idx));
                 }
             }
-            LRESULT(0)
+            Some(LRESULT(0))
         }
-        _ => LRESULT(0),
+        _ => None,
     }
 }
 
@@ -1817,17 +1923,51 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_ERASEBKGND => {
-                let brush = with_state(hwnd, |s: &mut GrepWindow| s.brushes.window_bg);
-                if let Some(b) = brush {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let info = with_state(hwnd, |s: &mut GrepWindow| {
+                    (s.brushes.window_bg, s.brushes.border, s.list_border_rect)
+                });
+                if let Some((b, border, border_rc)) = info {
                     let hdc = HDC(wparam.0 as *mut c_void);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     let _ = FillRect(hdc, &rc, b);
+                    if darkmode::active()
+                        && border_rc.right > border_rc.left
+                        && border_rc.bottom > border_rc.top
+                    {
+                        let _ = FrameRect(hdc, &border_rc, border);
+                    }
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_PAINT => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if let Some((b, border, border_rc)) = with_state(hwnd, |s: &mut GrepWindow| {
+                    (s.brushes.window_bg, s.brushes.border, s.list_border_rect)
+                }) {
+                    let _ = FillRect(hdc, &ps.rcPaint, b);
+                    if darkmode::active()
+                        && border_rc.right > border_rc.left
+                        && border_rc.bottom > border_rc.top
+                    {
+                        let _ = FrameRect(hdc, &border_rc, border);
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
                 let info = with_state(hwnd, |s: &mut GrepWindow| {
                     (s.brushes.palette.fg, s.brushes.palette.window_bg, s.brushes.window_bg)
                 });
@@ -1841,6 +1981,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
                 let info = with_state(hwnd, |s: &mut GrepWindow| {
                     (s.brushes.palette.fg, s.brushes.palette.edit_bg, s.brushes.edit_bg)
                 });
@@ -1879,7 +2022,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_NOTIFY => handle_notify(hwnd, lparam),
+            WM_NOTIFY => handle_notify(hwnd, lparam)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
             DM_GETDEFID_MSG => {
                 LRESULT(((DC_HASDEFID_FLAG << 16) | (ID_SEARCH as u32)) as isize)
             }
@@ -1892,7 +2036,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                if settings::refresh_system_dark() {
+                let contrast = darkmode::refresh_high_contrast();
+                if settings::refresh_system_dark() | contrast {
                     app::refresh_theme_all_frames();
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

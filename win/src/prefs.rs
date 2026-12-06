@@ -1,10 +1,11 @@
-//! Settings dialog (`LightWritePrefs`, 4-tab `SysTabControl32` with standard Win32 controls),
+//! Settings dialog (`LightWritePrefs`, left navigation list with standard Win32 controls),
 //! `%APPDATA%\LightWrite` directory watcher for live `settings.json` reloads, and `View`
 //! settings helpers (docs/WINDOWS-PORT.md stage 4h, matching Mac `SettingsView.swift` / `Settings.swift`).
 //!
 //! Borrowing rule: window state (`RefCell<PrefsWindow>`) is never held across any Win32 call that
 //! may send messages synchronously (`SendMessageW`, `SetWindowTextW`, `GetWindowTextW`, `SetFocus`,
-//! `SetWindowPos`, `ShowWindow`, `EnableWindow`, `ShellExecuteW`, or `settings::update`).
+//! `SetWindowPos`, `ShowWindow`, `EnableWindow`, `ShellExecuteW`, `darkmode::apply_control`,
+//! `darkmode::custom_draw_button`, or `settings::update`).
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -29,10 +30,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::settings::{self, ReloadResult};
+use crate::settings::{self, ReloadResult, ThemeColors};
 use crate::util::{log, set_state, take_state, wide, with_state};
 use crate::view::View;
-use crate::{app, file, view};
+use crate::{app, darkmode, file, view};
 
 const CLASS: PCWSTR = w!("LightWritePrefs");
 const PAGE_CLASS: PCWSTR = w!("LightWritePrefsPage");
@@ -41,8 +42,10 @@ const WATCH_CLASS: PCWSTR = w!("LightWriteSettingsWatch");
 const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 30;
 const TIMER_RELOAD_RETRY: usize = 1;
 
-const CLIENT_W_DIP: i32 = 524;
-const CLIENT_H_DIP: i32 = 498;
+const CLIENT_W_DIP: i32 = 612;
+const CLIENT_H_DIP: i32 = 444;
+const NAV_W_DIP: i32 = 136;
+const NAV_ITEM_H_DIP: i32 = 34;
 
 // Static control styles (WinUser.h).
 const SS_LEFT_STYLE: u32 = 0x0000;
@@ -188,7 +191,7 @@ fn is_syncing() -> bool {
 
 #[derive(Clone, Copy)]
 struct Controls {
-    tab: HWND,
+    nav: HWND,
     pages: [HWND; 4],
     // Tab 0: 外観
     grp_theme: HWND,
@@ -270,17 +273,50 @@ struct Controls {
 }
 
 impl Controls {
-    fn all_for_font(&self) -> Vec<HWND> {
-        vec![
-            self.tab,
+    fn headings(&self) -> [HWND; 12] {
+        [
             self.grp_theme,
+            self.grp_font,
+            self.grp_indent,
+            self.grp_display,
+            self.grp_invisibles,
+            self.grp_new_doc,
+            self.grp_window,
+            self.grp_large_file,
+            self.grp_json,
+            self.grp_themes_adv,
+            self.grp_syntaxes_adv,
+            self.grp_reset,
+        ]
+    }
+
+    fn notes(&self) -> [HWND; 4] {
+        [
+            self.lbl_grid_help,
+            self.lbl_large_file_note,
+            self.lbl_json_note,
+            self.lbl_syntaxes_note,
+        ]
+    }
+
+    fn edits(&self) -> [HWND; 4] {
+        [
+            self.font_size_edit,
+            self.tab_width_edit,
+            self.page_guide_edit,
+            self.large_file_edit,
+        ]
+    }
+
+    fn ui_font_targets(&self) -> Vec<HWND> {
+        vec![
+            self.nav,
             self.lbl_appearance,
             self.appearance,
             self.lbl_light_theme,
             self.light_theme,
             self.lbl_dark_theme,
             self.dark_theme,
-            self.grp_font,
             self.lbl_font,
             self.font_name,
             self.lbl_jp_font,
@@ -293,12 +329,10 @@ impl Controls {
             self.ligatures,
             self.full_width_grid,
             self.lbl_grid_help,
-            self.grp_indent,
             self.lbl_tab_width,
             self.tab_width_edit,
             self.soft_tabs,
             self.auto_indent,
-            self.grp_display,
             self.wrap_lines,
             self.line_numbers,
             self.ruler,
@@ -311,37 +345,79 @@ impl Controls {
             self.lbl_page_guide_unit,
             self.lbl_caret_width,
             self.caret_width,
-            self.grp_invisibles,
             self.inv_tabs,
             self.inv_spaces,
             self.inv_fullwidth,
             self.inv_newlines,
             self.inv_eof,
-            self.grp_new_doc,
             self.lbl_encoding,
             self.default_encoding,
             self.lbl_eol,
             self.default_eol,
-            self.grp_window,
             self.show_status_bar,
-            self.grp_large_file,
             self.lbl_large_file,
             self.large_file_edit,
             self.lbl_large_file_unit,
             self.lbl_large_file_note,
-            self.grp_json,
             self.btn_open_json,
             self.lbl_json_note,
-            self.grp_themes_adv,
             self.btn_open_themes,
             self.btn_sample_theme,
             self.btn_reload_themes,
-            self.grp_syntaxes_adv,
             self.btn_open_syntaxes,
             self.btn_reload_syntaxes,
             self.lbl_syntaxes_note,
-            self.grp_reset,
             self.btn_reset,
+        ]
+    }
+
+    /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 43] {
+        use darkmode::Part::{Button, ComboBox, Edit, Scrolling, Spin};
+        [
+            (self.nav, Scrolling),
+            (self.appearance, ComboBox),
+            (self.light_theme, ComboBox),
+            (self.dark_theme, ComboBox),
+            (self.font_name, ComboBox),
+            (self.japanese_font, ComboBox),
+            (self.font_size_edit, Edit),
+            (self.font_size_ud, Spin),
+            (self.line_spacing, ComboBox),
+            (self.ligatures, Button),
+            (self.full_width_grid, Button),
+            (self.tab_width_edit, Edit),
+            (self.tab_width_ud, Spin),
+            (self.soft_tabs, Button),
+            (self.auto_indent, Button),
+            (self.wrap_lines, Button),
+            (self.line_numbers, Button),
+            (self.ruler, Button),
+            (self.current_line, Button),
+            (self.minimap, Button),
+            (self.caret_blink, Button),
+            (self.scroll_past_end, Button),
+            (self.page_guide, Button),
+            (self.page_guide_edit, Edit),
+            (self.page_guide_ud, Spin),
+            (self.caret_width, ComboBox),
+            (self.inv_tabs, Button),
+            (self.inv_spaces, Button),
+            (self.inv_fullwidth, Button),
+            (self.inv_newlines, Button),
+            (self.inv_eof, Button),
+            (self.default_encoding, ComboBox),
+            (self.default_eol, ComboBox),
+            (self.show_status_bar, Button),
+            (self.large_file_edit, Edit),
+            (self.large_file_ud, Spin),
+            (self.btn_open_json, Button),
+            (self.btn_open_themes, Button),
+            (self.btn_sample_theme, Button),
+            (self.btn_reload_themes, Button),
+            (self.btn_open_syntaxes, Button),
+            (self.btn_reload_syntaxes, Button),
+            (self.btn_reset, Button),
         ]
     }
 
@@ -361,7 +437,7 @@ impl Controls {
 
     fn by_id(&self, id: u16) -> Option<HWND> {
         Some(match id {
-            ID_TAB => self.tab,
+            ID_TAB => self.nav,
             ID_APPEARANCE => self.appearance,
             ID_LIGHT_THEME => self.light_theme,
             ID_DARK_THEME => self.dark_theme,
@@ -409,10 +485,129 @@ impl Controls {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PrefsFonts {
+    ui: HFONT,
+    ui_bold: HFONT,
+    heading: HFONT,
+}
+
+impl PrefsFonts {
+    fn create(dpi: u32) -> Self {
+        unsafe {
+            Self {
+                ui: create_font(dpi, 13, FW_NORMAL.0 as i32),
+                ui_bold: create_font(dpi, 13, FW_SEMIBOLD.0 as i32),
+                heading: create_font(dpi, 15, FW_SEMIBOLD.0 as i32),
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            for f in [&mut self.ui, &mut self.ui_bold, &mut self.heading] {
+                if !f.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(f.0));
+                    *f = HFONT::default();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PrefsPalette {
+    is_dark: bool,
+    nav_bg: COLORREF,
+    nav_sel_bg: COLORREF,
+    nav_sel_inactive_bg: COLORREF,
+    nav_accent: COLORREF,
+    page_bg: COLORREF,
+    edit_bg: COLORREF,
+    fg: COLORREF,
+    muted: COLORREF,
+    border: COLORREF,
+}
+
+impl PrefsPalette {
+    fn from_theme(colors: ThemeColors) -> Self {
+        if darkmode::high_contrast() {
+            let sys = |idx: SYS_COLOR_INDEX| COLORREF(unsafe { GetSysColor(idx) });
+            let nav_bg = sys(COLOR_3DFACE);
+            let page_bg = sys(COLOR_WINDOW);
+            return Self {
+                is_dark: false,
+                nav_bg,
+                nav_sel_bg: sys(COLOR_HIGHLIGHT),
+                nav_sel_inactive_bg: sys(COLOR_HIGHLIGHT),
+                nav_accent: sys(COLOR_HIGHLIGHTTEXT),
+                page_bg,
+                edit_bg: page_bg,
+                fg: sys(COLOR_WINDOWTEXT),
+                muted: sys(COLOR_GRAYTEXT),
+                border: sys(COLOR_BTNSHADOW),
+            };
+        }
+        let c = darkmode::colorref;
+        let nav_bg = c(colors.gutter_bg);
+        let page_bg = c(colors.bg);
+        let fg = c(colors.fg);
+        // Halfway toward the page background so notes stay legible on every dark and light theme.
+        let muted = darkmode::blend(fg, page_bg);
+        Self {
+            is_dark: colors.is_dark,
+            nav_bg,
+            nav_sel_bg: c(colors.selection),
+            nav_sel_inactive_bg: c(colors.inactive_selection),
+            nav_accent: c(colors.caret),
+            page_bg,
+            edit_bg: page_bg,
+            fg,
+            muted,
+            border: c(colors.gutter_border),
+        }
+    }
+}
+
+struct PrefsBrushes {
+    palette: PrefsPalette,
+    nav_bg: HBRUSH,
+    page_bg: HBRUSH,
+    edit_bg: HBRUSH,
+    border: HBRUSH,
+}
+
+impl PrefsBrushes {
+    fn create(palette: PrefsPalette) -> Self {
+        unsafe {
+            Self {
+                nav_bg: CreateSolidBrush(palette.nav_bg),
+                page_bg: CreateSolidBrush(palette.page_bg),
+                edit_bg: CreateSolidBrush(palette.edit_bg),
+                border: CreateSolidBrush(palette.border),
+                palette,
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            for b in [&mut self.nav_bg, &mut self.page_bg, &mut self.edit_bg, &mut self.border] {
+                if !b.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(b.0));
+                    *b = HBRUSH::default();
+                }
+            }
+        }
+    }
+}
+
 struct PrefsWindow {
     controls: Controls,
     dpi: u32,
-    font: HFONT,
+    fonts: PrefsFonts,
+    brushes: PrefsBrushes,
+    applied_theme: Option<(bool, bool, PrefsPalette)>,
     active_tab: usize,
     light_themes: Vec<String>,
     dark_themes: Vec<String>,
@@ -424,12 +619,8 @@ struct PrefsWindow {
 
 impl Drop for PrefsWindow {
     fn drop(&mut self) {
-        if !self.font.0.is_null() {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
-            }
-            self.font = HFONT::default();
-        }
+        self.fonts.destroy();
+        self.brushes.destroy();
     }
 }
 
@@ -439,7 +630,7 @@ pub fn register() -> Result<()> {
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES,
+            dwICC: ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
 
@@ -501,8 +692,8 @@ pub fn open_window() -> Result<HWND> {
     };
 
     sync_from_settings(hwnd);
-    let tab_hwnd = if created {
-        with_state(hwnd, |s: &mut PrefsWindow| s.controls.tab)
+    let nav_hwnd = if created {
+        with_state(hwnd, |s: &mut PrefsWindow| s.controls.nav)
     } else {
         None
     };
@@ -513,8 +704,8 @@ pub fn open_window() -> Result<HWND> {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
-        if let Some(tab) = tab_hwnd {
-            let _ = SetFocus(Some(tab));
+        if let Some(nav) = nav_hwnd {
+            let _ = SetFocus(Some(nav));
         }
     }
     Ok(hwnd)
@@ -547,18 +738,51 @@ pub fn shutdown() {
     stop_watcher();
 }
 
-/// Updates the Settings window title bar dark mode (e.g. on `WM_SETTINGCHANGE`).
+/// Updates the Settings window colors and control themes (e.g. on `WM_SETTINGCHANGE`).
 pub fn apply_theme() {
     if let Some(hwnd) = window_hwnd() {
-        settings::apply_titlebar_dark_mode(hwnd, settings::is_dark());
+        apply_theme_to(hwnd, true);
     }
 }
 
-/// Refreshes the open Settings window controls when settings or themes change anywhere in the app.
+/// Refreshes the open Settings window controls and theme when settings or themes change anywhere.
 pub fn on_settings_changed() {
     if let Some(hwnd) = window_hwnd() {
-        settings::apply_titlebar_dark_mode(hwnd, settings::is_dark());
+        apply_theme_to(hwnd, false);
         sync_from_settings(hwnd);
+    }
+}
+
+fn apply_control_themes(c: &Controls) {
+    for (h, part) in c.themed_parts() {
+        darkmode::apply_control(h, part);
+    }
+}
+
+fn apply_theme_to(hwnd: HWND, force: bool) {
+    let colors = settings::active_colors();
+    let palette = PrefsPalette::from_theme(colors);
+    let key = (darkmode::active(), darkmode::high_contrast(), palette);
+    let controls = with_state(hwnd, |s: &mut PrefsWindow| {
+        if !force && s.applied_theme == Some(key) {
+            return None;
+        }
+        s.brushes.destroy();
+        s.brushes = PrefsBrushes::create(palette);
+        s.applied_theme = Some(key);
+        Some(s.controls)
+    })
+    .flatten();
+    let Some(c) = controls else { return };
+    settings::apply_titlebar_dark_mode(hwnd, palette.is_dark);
+    apply_control_themes(&c);
+    unsafe {
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+        );
     }
 }
 
@@ -910,15 +1134,20 @@ fn create_prefs_window() -> Result<HWND> {
         )?;
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let font = create_ui_font(dpi);
-        settings::apply_titlebar_dark_mode(hwnd, settings::is_dark());
+        let fonts = PrefsFonts::create(dpi);
+        let colors = settings::active_colors();
+        let palette = PrefsPalette::from_theme(colors);
+        let brushes = PrefsBrushes::create(palette);
+        settings::apply_titlebar_dark_mode(hwnd, palette.is_dark);
 
-        let controls = match create_children(hwnd, instance.into()) {
+        let controls = match create_children(hwnd, instance.into(), dpi) {
             Ok(c) => c,
             Err(e) => {
                 // The children made so far go with their parent.
+                let (mut fonts, mut brushes) = (fonts, brushes);
+                fonts.destroy();
+                brushes.destroy();
                 let _ = DestroyWindow(hwnd);
-                let _ = DeleteObject(HGDIOBJ(font.0));
                 return Err(e);
             }
         };
@@ -935,7 +1164,9 @@ fn create_prefs_window() -> Result<HWND> {
             PrefsWindow {
                 controls,
                 dpi,
-                font,
+                fonts,
+                brushes,
+                applied_theme: None,
                 active_tab: 0,
                 light_themes: Vec::new(),
                 dark_themes: Vec::new(),
@@ -945,23 +1176,31 @@ fn create_prefs_window() -> Result<HWND> {
         );
         PREFS_HWND.with(|h| h.set(hwnd));
 
-        apply_font_to_children(controls, font);
+        apply_fonts_to_children(controls, fonts);
         populate_static_controls(hwnd, controls);
         resize_to_client_dips(hwnd, dpi);
         layout_children(hwnd);
         select_tab(hwnd, 0);
+        apply_theme_to(hwnd, true);
         sync_from_settings(hwnd);
         Ok(hwnd)
     }
 }
 
-unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls> {
+unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result<Controls> {
     unsafe {
-        let tab = CreateWindowExW(
+        let nav_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_CLIPSIBLINGS
+            | WINDOW_STYLE(
+                (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+            );
+        let nav = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            WC_TABCONTROLW,
+            w!("LISTBOX"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
+            nav_style,
             0,
             0,
             100,
@@ -971,14 +1210,11 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
             Some(instance),
             None,
         )?;
-        for (i, title) in TAB_TITLES.iter().enumerate() {
-            let mut text = wide(title);
-            let item = TCITEMW {
-                mask: TCIF_TEXT,
-                pszText: PWSTR(text.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(tab, TCM_INSERTITEMW, Some(WPARAM(i)), Some(LPARAM(&item as *const TCITEMW as isize)));
+        let item_h = scale_px(NAV_ITEM_H_DIP, dpi);
+        SendMessageW(nav, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(item_h as isize)));
+        for title in TAB_TITLES {
+            let text = wide(title);
+            SendMessageW(nav, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
         }
 
         let mut pages = [HWND::default(); 4];
@@ -1023,7 +1259,14 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
             )
         };
         let group = |p: HWND, title: &str| {
-            mk(p, w!("BUTTON"), title, WINDOW_STYLE(BS_GROUPBOX as u32), WINDOW_EX_STYLE::default(), 0)
+            mk(
+                p,
+                w!("STATIC"),
+                title,
+                WINDOW_STYLE(SS_LEFT_STYLE | SS_CENTERIMAGE_STYLE | SS_NOPREFIX_STYLE),
+                WINDOW_EX_STYLE::default(),
+                0,
+            )
         };
         let label = |p: HWND, text: &str| {
             mk(
@@ -1202,7 +1445,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
         let btn_reset = button(p3, "すべての設定を初期値に戻す", ID_RESET_DEFAULTS)?;
 
         Ok(Controls {
-            tab,
+            nav,
             pages,
             grp_theme,
             lbl_appearance,
@@ -1426,42 +1669,23 @@ fn layout_children(hwnd: HWND) {
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1);
         let ch = (rc.bottom - rc.top).max(1);
-        let m = sc(10);
-        let mut tab_rc = RECT {
-            left: m,
-            top: m,
-            right: cw - m,
-            bottom: ch - m,
-        };
-        let _ = MoveWindow(
-            c.tab,
-            tab_rc.left,
-            tab_rc.top,
-            (tab_rc.right - tab_rc.left).max(1),
-            (tab_rc.bottom - tab_rc.top).max(1),
-            true,
-        );
-        // Compute interior display rect of the tab control.
-        SendMessageW(
-            c.tab,
-            TCM_ADJUSTRECT,
-            Some(WPARAM(0)),
-            Some(LPARAM(&mut tab_rc as *mut RECT as isize)),
-        );
-        let pw = (tab_rc.right - tab_rc.left).max(1);
-        let ph = (tab_rc.bottom - tab_rc.top).max(1);
-        for page in c.pages {
-            let _ = MoveWindow(page, tab_rc.left, tab_rc.top, pw, ph, true);
-        }
-        // Keep the tab control behind the page windows so pages paint on top.
-        let _ = SetWindowPos(c.tab, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let nav_w = sc(NAV_W_DIP);
+        let nav_top = sc(8);
+        let _ = MoveWindow(c.nav, 0, nav_top, nav_w, (ch - nav_top * 2).max(1), true);
 
-        let gx = sc(10);
-        let gw = (pw - sc(20)).max(sc(200));
-        let lx = gx + sc(14);
+        let page_x = nav_w + 1;
+        let pw = (cw - page_x).max(1);
+        let ph = ch;
+        for page in c.pages {
+            let _ = MoveWindow(page, page_x, 0, pw, ph, true);
+        }
+
+        let lx = sc(20);
+        let cw_in = (pw - sc(40)).max(sc(200));
         let lw = sc(136);
         let fx = lx + lw + sc(8);
-        let fw = (gx + gw - sc(14) - fx).max(sc(100));
+        let fw = (lx + cw_in - fx).max(sc(100));
+        let hh = sc(22);
         let rh = sc(24);
         let cb_h = sc(220);
         let ch_h = sc(20);
@@ -1471,102 +1695,102 @@ fn layout_children(hwnd: HWND) {
         };
 
         // --- Page 0: 外観 ---
-        mv(c.grp_theme, gx, sc(8), gw, sc(122));
-        mv(c.lbl_appearance, lx, sc(30), lw, rh);
-        mv(c.appearance, fx, sc(30), fw, cb_h);
-        mv(c.lbl_light_theme, lx, sc(62), lw, rh);
-        mv(c.light_theme, fx, sc(62), fw, cb_h);
-        mv(c.lbl_dark_theme, lx, sc(94), lw, rh);
-        mv(c.dark_theme, fx, sc(94), fw, cb_h);
+        mv(c.grp_theme, lx, sc(16), cw_in, hh);
+        mv(c.lbl_appearance, lx, sc(46), lw, rh);
+        mv(c.appearance, fx, sc(46), fw, cb_h);
+        mv(c.lbl_light_theme, lx, sc(78), lw, rh);
+        mv(c.light_theme, fx, sc(78), fw, cb_h);
+        mv(c.lbl_dark_theme, lx, sc(110), lw, rh);
+        mv(c.dark_theme, fx, sc(110), fw, cb_h);
 
-        mv(c.grp_font, gx, sc(140), gw, sc(272));
-        mv(c.lbl_font, lx, sc(164), lw, rh);
-        mv(c.font_name, fx, sc(164), fw, cb_h);
-        mv(c.lbl_jp_font, lx, sc(196), lw, rh);
-        mv(c.japanese_font, fx, sc(196), fw, cb_h);
-        mv(c.lbl_font_size, lx, sc(228), lw, rh);
-        mv(c.font_size_edit, fx, sc(228), sc(64), rh);
-        mv(c.font_size_ud, fx + sc(64), sc(228), ud_w, rh);
-        mv(c.lbl_font_size_unit, fx + sc(88), sc(228), sc(40), rh);
-        mv(c.lbl_line_spacing, lx, sc(260), lw, rh);
-        mv(c.line_spacing, fx, sc(260), sc(96), cb_h);
-        mv(c.ligatures, lx, sc(296), gw - sc(28), ch_h);
-        mv(c.full_width_grid, lx, sc(324), gw - sc(28), ch_h);
-        mv(c.lbl_grid_help, lx + sc(18), sc(350), gw - sc(46), sc(48));
+        mv(c.grp_font, lx, sc(152), cw_in, hh);
+        mv(c.lbl_font, lx, sc(182), lw, rh);
+        mv(c.font_name, fx, sc(182), fw, cb_h);
+        mv(c.lbl_jp_font, lx, sc(214), lw, rh);
+        mv(c.japanese_font, fx, sc(214), fw, cb_h);
+        mv(c.lbl_font_size, lx, sc(246), lw, rh);
+        mv(c.font_size_edit, fx, sc(246), sc(64), rh);
+        mv(c.font_size_ud, fx + sc(64), sc(246), ud_w, rh);
+        mv(c.lbl_font_size_unit, fx + sc(88), sc(246), sc(40), rh);
+        mv(c.lbl_line_spacing, lx, sc(278), lw, rh);
+        mv(c.line_spacing, fx, sc(278), sc(96), cb_h);
+        mv(c.ligatures, lx, sc(314), cw_in, ch_h);
+        mv(c.full_width_grid, lx, sc(342), cw_in, ch_h);
+        mv(c.lbl_grid_help, lx + sc(18), sc(368), cw_in - sc(18), sc(44));
 
         // --- Page 1: エディタ ---
-        let half_w = (gw - sc(36)) / 2;
-        let col2_x = lx + half_w + sc(8);
+        let half_w = (cw_in - sc(12)) / 2;
+        let col2_x = lx + half_w + sc(12);
 
-        mv(c.grp_indent, gx, sc(8), gw, sc(90));
-        mv(c.lbl_tab_width, lx, sc(28), lw, rh);
-        mv(c.tab_width_edit, fx, sc(28), sc(56), rh);
-        mv(c.tab_width_ud, fx + sc(56), sc(28), ud_w, rh);
-        mv(c.soft_tabs, lx, sc(62), half_w + sc(30), ch_h);
-        mv(c.auto_indent, col2_x + sc(30), sc(62), half_w - sc(30), ch_h);
+        mv(c.grp_indent, lx, sc(16), cw_in, hh);
+        mv(c.lbl_tab_width, lx, sc(46), lw, rh);
+        mv(c.tab_width_edit, fx, sc(46), sc(56), rh);
+        mv(c.tab_width_ud, fx + sc(56), sc(46), ud_w, rh);
+        mv(c.soft_tabs, lx, sc(80), half_w + sc(24), ch_h);
+        mv(c.auto_indent, col2_x + sc(24), sc(80), half_w - sc(24), ch_h);
 
-        mv(c.grp_display, gx, sc(106), gw, sc(228));
-        mv(c.wrap_lines, lx, sc(128), half_w, ch_h);
-        mv(c.line_numbers, col2_x, sc(128), half_w, ch_h);
-        mv(c.ruler, lx, sc(154), half_w, ch_h);
-        mv(c.current_line, col2_x, sc(154), half_w, ch_h);
-        mv(c.minimap, lx, sc(180), half_w, ch_h);
-        mv(c.caret_blink, col2_x, sc(180), half_w, ch_h);
-        mv(c.scroll_past_end, lx, sc(206), gw - sc(28), ch_h);
-        mv(c.page_guide, lx, sc(236), sc(166), ch_h);
-        mv(c.page_guide_edit, lx + sc(172), sc(234), sc(60), rh);
-        mv(c.page_guide_ud, lx + sc(232), sc(234), ud_w, rh);
-        mv(c.lbl_page_guide_unit, lx + sc(256), sc(234), sc(110), rh);
-        mv(c.lbl_caret_width, lx, sc(270), lw, rh);
-        mv(c.caret_width, fx, sc(270), sc(140), cb_h);
+        mv(c.grp_display, lx, sc(118), cw_in, hh);
+        mv(c.wrap_lines, lx, sc(148), half_w, ch_h);
+        mv(c.line_numbers, col2_x, sc(148), half_w, ch_h);
+        mv(c.ruler, lx, sc(174), half_w, ch_h);
+        mv(c.current_line, col2_x, sc(174), half_w, ch_h);
+        mv(c.minimap, lx, sc(200), half_w, ch_h);
+        mv(c.caret_blink, col2_x, sc(200), half_w, ch_h);
+        mv(c.scroll_past_end, lx, sc(226), cw_in, ch_h);
+        mv(c.page_guide, lx, sc(256), sc(166), ch_h);
+        mv(c.page_guide_edit, lx + sc(172), sc(254), sc(60), rh);
+        mv(c.page_guide_ud, lx + sc(232), sc(254), ud_w, rh);
+        mv(c.lbl_page_guide_unit, lx + sc(256), sc(254), sc(110), rh);
+        mv(c.lbl_caret_width, lx, sc(288), lw, rh);
+        mv(c.caret_width, fx, sc(288), sc(140), cb_h);
 
-        let third_w = (gw - sc(36)) / 3;
-        mv(c.grp_invisibles, gx, sc(342), gw, sc(82));
-        mv(c.inv_tabs, lx, sc(364), third_w, ch_h);
-        mv(c.inv_spaces, lx + third_w, sc(364), third_w, ch_h);
-        mv(c.inv_fullwidth, lx + third_w * 2, sc(364), third_w, ch_h);
-        mv(c.inv_newlines, lx, sc(392), third_w, ch_h);
-        mv(c.inv_eof, lx + third_w, sc(392), third_w, ch_h);
+        let third_w = cw_in / 3;
+        mv(c.grp_invisibles, lx, sc(330), cw_in, hh);
+        mv(c.inv_tabs, lx, sc(360), third_w, ch_h);
+        mv(c.inv_spaces, lx + third_w, sc(360), third_w, ch_h);
+        mv(c.inv_fullwidth, lx + third_w * 2, sc(360), third_w, ch_h);
+        mv(c.inv_newlines, lx, sc(386), third_w, ch_h);
+        mv(c.inv_eof, lx + third_w, sc(386), third_w, ch_h);
 
         // --- Page 2: ファイル ---
-        mv(c.grp_new_doc, gx, sc(8), gw, sc(96));
-        mv(c.lbl_encoding, lx, sc(30), lw, rh);
-        mv(c.default_encoding, fx, sc(30), fw, cb_h);
-        mv(c.lbl_eol, lx, sc(64), lw, rh);
-        mv(c.default_eol, fx, sc(64), fw, cb_h);
+        mv(c.grp_new_doc, lx, sc(16), cw_in, hh);
+        mv(c.lbl_encoding, lx, sc(46), lw, rh);
+        mv(c.default_encoding, fx, sc(46), fw, cb_h);
+        mv(c.lbl_eol, lx, sc(78), lw, rh);
+        mv(c.default_eol, fx, sc(78), fw, cb_h);
 
-        mv(c.grp_window, gx, sc(114), gw, sc(58));
-        mv(c.show_status_bar, lx, sc(138), gw - sc(28), ch_h);
+        mv(c.grp_window, lx, sc(120), cw_in, hh);
+        mv(c.show_status_bar, lx, sc(150), cw_in, ch_h);
 
-        mv(c.grp_large_file, gx, sc(182), gw, sc(112));
-        mv(c.lbl_large_file, lx, sc(206), sc(150), rh);
-        mv(c.large_file_edit, lx + sc(156), sc(206), sc(72), rh);
-        mv(c.large_file_ud, lx + sc(228), sc(206), ud_w, rh);
-        mv(c.lbl_large_file_unit, lx + sc(252), sc(206), sc(110), rh);
-        mv(c.lbl_large_file_note, lx, sc(240), gw - sc(28), sc(42));
+        mv(c.grp_large_file, lx, sc(190), cw_in, hh);
+        mv(c.lbl_large_file, lx, sc(220), sc(150), rh);
+        mv(c.large_file_edit, lx + sc(156), sc(220), sc(72), rh);
+        mv(c.large_file_ud, lx + sc(228), sc(220), ud_w, rh);
+        mv(c.lbl_large_file_unit, lx + sc(252), sc(220), sc(110), rh);
+        mv(c.lbl_large_file_note, lx, sc(252), cw_in, sc(44));
 
         // --- Page 3: 詳細 ---
         let bh = sc(28);
-        mv(c.grp_json, gx, sc(8), gw, sc(102));
-        mv(c.btn_open_json, lx, sc(30), sc(170), bh);
-        mv(c.lbl_json_note, lx, sc(66), gw - sc(28), sc(36));
+        mv(c.grp_json, lx, sc(16), cw_in, hh);
+        mv(c.btn_open_json, lx, sc(46), sc(170), bh);
+        mv(c.lbl_json_note, lx, sc(82), cw_in, sc(40));
 
-        mv(c.grp_themes_adv, gx, sc(120), gw, sc(72));
-        mv(c.btn_open_themes, lx, sc(146), sc(130), bh);
-        mv(c.btn_sample_theme, lx + sc(138), sc(146), sc(158), bh);
-        mv(c.btn_reload_themes, lx + sc(304), sc(146), sc(106), bh);
+        mv(c.grp_themes_adv, lx, sc(138), cw_in, hh);
+        mv(c.btn_open_themes, lx, sc(168), sc(130), bh);
+        mv(c.btn_sample_theme, lx + sc(138), sc(168), sc(158), bh);
+        mv(c.btn_reload_themes, lx + sc(304), sc(168), sc(106), bh);
 
-        mv(c.grp_syntaxes_adv, gx, sc(202), gw, sc(108));
-        mv(c.btn_open_syntaxes, lx, sc(228), sc(130), bh);
-        mv(c.btn_reload_syntaxes, lx + sc(138), sc(228), sc(106), bh);
-        mv(c.lbl_syntaxes_note, lx, sc(264), gw - sc(28), sc(38));
+        mv(c.grp_syntaxes_adv, lx, sc(214), cw_in, hh);
+        mv(c.btn_open_syntaxes, lx, sc(244), sc(130), bh);
+        mv(c.btn_reload_syntaxes, lx + sc(138), sc(244), sc(106), bh);
+        mv(c.lbl_syntaxes_note, lx, sc(280), cw_in, sc(40));
 
-        mv(c.grp_reset, gx, sc(320), gw, sc(72));
-        mv(c.btn_reset, lx, sc(346), sc(220), bh);
+        mv(c.grp_reset, lx, sc(336), cw_in, hh);
+        mv(c.btn_reset, lx, sc(366), sc(220), bh);
     }
 }
 
-/// Switches the active tab (0..4) and shows only the matching page.
+/// Switches the active page (0..4) and shows only the matching page.
 pub fn select_tab(hwnd: HWND, index: usize) {
     let index = index.min(TAB_TITLES.len() - 1);
     let Some(c) = with_state(hwnd, |s: &mut PrefsWindow| {
@@ -1576,12 +1800,20 @@ pub fn select_tab(hwnd: HWND, index: usize) {
         return;
     };
     unsafe {
-        let cur = SendMessageW(c.tab, TCM_GETCURSEL, None, None).0;
+        let cur = SendMessageW(c.nav, LB_GETCURSEL, None, None).0;
         if cur != index as isize {
-            SendMessageW(c.tab, TCM_SETCURSEL, Some(WPARAM(index)), None);
+            SendMessageW(c.nav, LB_SETCURSEL, Some(WPARAM(index)), None);
         }
+        let focus = GetFocus();
+        let focus_in_hidden_page = !focus.is_invalid()
+            && c.pages.iter().enumerate().any(|(i, &p)| {
+                i != index && (focus == p || IsChild(p, focus).as_bool())
+            });
         for (i, page) in c.pages.iter().enumerate() {
             let _ = ShowWindow(*page, if i == index { SW_SHOW } else { SW_HIDE });
+        }
+        if focus_in_hidden_page {
+            let _ = SetFocus(Some(c.nav));
         }
     }
 }
@@ -1717,6 +1949,22 @@ fn sync_from_settings(hwnd: HWND) {
 // MARK: Event handling (UI -> Settings)
 
 fn handle_command(hwnd: HWND, id: u16, code: u16) {
+    if id == ID_TAB {
+        let Some(nav) = with_state(hwnd, |s: &mut PrefsWindow| s.controls.nav) else {
+            return;
+        };
+        if code == LBN_SELCHANGE as u16 {
+            let cur = unsafe { SendMessageW(nav, LB_GETCURSEL, None, None).0 };
+            if cur >= 0 {
+                select_tab(hwnd, cur as usize);
+            }
+        } else if code == LBN_SETFOCUS as u16 || code == LBN_KILLFOCUS as u16 {
+            unsafe {
+                let _ = InvalidateRect(Some(nav), None, false);
+            }
+        }
+        return;
+    }
     if is_syncing() {
         return;
     }
@@ -1995,6 +2243,116 @@ fn open_folder_in_explorer(dir: &std::path::Path) {
 
 // MARK: Window procedures
 
+unsafe fn draw_nav_item(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
+    if dis.itemID == u32::MAX {
+        return;
+    }
+    let Some((pal, fonts, dpi)) =
+        with_state(hwnd, |s: &mut PrefsWindow| (s.brushes.palette, s.fonts, s.dpi))
+    else {
+        return;
+    };
+    let Some(title) = TAB_TITLES.get(dis.itemID as usize) else {
+        return;
+    };
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let focus_rect =
+        (dis.itemState.0 & ODS_FOCUS.0) != 0 && (dis.itemState.0 & ODS_NOFOCUSRECT.0) == 0;
+    let list_focused = unsafe { GetFocus() } == dis.hwndItem;
+    let hc = darkmode::high_contrast();
+
+    unsafe {
+        let nav_brush = CreateSolidBrush(pal.nav_bg);
+        let _ = FillRect(hdc, &rc, nav_brush);
+        let _ = DeleteObject(HGDIOBJ(nav_brush.0));
+
+        let pad_x = scale_px(6, dpi);
+        let pad_y = scale_px(2, dpi);
+        let pill = RECT {
+            left: rc.left + pad_x,
+            top: rc.top + pad_y,
+            right: (rc.right - pad_x).max(rc.left + pad_x),
+            bottom: (rc.bottom - pad_y).max(rc.top + pad_y),
+        };
+        let item_bg = if selected {
+            let bg = if list_focused || hc { pal.nav_sel_bg } else { pal.nav_sel_inactive_bg };
+            let sel_brush = CreateSolidBrush(bg);
+            let _ = FillRect(hdc, &pill, sel_brush);
+            let _ = DeleteObject(HGDIOBJ(sel_brush.0));
+
+            let bar_w = scale_px(3, dpi).max(2);
+            let bar_pad_y = scale_px(7, dpi);
+            let bar = RECT {
+                left: pill.left,
+                top: (rc.top + bar_pad_y).min(rc.bottom),
+                right: (pill.left + bar_w).min(pill.right),
+                bottom: (rc.bottom - bar_pad_y).max(rc.top),
+            };
+            if bar.bottom > bar.top && bar.right > bar.left {
+                let acc_brush = CreateSolidBrush(pal.nav_accent);
+                let _ = FillRect(hdc, &bar, acc_brush);
+                let _ = DeleteObject(HGDIOBJ(acc_brush.0));
+            }
+            bg
+        } else {
+            pal.nav_bg
+        };
+
+        let font = if selected { fonts.ui_bold } else { fonts.ui };
+        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+        let old_bk = SetBkMode(hdc, TRANSPARENT);
+        let fg = if hc && selected {
+            COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
+        } else {
+            pal.fg
+        };
+        SetTextColor(hdc, fg);
+        let mut text: Vec<u16> = title.encode_utf16().collect();
+        let mut text_rc = RECT {
+            left: rc.left + scale_px(18, dpi),
+            top: rc.top,
+            right: (rc.right - scale_px(8, dpi)).max(rc.left),
+            bottom: rc.bottom,
+        };
+        DrawTextW(hdc, &mut text, &mut text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        if focus_rect {
+            SetTextColor(hdc, fg);
+            SetBkColor(hdc, item_bg);
+            let focus_rc = RECT {
+                left: pill.left + 1,
+                top: pill.top + 1,
+                right: (pill.right - 1).max(pill.left + 1),
+                bottom: (pill.bottom - 1).max(pill.top + 1),
+            };
+            let _ = DrawFocusRect(hdc, &focus_rc);
+        }
+
+        if old_bk != 0 {
+            SetBkMode(hdc, BACKGROUND_MODE(old_bk as u32));
+        }
+        SelectObject(hdc, old_font);
+    }
+}
+
+unsafe fn paint_prefs_chrome(hwnd: HWND, hdc: HDC, fill_rc: &RECT) {
+    let Some((nav_bg, border, dpi)) =
+        with_state(hwnd, |s: &mut PrefsWindow| (s.brushes.nav_bg, s.brushes.border, s.dpi))
+    else {
+        return;
+    };
+    unsafe {
+        let _ = FillRect(hdc, fill_rc, nav_bg);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let div_x = scale_px(NAV_W_DIP, dpi);
+        let divider = RECT { left: div_x, top: client.top, right: div_x + 1, bottom: client.bottom };
+        let _ = FillRect(hdc, &divider, border);
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -2004,29 +2362,78 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 handle_command(hwnd, id, code);
                 LRESULT(0)
             }
-            WM_NOTIFY => {
-                let hdr = &*(lparam.0 as *const NMHDR);
-                if hdr.idFrom == ID_TAB as usize && hdr.code == TCN_SELCHANGE {
-                    let cur = SendMessageW(hdr.hwndFrom, TCM_GETCURSEL, None, None).0.max(0) as usize;
-                    select_tab(hwnd, cur);
-                    return LRESULT(0);
+            WM_MEASUREITEM => {
+                let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+                if mis.CtlID == ID_TAB as u32 {
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    mis.itemHeight = scale_px(NAV_ITEM_H_DIP, dpi) as u32;
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_DRAWITEM => {
+                let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if dis.CtlID == ID_TAB as u32 {
+                    draw_nav_item(hwnd, dis);
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ERASEBKGND => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                paint_prefs_chrome(hwnd, hdc, &rc);
+                LRESULT(1)
+            }
+            WM_PAINT => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                paint_prefs_chrome(hwnd, hdc, &ps.rcPaint);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CTLCOLORLISTBOX => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let info = with_state(hwnd, |s: &mut PrefsWindow| {
+                    (s.brushes.palette.fg, s.brushes.palette.nav_bg, s.brushes.nav_bg)
+                });
+                if let Some((fg, bg, brush)) = info {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
+                    SetBkMode(hdc, OPAQUE);
+                    return LRESULT(brush.0 as isize);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DPICHANGED => {
-                let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                let new_dpi = (((wparam.0 >> 16) & 0xFFFF) as u32).max(96);
                 let suggested = &*(lparam.0 as *const RECT);
-                let new_font = create_ui_font(new_dpi.max(96));
+                let new_fonts = PrefsFonts::create(new_dpi);
                 let controls = with_state(hwnd, |s: &mut PrefsWindow| {
-                    if !s.font.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(s.font.0));
-                    }
-                    s.font = new_font;
-                    s.dpi = new_dpi.max(96);
+                    s.fonts.destroy();
+                    s.fonts = new_fonts;
+                    s.dpi = new_dpi;
                     s.controls
                 });
                 if let Some(c) = controls {
-                    apply_font_to_children(c, new_font);
+                    apply_fonts_to_children(c, new_fonts);
+                    let item_h = scale_px(NAV_ITEM_H_DIP, new_dpi);
+                    SendMessageW(
+                        c.nav,
+                        LB_SETITEMHEIGHT,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(item_h as isize)),
+                    );
                 }
                 let _ = SetWindowPos(
                     hwnd,
@@ -2041,7 +2448,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                if settings::refresh_system_dark() {
+                let contrast = darkmode::refresh_high_contrast();
+                if settings::refresh_system_dark() | contrast {
                     app::refresh_theme_all_frames();
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2067,17 +2475,103 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 extern "system" fn page_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_COMMAND | WM_NOTIFY => {
+            WM_COMMAND => {
                 if let Ok(parent) = GetParent(hwnd) {
                     return SendMessageW(parent, msg, Some(wparam), Some(lparam));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                SetBkMode(hdc, TRANSPARENT);
-                let brush = GetSysColorBrush(COLOR_WINDOW);
-                LRESULT(brush.0 as isize)
+            WM_NOTIFY => {
+                let ptr = lparam.0 as *const NMHDR;
+                if !ptr.is_null() && (*ptr).code == NM_CUSTOMDRAW {
+                    // Check box text in dark mode (themes ignore `WM_CTLCOLORBTN`'s text color).
+                    if let Some(r) = darkmode::custom_draw_button(lparam.0 as *const NMCUSTOMDRAW) {
+                        return r;
+                    }
+                }
+                if let Ok(parent) = GetParent(hwnd) {
+                    return SendMessageW(parent, msg, Some(wparam), Some(lparam));
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ERASEBKGND => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let brush = GetParent(hwnd)
+                    .ok()
+                    .and_then(|p| with_state(p, |s: &mut PrefsWindow| s.brushes.page_bg));
+                if let Some(b) = brush {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let _ = FillRect(hdc, &rc, b);
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORSTATIC => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let ctrl = HWND(lparam.0 as *mut c_void);
+                let info = GetParent(hwnd).ok().and_then(|p| {
+                    with_state(p, |s: &mut PrefsWindow| {
+                        let pal = s.brushes.palette;
+                        if s.controls.edits().contains(&ctrl) {
+                            // Disabled numeric edit boxes send `WM_CTLCOLORSTATIC`.
+                            (darkmode::blend(pal.fg, pal.edit_bg), pal.edit_bg, s.brushes.edit_bg)
+                        } else if s.controls.notes().contains(&ctrl) {
+                            (pal.muted, pal.page_bg, s.brushes.page_bg)
+                        } else {
+                            (pal.fg, pal.page_bg, s.brushes.page_bg)
+                        }
+                    })
+                });
+                if let Some((fg, bg, brush)) = info {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
+                    SetBkMode(hdc, OPAQUE);
+                    return LRESULT(brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORBTN => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let info = GetParent(hwnd).ok().and_then(|p| {
+                    with_state(p, |s: &mut PrefsWindow| {
+                        (s.brushes.palette.fg, s.brushes.palette.page_bg, s.brushes.page_bg)
+                    })
+                });
+                if let Some((fg, bg, brush)) = info {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
+                    SetBkMode(hdc, OPAQUE);
+                    return LRESULT(brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                if darkmode::high_contrast() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let info = GetParent(hwnd).ok().and_then(|p| {
+                    with_state(p, |s: &mut PrefsWindow| {
+                        (s.brushes.palette.fg, s.brushes.palette.edit_bg, s.brushes.edit_bg)
+                    })
+                });
+                if let Some((fg, bg, brush)) = info {
+                    let hdc = HDC(wparam.0 as *mut c_void);
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
+                    SetBkMode(hdc, OPAQUE);
+                    return LRESULT(brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -2090,10 +2584,10 @@ fn scale_px(dip: i32, dpi: u32) -> i32 {
     ((dip as f32) * (dpi as f32) / 96.0).round() as i32
 }
 
-unsafe fn create_ui_font(dpi: u32) -> HFONT {
+unsafe fn create_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
     let mut lf = LOGFONTW {
-        lfHeight: -scale_px(13, dpi),
-        lfWeight: FW_NORMAL.0 as i32,
+        lfHeight: -scale_px(size_dip, dpi),
+        lfWeight: weight,
         lfCharSet: DEFAULT_CHARSET,
         lfQuality: CLEARTYPE_QUALITY,
         lfPitchAndFamily: DEFAULT_PITCH.0 | FF_DONTCARE.0,
@@ -2105,10 +2599,13 @@ unsafe fn create_ui_font(dpi: u32) -> HFONT {
     unsafe { CreateFontIndirectW(&lf) }
 }
 
-fn apply_font_to_children(c: Controls, font: HFONT) {
+fn apply_fonts_to_children(c: Controls, fonts: PrefsFonts) {
     unsafe {
-        for h in c.all_for_font() {
-            SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        for h in c.ui_font_targets() {
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(fonts.ui.0 as usize)), Some(LPARAM(1)));
+        }
+        for h in c.headings() {
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(fonts.heading.0 as usize)), Some(LPARAM(1)));
         }
     }
 }
@@ -2170,6 +2667,37 @@ fn get_window_text(hwnd: HWND) -> String {
 
 fn control_hwnd(hwnd: HWND, id: u16) -> Option<HWND> {
     with_state(hwnd, |s: &mut PrefsWindow| s.controls.by_id(id)).flatten()
+}
+
+/// Selects item `index` in the navigation list box and fires `LBN_SELCHANGE`.
+pub fn select_nav_item(hwnd: HWND, index: usize) -> bool {
+    let Some(nav) = with_state(hwnd, |s: &mut PrefsWindow| s.controls.nav) else {
+        return false;
+    };
+    unsafe {
+        let count = SendMessageW(nav, LB_GETCOUNT, None, None).0;
+        if count <= 0 || index >= count as usize {
+            return false;
+        }
+        SendMessageW(nav, LB_SETCURSEL, Some(WPARAM(index)), None);
+        let wp = ((LBN_SELCHANGE as usize) << 16) | (ID_TAB as usize);
+        SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(wp)), Some(LPARAM(nav.0 as isize)));
+    }
+    true
+}
+
+pub fn nav_item_count(hwnd: HWND) -> usize {
+    let Some(nav) = with_state(hwnd, |s: &mut PrefsWindow| s.controls.nav) else {
+        return 0;
+    };
+    unsafe { SendMessageW(nav, LB_GETCOUNT, None, None).0.max(0) as usize }
+}
+
+pub fn is_page_visible(hwnd: HWND, index: usize) -> bool {
+    let Some(page) = with_state(hwnd, |s: &mut PrefsWindow| s.controls.pages.get(index).copied()).flatten() else {
+        return false;
+    };
+    unsafe { IsWindowVisible(page).as_bool() }
 }
 
 /// Simulates clicking a push button or checkbox in the Settings dialog.
