@@ -2,16 +2,17 @@
 
 <img src="docs/icon-preview.png" width="128" alt="LightWrite icon">
 
-軽量・高速な macOS 用テキストエディタ。巨大ファイル（1GB 級）でも軽快に動き、サクラエディタ相当の正規表現検索・置換、矩形選択、複数ファイル Grep を備えます。
+軽量・高速な macOS / Windows 用テキストエディタ。巨大ファイル（1GB 級）でも軽快に動き、サクラエディタ相当の正規表現検索・置換、矩形選択、複数ファイル Grep を備えます。
 
-- Swift + AppKit のネイティブアプリ（Electron / WebView なし）
+- Mac は Swift + AppKit、Windows は Rust + Win32 / Direct2D のネイティブアプリ（Electron / WebView なし）。テキストエンジンは両方で同じ Rust コア
 - 独自テキストエンジン（Piece Table + mmap）と、セル格子に文字を並べる独自描画
 - 正規表現は PCRE2（JIT）を静的に組み込み
-- macOS 14 以降 / Apple Silicon
+- macOS 14 以降 / Apple Silicon、Windows 10 / 11（x64 / ARM64）
 
 ## ビルド
 
-Xcode は不要です（Command Line Tools のみで可）。
+Xcode は不要です（Command Line Tools と Rust（cargo）があれば可）。`bundle.sh` が先に Rust コアの静的ライブラリを作ります。
+Rust コアの C API（`ffi/`）を変えるときは、ヘッダーを作り直すために cbindgen 0.29.4 も入れてください（`cargo install cbindgen --version 0.29.4 --locked`）。ない場合はリポジトリに入っているヘッダーをそのまま使います。
 
 ```sh
 scripts/bundle.sh            # build/LightWrite.app を生成（release）
@@ -33,11 +34,28 @@ ad-hoc 署名のため、初回起動時に確認が出た場合は右クリッ�
 ### テスト
 
 ```sh
+scripts/build-core.sh                                                        # Rust コアの静的ライブラリ（Swift のビルドの前に）
 swift build --product LightWriteTests && .build/debug/LightWriteTests      # コア（バッファ・文字コード・検索・Grep など）
 LIGHTWRITE_SELFTEST=1 build/LightWrite.app/Contents/MacOS/LightWrite        # アプリ内シナリオ（IME・矩形選択・置換・保存など）
+cargo test                                                                   # Rust コア(core/, ffi/)
 python3 scripts/make-bench-files.py /tmp/lw 100mb longline                   # ベンチマーク用ファイル生成
 LIGHTWRITE_SELFTEST=1 LIGHTWRITE_BENCH_FILE=/tmp/lw/bench-100mb.log build/LightWrite.app/Contents/MacOS/LightWrite
 ```
+
+### Windows 版
+
+Windows 上で Rust（MSVC ツールチェーン）と Visual Studio の C++ ビルドツールを用意して、次を実行します。
+
+```powershell
+cargo build --release -p lightwrite-win          # target\release\lightwrite.exe
+scripts\package-windows.ps1                       # build\LightWrite-1.0-windows-{arm64,x64}.zip（ポータブル版）
+```
+
+zip は、Rust のターゲット（`aarch64-pc-windows-msvc` / `x86_64-pc-windows-msvc`）が入っているアーキテクチャの分だけ作られます（ないものは警告して飛ばします）。
+
+- `lightwrite.exe --register` で、エクスプローラーの「プログラムから開く」と右クリックの「LightWriteで開く」「LightWriteでGrep」を登録します（HKCU のみ、管理者権限は不要）。`--unregister` で外します。
+- アプリ内の自動テストは `LIGHTWRITE_SELFTEST=1` を付けて起動します。
+- 設計と各段階の記録は [docs/WINDOWS-PORT.md](docs/WINDOWS-PORT.md) にあります。
 
 ## 性能（Apple Silicon・実測）
 
@@ -82,9 +100,14 @@ UTF-8（BOM 有無）、UTF-16 LE/BE、Shift_JIS（CP932）、EUC-JP（eucJP-ms�
 ## 構成
 
 ```
-Sources/CPCRE2/         PCRE2 10.49（同梱・静的ビルド）
-Sources/LightWriteCore/ UI 非依存のエンジン（バッファ、文字コード、レイアウト、検索、シンタックス、Grep）
+core/                   Rust コア（バッファ、文字コード、レイアウト、検索、シンタックス、Grep）
+core/pcre2/             PCRE2 10.49（同梱・Rust コアに静的ビルド）
+ffi/                    Rust コアの C ABI（Mac アプリが静的ライブラリとしてリンク）
+Sources/LightWriteCore/ Rust コアの Swift ラッパー
 Sources/LightWrite/     AppKit アプリ（エディタビュー、ウインドウ、検索バー、Grep、設定）
+editor/                 Windows 版のエディタ共通ロジック（編集コマンド、設定 JSON、テーマ、検索、Grep の整形）
+win/                    Windows 版（Rust + Win32 / Direct2D / DirectWrite）
 Tests/                  自前のテストランナーとベンチマーク
 docs/DESIGN.md          設計方針
+docs/WINDOWS-PORT.md    Windows 版の計画と記録
 ```

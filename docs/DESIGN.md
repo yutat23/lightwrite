@@ -35,7 +35,7 @@ Xcode は使わず SwiftPM + シェルスクリプトで `.app` を組み立て�
 ```
 Package.swift
 Sources/
-  CPCRE2/            PCRE2 の C ソースをバージョン固定で同梱(SwiftPM C target としてビルド)
+  (PCRE2 の C ソースは core/pcre2 にバージョン固定で同梱し、Rust コアに静的ビルド。docs/WINDOWS-PORT.md 段階 3h)
   LightWriteCore/    UI 非依存: バッファ, 索引, 文字コード, 検索, Grep, シンタックス, 設定モデル
   LightWrite/        AppKit アプリ本体 (EditorView, ウィンドウ, 検索バー, 設定画面)
 Tests/LightWriteCoreTests/

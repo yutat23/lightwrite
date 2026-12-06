@@ -287,7 +287,8 @@ enum SelfTest {
                 while Date().timeIntervalSince(ws) < 60 && ed.layout.isMeasuringWrap {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
                 }
-                print(String(format: "wrap measured: %d rows in %.2f s", ed.layout.totalRows, Date().timeIntervalSince(ws)))
+                print(String(format: "wrap measured: %d rows in %.2f s (wrap at %d cells)", ed.layout.totalRows,
+                             Date().timeIntervalSince(ws), ed.layout.params.wrapColumns ?? 0))
             }
             time("jump to end + draw") { ed.moveToEndOfDocument(nil); wc.window?.displayIfNeeded() }
             time("jump to middle line + draw") { wc.goTo(line: ed.model.table.lineCount / 2); wc.window?.displayIfNeeded() }
@@ -300,6 +301,18 @@ enum SelfTest {
             }
             frames.sort()
             print(String(format: "scroll frame: median %.2f ms, p95 %.2f ms, max %.2f ms", frames[60], frames[114], frames[119]))
+            // Cold: no cached rows or line layouts, so every frame lays out and shapes its lines again.
+            frames.removeAll()
+            for _ in 0..<120 {
+                let s = Date()
+                ed.rowCache.removeAll()
+                ed.layout.clearCache()
+                ed.scrollRows(7)
+                ed.display()
+                frames.append(Date().timeIntervalSince(s) * 1000)
+            }
+            frames.sort()
+            print(String(format: "cold scroll frame: median %.2f ms, p95 %.2f ms, max %.2f ms", frames[60], frames[114], frames[119]))
             var keys: [Double] = []
             for _ in 0..<50 {
                 let s = Date()

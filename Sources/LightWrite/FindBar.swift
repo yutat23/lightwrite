@@ -422,7 +422,7 @@ final class FindController {
         if let match = m.match(snap.base, length: snap.length, from: sel.range.lowerBound, startLimit: sel.range.lowerBound),
            match.range == sel.range {
             let template = ReplacementTemplate(state.replacement, regex: state.options.regex)
-            let bytes = template.expand(match, subject: snap.base, names: regex.groupNames)
+            let bytes = template.expand(match, subject: snap.base, length: snap.length, regex: regex)
             editor.model.apply([TextEdit(sel.range, String(decoding: bytes, as: UTF8.self))], kind: .other)
             editor.afterEdit()
         }
@@ -462,7 +462,7 @@ final class FindController {
                         bar.countLabel.stringValue = "編集されたため中止しました"
                         return
                     }
-                    let newTable = PieceTable(buffer: r.buffer)
+                    let newTable = r.table
                     editor.rect = nil
                     editor.model.replaceAll(with: newTable, selections: [Selection(min(caret, newTable.length))])
                     editor.afterEdit()

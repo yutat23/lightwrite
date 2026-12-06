@@ -298,7 +298,8 @@ extension EditorView: NSMenuItemValidation {
     private func transformSelections(_ f: (String) -> String) {
         rect = nil
         var sels = model.selections
-        if sels.allSatisfy(\.isEmpty) { sels = sels.map { Selection(TextNavigation.wordRange(table, at: $0.head)) } }
+        // Carets in the same word expand to the same range: merge them (edits must not overlap).
+        if sels.allSatisfy(\.isEmpty) { sels = normalized(sels.map { Selection(TextNavigation.wordRange(table, at: $0.head)) }) }
         let edits = sels.map { TextEdit($0.range, f(table.string(in: $0.range))) }
         model.apply(edits, kind: .other) { ranges in ranges.map { Selection($0) } }
         afterEdit()
@@ -420,10 +421,12 @@ extension EditorView: NSMenuItemValidation {
         max(0, (cells + cellsPerHalf - 1) / cellsPerHalf)
     }
 
+    /// Width of `s` in cells laid out from cell 0 (tab stops from there), walked by the core in one call.
     private func textCells(_ s: String) -> Int {
-        var c = 0
-        for u in s.unicodeScalars { let tab = layout.params.tabWidth * cellsPerHalf; c += u.value == 9 ? tab - c % tab : layout.widths.cells(u.value) }
-        return c
+        var s = s
+        return s.withUTF8 { p in
+            CellWalker(bytes: p, params: layout.params, widths: layout.widths.table).cell(atByte: p.count, from: LineLayout.Mark(byte: 0, cell: 0))
+        }
     }
 
     /// Replaces the box contents on every line with `text` (lines distributed if counts match).

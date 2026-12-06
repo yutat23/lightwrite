@@ -2,7 +2,6 @@ import Foundation
 
 setvbuf(stdout, nil, _IONBF, 0)
 
-bufferTests()
 ioTests()
 featureTests()
 

@@ -1,0 +1,15 @@
+[package]
+name = "lightwrite-editor"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Editor logic that does not depend on the OS: what the Mac app keeps in Swift on the app side
+# (commands, rectangular selection, settings, themes, layout cache), for the Windows app
+# (docs/WINDOWS-PORT.md, stage 4).
+
+[dependencies]
+lightwrite-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"

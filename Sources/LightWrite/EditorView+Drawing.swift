@@ -353,7 +353,7 @@ extension EditorView {
         let rowCell = e.layout.rows[sub].cell
         let cw = cellWidth
         let params = layout.params
-        let widthFn = layout.widths.function
+        let widths = layout.widths.table!
 
         var tokens: [Token] = []
         if let h = highlighter, e.bytes.count <= 64 * 1024 {
@@ -368,7 +368,7 @@ extension EditorView {
         units.reserveCapacity(rr.count)
 
         e.bytes.withUnsafeBufferPointer { p in
-            let walker = CellWalker(bytes: p, params: params, width: widthFn)
+            let walker = CellWalker(bytes: p, params: params, widths: widths)
             var i = rr.lowerBound
             var cell = rowCell
             var end = rr.upperBound
@@ -380,8 +380,8 @@ extension EditorView {
                 end = walker.byte(atOrAfterCell: endCell, from: LineLayout.Mark(byte: i, cell: cell), limit: rr.upperBound).byte
             }
             var tk = tokens.firstIndex { $0.range.upperBound > i } ?? tokens.count
-            while i < end {
-                let st = walker.step(i, cell: cell)
+            walker.forEachStep(from: LineLayout.Mark(byte: i, cell: cell), to: end) { scalar, len, width, cell in
+                let st = (scalar: scalar, len: len, width: width)
                 while tk < tokens.count && tokens[tk].range.upperBound <= i { tk += 1 }
                 var color: UInt8 = 0
                 if tk < tokens.count && tokens[tk].range.lowerBound <= i {
@@ -407,7 +407,6 @@ extension EditorView {
                     push(UniChar(0xD800 + (s >> 10)))
                     push(UniChar(0xDC00 + (s & 0x3FF)))
                 }
-                cell += st.width
                 i += st.len
             }
         }

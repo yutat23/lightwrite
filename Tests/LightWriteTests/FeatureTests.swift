@@ -45,13 +45,21 @@ func featureTests() {
         let r = try Regex("(\\d+)-(\\d+)-(?<day>\\d+)", options: SearchOptions(regex: true))
         let res = try TextSearch.replaceAll(r, template: ReplacementTemplate("${day}/$2/\\1", regex: true), in: s)
         checkEqual(res?.count, 2)
-        checkEqual(res.map { PieceTable(buffer: $0.buffer).string }, "15/01/2024 and 31/12/2025")
+        checkEqual(res.map { $0.table.string }, "15/01/2024 and 31/12/2025")
         let lit = try TextSearch.replaceAll(try Regex("and", options: SearchOptions()), template: ReplacementTemplate("$1\\n", regex: false), in: s)
-        checkEqual(lit.map { PieceTable(buffer: $0.buffer).string }, "2024-01-15 $1\\n 2025-12-31")
+        checkEqual(lit.map { $0.table.string }, "2024-01-15 $1\\n 2025-12-31")
         let nl = try TextSearch.replaceAll(try Regex(" and ", options: SearchOptions(regex: true)), template: ReplacementTemplate("\\n", regex: true), in: s)
-        checkEqual(nl.map { PieceTable(buffer: $0.buffer).string }, "2024-01-15\n2025-12-31")
+        checkEqual(nl.map { $0.table.string }, "2024-01-15\n2025-12-31")
         let bad = try? Regex("(", options: SearchOptions(regex: true))
         check(bad == nil, "invalid regex throws")
+    }
+
+    run("Snapshot outlives its table and model") {
+        var model: TextModel? = TextModel(table: PieceTable(string: "keep the bytes\nalive"))
+        let snap = TextSnapshot(model!.table)
+        model = nil
+        checkEqual(String(decoding: snap.bytes(0..<snap.length), as: UTF8.self), "keep the bytes\nalive")
+        check((try? Regex("\\C", options: SearchOptions(regex: true))) == nil, "\\C is refused")
     }
 
     run("TextModel edits, coalescing and undo") {

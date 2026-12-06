@@ -1,4 +1,16 @@
+import CLightWriteFFI
 import Foundation
+
+/// Calls `call` with a context and a callback that collects each string it receives.
+func collectStrings(_ call: (UnsafeMutableRawPointer, LWBytesCallback) -> LWStatus) -> [String] {
+    var out: [String] = []
+    _ = withUnsafeMutablePointer(to: &out) { ctx in
+        call(ctx) { ctx, p, n in
+            ctx!.assumingMemoryBound(to: [String].self).pointee.append(String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self))
+        }
+    }
+    return out
+}
 
 public struct GrepOptions: Sendable {
     public var folder: URL
@@ -14,9 +26,7 @@ public struct GrepOptions: Sendable {
     /// Also search hidden files and folders (dot files).
     public var includeHidden = false
 
-    public static let defaultExcludes = [".git", ".svn", ".hg", "node_modules", ".build", "DerivedData", "Pods",
-                                         "*.o", "*.a", "*.dylib", "*.so", "*.png", "*.jpg", "*.jpeg", "*.gif",
-                                         "*.pdf", "*.zip", "*.gz", "*.dmg", "*.ico", "*.icns", ".DS_Store"]
+    public static let defaultExcludes: [String] = collectStrings { lw_grep_default_excludes($0, $1) }
 
     public init(folder: URL, filePatterns: [String] = [], excludePatterns: [String] = GrepOptions.defaultExcludes,
                 recursive: Bool = true, search: SearchOptions = SearchOptions(), encoding: TextEncoding? = nil,
@@ -27,7 +37,8 @@ public struct GrepOptions: Sendable {
 
     /// Parses "*.swift; *.txt" style lists.
     public static func parsePatterns(_ s: String) -> [String] {
-        s.split(whereSeparator: { $0 == ";" || $0 == "," || $0 == " " }).map { String($0) }.filter { !$0.isEmpty && $0 != "*" && $0 != "*.*" }
+        var s = s
+        return s.withUTF8 { p in collectStrings { lw_grep_parse_patterns(p.baseAddress, p.count, $0, $1) } }
     }
 }
 
@@ -50,208 +61,107 @@ public struct GrepSummary: Sendable {
     public var cancelled = false
 }
 
+/// A prepared folder search, held by the Rust core.
 public final class GrepSearch: @unchecked Sendable {
     public let options: GrepOptions
-    let regex: Regex
-    private let lock = NSLock()
-    private var summary = GrepSummary()
+    private let raw: OpaquePointer
 
     public init(options: GrepOptions, pattern: String) throws {
         self.options = options
-        regex = try Regex(pattern, options: options.search)
+        var out: OpaquePointer?
+        var offset = 0
+        let status = Self.withCOptions(options) { o in
+            var pattern = pattern
+            return pattern.withUTF8 { p in withUnsafePointer(to: o) { lw_grep_new($0, p.baseAddress, p.count, &out, &offset) } }
+        }
+        guard status == LW_STATUS_OK, let out else {
+            throw RegexError(message: CoreError.last(status).message, offset: offset)
+        }
+        raw = out
     }
 
-    /// Runs synchronously (call from a background queue). Files are searched in batches while the
-    /// folder is still being walked, so results stream in. Callbacks come from worker threads.
+    deinit { lw_grep_free(raw) }
+
+    private static func withCOptions<R>(_ o: GrepOptions, _ body: (LWGrepOptions) -> R) -> R {
+        let folder = o.folder.withUnsafeFileSystemRepresentation { p in
+            p.map { Array(UnsafeBufferPointer(start: UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self), count: strlen($0))) } ?? []
+        }
+        // Every string in one buffer, so all the views are made (and used) inside a single borrow.
+        let patterns = o.filePatterns + o.excludePatterns
+        var storage: [UInt8] = folder
+        var spans: [Range<Int>] = []
+        for p in patterns {
+            let start = storage.count
+            storage.append(contentsOf: p.utf8)
+            spans.append(start..<storage.count)
+        }
+        return storage.withUnsafeBufferPointer { buf in
+            let views = spans.map { r in LWStr(ptr: buf.baseAddress.map { $0 + r.lowerBound }, len: r.count) }
+            return views.withUnsafeBufferPointer { v in
+                let files = UnsafeBufferPointer(rebasing: v[0..<o.filePatterns.count])
+                let excludes = UnsafeBufferPointer(rebasing: v[o.filePatterns.count...])
+                return body(LWGrepOptions(
+                    folder: LWStr(ptr: buf.baseAddress, len: folder.count),
+                    file_patterns: files.baseAddress, file_pattern_count: files.count,
+                    exclude_patterns: excludes.baseAddress, exclude_pattern_count: excludes.count,
+                    recursive: o.recursive, include_hidden: o.includeHidden,
+                    search: LWSearchOptions(regex: o.search.regex, case_sensitive: o.search.caseSensitive,
+                                            whole_word: o.search.wholeWord),
+                    encoding: o.encoding?.code ?? UInt8(LW_ENCODING_DETECT), max_hits: cSize(o.maxHits)))
+            }
+        }
+    }
+
+    private final class Callbacks {
+        let onProgress: ((Int) -> Void)?
+        let onHits: ([GrepHit]) -> Void
+        var errors: [String] = []
+        init(_ onProgress: ((Int) -> Void)?, _ onHits: @escaping ([GrepHit]) -> Void) {
+            self.onProgress = onProgress
+            self.onHits = onHits
+        }
+    }
+
+    /// Runs synchronously (call it from a background queue). Files are searched by worker threads
+    /// while the folder is still being walked; every callback comes on the calling thread, one
+    /// file's hits at a time. Run each search once.
     public func run(cancel: CancelToken, onProgress: ((Int) -> Void)? = nil, onHits: @escaping ([GrepHit]) -> Void) -> GrepSummary {
-        var batch: [URL] = []
-        batch.reserveCapacity(256)
-        let walked = walkFiles(cancel: cancel) { url in
-            batch.append(url)
-            if batch.count >= 256 {
-                search(batch, cancel: cancel, onHits: onHits)
-                batch.removeAll(keepingCapacity: true)
-                onProgress?(filesSearched)
-            }
-            return !cancel.isCancelled && !limitReached
+        let callbacks = Callbacks(onProgress, onHits)
+        var s = LWGrepSummary()
+        let status = withExtendedLifetime((self, cancel, callbacks)) {
+            lw_grep_run(raw, cancel.raw, Unmanaged.passUnretained(callbacks).toOpaque(),
+                        { ctx, n in
+                            Unmanaged<Callbacks>.fromOpaque(ctx!).takeUnretainedValue().onProgress?(n)
+                        },
+                        { ctx, path, pathLen, hits, n in
+                            let c = Unmanaged<Callbacks>.fromOpaque(ctx!).takeUnretainedValue()
+                            var cPath = [CChar](repeating: 0, count: pathLen + 1)
+                            cPath.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(start: path, count: pathLen)) }
+                            let url = URL(fileURLWithFileSystemRepresentation: cPath, isDirectory: false, relativeTo: nil)
+                            c.onHits(UnsafeBufferPointer(start: hits, count: n).map { h in
+                                GrepHit(url: url, line: h.line, column: h.column,
+                                        text: String(decoding: UnsafeBufferPointer(start: h.text, count: h.text_len), as: UTF8.self),
+                                        matches: UnsafeBufferPointer(start: h.matches, count: h.match_count).map { $0.start..<$0.end })
+                            })
+                        },
+                        { ctx, p, n in
+                            Unmanaged<Callbacks>.fromOpaque(ctx!).takeUnretainedValue().errors
+                                .append(String(decoding: UnsafeBufferPointer(start: p, count: n), as: UTF8.self))
+                        },
+                        &s)
         }
-        if walked { search(batch, cancel: cancel, onHits: onHits) }
-        onProgress?(filesSearched)
-        lock.lock()
-        defer { lock.unlock() }
-        summary.cancelled = cancel.isCancelled
-        if summary.hits >= options.maxHits { summary.truncated = true }
+        var summary = GrepSummary()
+        if status != LW_STATUS_OK {
+            summary.errors = [CoreError.last(status).message]
+            return summary
+        }
+        summary.filesSearched = s.files_searched
+        summary.filesMatched = s.files_matched
+        summary.hits = s.hits
+        summary.skippedBinary = s.skipped_binary
+        summary.errors = callbacks.errors
+        summary.truncated = s.truncated
+        summary.cancelled = s.cancelled
         return summary
-    }
-
-    private var filesSearched: Int { lock.lock(); defer { lock.unlock() }; return summary.filesSearched }
-    private var limitReached: Bool { lock.lock(); defer { lock.unlock() }; return summary.hits >= options.maxHits }
-
-    private func search(_ files: [URL], cancel: CancelToken, onHits: @escaping ([GrepHit]) -> Void) {
-        guard !files.isEmpty else { return }
-        var next = 0
-        let workers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8, files.count))
-        DispatchQueue.concurrentPerform(iterations: workers) { _ in
-            let matcher = regex.makeMatcher()
-            while true {
-                lock.lock()
-                let i = next
-                next += 1
-                let stop = summary.hits >= options.maxHits
-                lock.unlock()
-                if i >= files.count || cancel.isCancelled || stop { return }
-                let hits = searchFile(files[i], matcher: matcher, cancel: cancel)
-                lock.lock()
-                summary.filesSearched += 1
-                var found = hits
-                if !hits.isEmpty {
-                    summary.filesMatched += 1
-                    let room = max(0, options.maxHits - summary.hits)
-                    if found.count > room { found = Array(found.prefix(room)); summary.truncated = true }
-                    summary.hits += found.count
-                }
-                lock.unlock()
-                if !found.isEmpty { onHits(found) }
-            }
-        }
-    }
-
-    /// Walks the folder calling `visit` for each candidate file; returns false if `visit` stopped it.
-    @discardableResult
-    func walkFiles(cancel: CancelToken, _ visit: (URL) -> Bool) -> Bool {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-        var opts: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
-        if !options.recursive { opts.insert(.skipsSubdirectoryDescendants) }
-        if !options.includeHidden { opts.insert(.skipsHiddenFiles) }
-        guard let e = FileManager.default.enumerator(at: options.folder, includingPropertiesForKeys: keys, options: opts,
-                                                     errorHandler: { [weak self] url, error in
-                                                         self?.lock.lock(); self?.summary.errors.append("\(url.path): \(error.localizedDescription)"); self?.lock.unlock()
-                                                         return true
-                                                     }) else { return true }
-        for case let url as URL in e {
-            if cancel.isCancelled { return false }
-            let name = url.lastPathComponent
-            let v = try? url.resourceValues(forKeys: Set(keys))
-            if options.excludePatterns.contains(where: { GrepSearch.glob($0, name) }) {
-                if v?.isDirectory == true { e.skipDescendants() }
-                continue
-            }
-            guard v?.isRegularFile == true, v?.isSymbolicLink != true else { continue }
-            if !options.filePatterns.isEmpty && !options.filePatterns.contains(where: { GrepSearch.glob($0, name) }) { continue }
-            if GrepSearch.isDataless(url) { continue }  // iCloud placeholder: reading would download it
-            if !visit(url) { return false }
-        }
-        return true
-    }
-
-    /// Files evicted to iCloud are "dataless"; reading them triggers a download.
-    static func isDataless(_ url: URL) -> Bool {
-        var st = stat()
-        guard lstat(url.path, &st) == 0 else { return false }
-        return st.st_flags & 0x4000_0000 != 0  // SF_DATALESS
-    }
-
-    /// All candidate files (used by tests).
-    func collectFiles(cancel: CancelToken) -> [URL] {
-        var out: [URL] = []
-        walkFiles(cancel: cancel) { out.append($0); return true }
-        return out
-    }
-
-    static func glob(_ pattern: String, _ name: String) -> Bool {
-        fnmatch(pattern, name, FNM_CASEFOLD) == 0
-    }
-
-    /// Reads a file in chunks aligned to line boundaries and returns its matching lines.
-    func searchFile(_ url: URL, matcher: Matcher, cancel: CancelToken) -> [GrepHit] {
-        let fd = open(url.path, O_RDONLY)
-        guard fd >= 0 else { return [] }
-        defer { close(fd) }
-        var st = stat()
-        let fileSize = fstat(fd, &st) == 0 ? Int(st.st_size) : 0
-        // Read buffer sized to the file (most files are small), at most 8MB per read.
-        let chunkSize = max(4096, min(8 << 20, fileSize + 1))
-        var raw = [UInt8](repeating: 0, count: chunkSize)
-        var hits: [GrepHit] = []
-        var carry: [UInt8] = []  // incomplete last line (UTF-8)
-        var lineBase = 1
-        var converter: IconvConverter?
-        var encoding = options.encoding
-        var first = true
-        while !cancel.isCancelled {
-            let n = raw.withUnsafeMutableBytes { read(fd, $0.baseAddress, chunkSize) }
-            if n < 0 { break }
-            let final = n == 0
-            var chunk: [UInt8] = []
-            if n > 0 {
-                var start = 0
-                if first {
-                    first = false
-                    let (detected, bom) = raw.withUnsafeBufferPointer { EncodingDetector.detect($0.baseAddress!, min(n, 1 << 20)) }
-                    if encoding == nil { encoding = detected }
-                    if bom && encoding == detected { start = detected.bom.count }
-                    if encoding != .utf16LE && encoding != .utf16BE && raw[0..<min(n, 8192)].contains(0) {
-                        lock.lock(); summary.skippedBinary += 1; lock.unlock()
-                        return []
-                    }
-                    if encoding != .utf8 {
-                        converter = IconvConverter(from: encoding!.iconvName, to: "UTF-8", replacement: [0xEF, 0xBF, 0xBD], skipUnit: encoding!.unitSize)
-                    }
-                }
-                raw.withUnsafeBufferPointer { p in
-                    let slice = UnsafeBufferPointer(rebasing: p[start..<n])
-                    if let converter { converter.convert(slice, final: false) { chunk.append(contentsOf: $0) } } else { chunk.append(contentsOf: slice) }
-                }
-            } else if let converter {
-                converter.convert(UnsafeBufferPointer(start: nil, count: 0), final: true) { chunk.append(contentsOf: $0) }
-            }
-            var data = carry
-            data.append(contentsOf: chunk)
-            carry.removeAll()
-            if !final, let lastLF = data.lastIndex(of: 10) {
-                carry = Array(data[(lastLF + 1)...])
-                data.removeSubrange((lastLF + 1)...)
-            } else if !final {
-                carry = data
-                continue
-            }
-            searchBuffer(data, url: url, lineBase: &lineBase, matcher: matcher, cancel: cancel, into: &hits)
-            if final || hits.count >= options.maxHits { break }
-        }
-        return hits
-    }
-
-    private func searchBuffer(_ data: [UInt8], url: URL, lineBase: inout Int, matcher: Matcher, cancel: CancelToken, into hits: inout [GrepHit]) {
-        data.withUnsafeBufferPointer { p in
-            guard let base = p.baseAddress, p.count > 0 else { return }
-            var countedTo = 0
-            var line = lineBase
-            var lastLineStart = -1
-            matcher.forEachMatch(base, length: p.count, in: 0..<p.count, shouldStop: { cancel.isCancelled }) { m in
-                let r = m.range
-                if r.lowerBound >= p.count { return false }
-                line += TextScan.countByte(10, base + countedTo, r.lowerBound - countedTo)
-                countedTo = r.lowerBound
-                var ls = r.lowerBound
-                while ls > 0 && base[ls - 1] != 10 { ls -= 1 }
-                var le = r.lowerBound
-                while le < p.count && base[le] != 10 { le += 1 }
-                let textEnd = min(le, ls + 2000)
-                var textBytes = Array(UnsafeBufferPointer(start: base + ls, count: textEnd - ls))
-                if textBytes.last == 13 { textBytes.removeLast() }
-                let prefixU16 = String(decoding: UnsafeBufferPointer(start: base + ls, count: r.lowerBound - ls), as: UTF8.self).utf16.count
-                let matchU16 = String(decoding: UnsafeBufferPointer(start: base + r.lowerBound, count: min(r.upperBound, textEnd) - r.lowerBound), as: UTF8.self).utf16.count
-                let mr = prefixU16..<(prefixU16 + max(matchU16, 0))
-                if ls == lastLineStart, !hits.isEmpty {
-                    hits[hits.count - 1].matches.append(mr)
-                } else {
-                    hits.append(GrepHit(url: url, line: line, column: prefixU16 + 1,
-                                        text: String(decoding: textBytes, as: UTF8.self), matches: [mr]))
-                    lastLineStart = ls
-                }
-                return hits.count < options.maxHits
-            }
-            lineBase = line + TextScan.countByte(10, base + countedTo, p.count - countedTo)
-        }
     }
 }

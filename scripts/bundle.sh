@@ -1,11 +1,13 @@
 #!/bin/bash
-# Builds LightWrite.app with SwiftPM only (no Xcode required).
+# Builds LightWrite.app with SwiftPM and cargo (no Xcode required).
 # Usage: scripts/bundle.sh [release|debug]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${1:-release}"
 
+# The Rust core first: the app links its static library, and SwiftPM does not build it.
+"$ROOT/scripts/build-core.sh"
 swift build --package-path "$ROOT" -c "$CONFIG" --product LightWrite
 BIN_DIR="$(swift build --package-path "$ROOT" -c "$CONFIG" --show-bin-path)"
 
@@ -15,6 +17,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/LightWrite" "$APP/Contents/MacOS/LightWrite"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/editor/data/themes.json" "$APP/Contents/Resources/themes.json"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 codesign --force --sign - "$APP"
