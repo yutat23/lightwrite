@@ -178,6 +178,11 @@ pub fn apply_theme(hwnd: HWND) {
     };
     let colors = settings::active_colors();
     settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
+    crate::darkmode::apply_control(view, crate::darkmode::Part::Scrolling);
+    // The menu bar is drawn by `darkmode::menubar_proc`: repaint it with the new colors.
+    unsafe {
+        let _ = DrawMenuBar(hwnd);
+    }
     view::set_colors(view, colors);
     findbar::apply_theme(fb);
     statusbar::set_colors(sb, colors);
@@ -322,6 +327,9 @@ fn command(hwnd: HWND, cmd: Command) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(r) = crate::darkmode::menubar_proc(hwnd, msg, wparam, lparam) {
+            return r;
+        }
         match msg {
             WM_SIZE => {
                 layout_children(hwnd);
@@ -397,7 +405,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                if settings::refresh_system_dark() {
+                let contrast = crate::darkmode::refresh_high_contrast();
+                if settings::refresh_system_dark() | contrast {
                     app::refresh_theme_all_frames();
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

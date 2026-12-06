@@ -17,6 +17,8 @@ mod clipboard;
 #[cfg(windows)]
 mod commands;
 #[cfg(windows)]
+mod darkmode;
+#[cfg(windows)]
 mod decor;
 #[cfg(windows)]
 mod dnd;

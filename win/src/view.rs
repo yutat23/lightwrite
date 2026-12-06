@@ -202,6 +202,7 @@ fn create_inner(
         )?;
         let view = View::new(hwnd, doc_id, initial)?;
         set_state(hwnd, view);
+        crate::darkmode::apply_control(hwnd, crate::darkmode::Part::Scrolling);
         crate::dnd::register(hwnd);
         finish(hwnd);
         Ok(hwnd)

@@ -52,7 +52,7 @@ use crate::edit::beep;
 use crate::settings::{self, ThemeColors};
 use crate::util::{color, log, rect, set_state, take_state, wide, with_state};
 use crate::view::{utf8_len, View};
-use crate::{frame, ime, view};
+use crate::{darkmode, frame, ime, view};
 
 const BAR_CLASS: PCWSTR = w!("LightWriteFindBar");
 const GOTO_CLASS: PCWSTR = w!("LightWriteGoTo");
@@ -89,7 +89,7 @@ const ID_GOTO_CANCEL: u16 = IDCANCEL.0 as u16;
 
 // Layout dimensions in DIPs.
 const GOTO_CLIENT_W_DIP: i32 = 344;
-const GOTO_CLIENT_H_DIP: i32 = 120;
+const GOTO_CLIENT_H_DIP: i32 = 128;
 
 // Static control styles (WinUser.h).
 const SS_LEFT_STYLE: u32 = 0x0000;
@@ -609,6 +609,31 @@ impl FindControls {
     fn toggle_font_targets(&self) -> [HWND; 3] {
         [self.case_btn, self.word_btn, self.regex_btn]
     }
+
+    /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 12] {
+        use darkmode::Part::{Button, Edit};
+        [
+            (self.mode, Button),
+            (self.find_edit, Edit),
+            (self.replace_edit, Edit),
+            (self.case_btn, Button),
+            (self.word_btn, Button),
+            (self.regex_btn, Button),
+            (self.prev_btn, Button),
+            (self.next_btn, Button),
+            (self.close_btn, Button),
+            (self.replace_btn, Button),
+            (self.replace_all_btn, Button),
+            (self.in_selection, Button),
+        ]
+    }
+}
+
+fn apply_control_themes(c: &FindControls) {
+    for (h, part) in c.themed_parts() {
+        darkmode::apply_control(h, part);
+    }
 }
 
 struct FindAllMsg {
@@ -837,6 +862,7 @@ pub fn create(parent_frame: HWND, view_hwnd: HWND) -> Result<HWND> {
         set_cue_banner(controls.find_edit, "検索");
         set_cue_banner(controls.replace_edit, "置換後の文字列（正規表現では $1, \\n など）");
         layout_bar_children(hwnd);
+        apply_control_themes(&controls);
         Ok(hwnd)
     }
 }
@@ -1101,6 +1127,7 @@ pub fn apply_theme(fb: HWND) {
         s.controls
     });
     if let Some(c) = updated {
+        apply_control_themes(&c);
         unsafe {
             let _ = InvalidateRect(Some(fb), None, true);
             for h in c.ui_font_targets() {
@@ -2761,7 +2788,8 @@ fn create_goto_dialog(
         ));
         let font_handle = font.handle();
 
-        let prompt_text = go_to_line_prompt(line_count);
+        // Two sentences on two lines, so the narrow dialog does not break a word.
+        let prompt_text = go_to_line_prompt(line_count).replacen("。「", "。\n「", 1);
         let prompt = guard.push_child(create_ctrl(
             hwnd,
             instance.into(),
@@ -2821,6 +2849,9 @@ fn create_goto_dialog(
         }
         set_cue_banner(edit, &cur_line.to_string());
         layout_goto_children(hwnd);
+        darkmode::apply_control(edit, darkmode::Part::Edit);
+        darkmode::apply_control(ok_btn, darkmode::Part::Button);
+        darkmode::apply_control(cancel_btn, darkmode::Part::Button);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(edit));
         Ok(hwnd)
@@ -2842,7 +2873,7 @@ fn layout_goto_children(dlg: HWND) {
     let s = |dip: i32| scale_px(dip, dpi);
     let pad = s(12);
     let gap = s(8);
-    let prompt_h = s(32);
+    let prompt_h = s(40);
     let edit_h = s(24);
     let btn_w = s(78);
     let btn_h = s(26);
@@ -2911,6 +2942,9 @@ fn apply_theme_goto(colors: ThemeColors) {
     });
     if let Some((p, e, ok, cancel, is_dark)) = updated {
         settings::apply_titlebar_dark_mode(dlg, is_dark);
+        darkmode::apply_control(e, darkmode::Part::Edit);
+        darkmode::apply_control(ok, darkmode::Part::Button);
+        darkmode::apply_control(cancel, darkmode::Part::Button);
         unsafe {
             let _ = InvalidateRect(Some(dlg), None, true);
             for h in [p, e, ok, cancel] {
@@ -3052,6 +3086,13 @@ fn is_findbar_class(hwnd: HWND) -> bool {
 extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NOTIFY if (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                // The check box text in dark mode (themes ignore `WM_CTLCOLORBTN`'s text color).
+                match darkmode::custom_draw_button(lparam.0 as *const NMCUSTOMDRAW) {
+                    Some(r) => r,
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
             WM_SIZE => {
                 layout_bar_children(hwnd);
                 LRESULT(0)

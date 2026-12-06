@@ -443,8 +443,12 @@ fn query_system_dark_mode() -> bool {
     }
 }
 
-/// Sets the Win32 title bar dark mode attribute (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+/// Sets the Win32 title bar dark mode attribute (`DWMWA_USE_IMMERSIVE_DARK_MODE`), and lets the
+/// window's own scroll bars and menus follow the app's appearance (`darkmode`). In high contrast the
+/// title bar stays as the system draws it.
 pub fn apply_titlebar_dark_mode(hwnd: HWND, dark: bool) {
+    crate::darkmode::apply_window(hwnd);
+    let dark = dark && !crate::darkmode::high_contrast();
     let val: BOOL = BOOL::from(dark);
     unsafe {
         let res = DwmSetWindowAttribute(

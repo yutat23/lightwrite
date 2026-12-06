@@ -102,6 +102,7 @@ pub fn frame_by_doc_id(doc_id: u64) -> Option<HWND> {
 
 /// Settings changed: every window takes them (layout, colors, fonts).
 pub fn settings_changed() {
+    apply_app_appearance();
     for hwnd in open_frames() {
         frame::apply_settings(hwnd);
     }
@@ -109,7 +110,15 @@ pub fn settings_changed() {
     prefs::on_settings_changed();
 }
 
+/// Makes the standard parts (menus, scroll bars, controls) follow the editor theme's appearance.
+pub fn apply_app_appearance() {
+    let colors = settings::active_colors();
+    crate::darkmode::set_chrome_colors(&colors);
+    crate::darkmode::set_app_dark(colors.is_dark);
+}
+
 pub fn refresh_theme_all_frames() {
+    apply_app_appearance();
     for hwnd in open_frames() {
         frame::apply_theme(hwnd);
     }
@@ -157,6 +166,7 @@ fn start() -> Result<i32> {
             std::env::set_var("APPDATA", &dir);
         }
         settings::init();
+        apply_app_appearance();
         file::init_recent();
 
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
