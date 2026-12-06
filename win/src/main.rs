@@ -23,6 +23,8 @@ mod darkmode;
 #[cfg(windows)]
 mod decor;
 #[cfg(windows)]
+mod dialog;
+#[cfg(windows)]
 mod dnd;
 #[cfg(windows)]
 mod edit;

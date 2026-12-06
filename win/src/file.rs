@@ -32,6 +32,7 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::dialog;
 use crate::util::{env_flag, log, wide};
 use crate::view::LoadMatch;
 use crate::{app, frame, settings, view};
@@ -1059,8 +1060,8 @@ fn save_interactive(
     let bad = DocumentState::unencodable_count(&table, options.encoding);
     if bad > 0 {
         let warn = unencodable_warning_message(options.encoding, bad);
-        let msg = format!("{warn}\n変換できない文字を '?' に置き換えて保存しますか？");
-        if !confirm_yes_no(frame_hwnd, &msg) || !unchanged() {
+        let question = "変換できない文字を '?' に置き換えて保存しますか？";
+        if !dialog::confirm(frame_hwnd, question, &warn, "置き換えて保存(&S)") || !unchanged() {
             return false;
         }
         options.allow_lossy = true;
@@ -1112,8 +1113,8 @@ pub fn revert(frame_hwnd: HWND) {
     let Some((path, disk_enc)) = view::revert_target(view_hwnd) else { return };
     let (name, dirty) = view::title_info(view_hwnd).unwrap_or_else(|| ("名称未設定".into(), false));
     if dirty {
-        let msg = format!("「{name}」への変更を破棄して、最後に保存した状態に戻しますか？");
-        if !confirm_yes_no(frame_hwnd, &msg) {
+        let question = format!("「{name}」を最後に保存した状態に戻しますか？");
+        if !dialog::confirm(frame_hwnd, &question, "保存されていない変更は失われます。", "元に戻す(&R)") {
             return;
         }
     }
@@ -1130,11 +1131,8 @@ pub fn reopen_with_encoding(frame_hwnd: HWND, encoding: TextEncoding) {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else { return };
     let Some(path) = view::path_of(view_hwnd) else { return };
     if view::is_dirty(view_hwnd) {
-        let msg = format!(
-            "{}\n保存されていない変更は失われます。",
-            reopen_dirty_warning_message(encoding)
-        );
-        if !confirm_yes_no(frame_hwnd, &msg) {
+        let question = reopen_dirty_warning_message(encoding);
+        if !dialog::confirm(frame_hwnd, &question, "保存されていない変更は失われます。", "開き直す(&R)") {
             return;
         }
     }
@@ -1195,19 +1193,19 @@ pub fn confirm_close(frame_hwnd: HWND) -> bool {
     if !dirty {
         return true;
     }
-    let text = wide(&format!("「{name}」への変更を保存しますか？"));
-    let caption = wide("LightWrite");
-    let res = unsafe {
-        MessageBoxW(
-            Some(frame_hwnd),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            MB_YESNOCANCEL | MB_ICONWARNING,
-        )
-    };
+    const SAVE: i32 = 100;
+    const DISCARD: i32 = 101;
+    let res = dialog::ask(
+        frame_hwnd,
+        &format!("「{name}」への変更を保存しますか？"),
+        "",
+        &[(SAVE, "保存(&S)"), (DISCARD, "保存しない(&N)")],
+        SAVE,
+        dialog::Icon::None,
+    );
     match res {
-        IDYES => save(frame_hwnd),
-        IDNO => true,
+        SAVE => save(frame_hwnd),
+        DISCARD => true,
         _ => false,
     }
 }
@@ -1520,23 +1518,11 @@ pub fn process_queued_open_requests() {
 
 // MARK: Helpers
 
+/// Shows an error: its first line as the heading, the rest (the system's reason) under it.
 fn show_error(owner: HWND, message: &str) {
-    let text = wide(message);
-    let caption = wide("LightWrite");
-    unsafe {
-        MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_OK | MB_ICONERROR);
-    }
-}
-
-fn confirm_yes_no(owner: HWND, message: &str) -> bool {
-    let text = wide(message);
-    let caption = wide("LightWrite");
-    unsafe {
-        MessageBoxW(
-            Some(owner),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        ) == IDYES
-    }
+    let (heading, details) = match message.split_once('\n') {
+        Some((h, d)) => (h.trim_end_matches([':', '：']), d),
+        None => (message, ""),
+    };
+    dialog::error(owner, heading, details);
 }

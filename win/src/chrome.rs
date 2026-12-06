@@ -359,6 +359,18 @@ pub enum Look<'a> {
     Toggle(&'a str),
     /// A push button with its window text as the label.
     Push,
+    /// The window's main push button (Search): filled with the accent color.
+    Primary,
+}
+
+/// Black or white, whichever reads better on `c`.
+fn ink_on(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if lum > 0.55 {
+        crate::util::color(0x1B1B1B)
+    } else {
+        crate::util::color(0xFFFFFF)
+    }
 }
 
 /// Draws a button from its parent's `NM_CUSTOMDRAW`, keeping the control's own state (hot,
@@ -367,6 +379,14 @@ pub enum Look<'a> {
 /// # Safety
 /// `nmcd` must be the `NMCUSTOMDRAW` of an `NM_CUSTOMDRAW` notification from a button.
 pub unsafe fn draw_button(nmcd: *const NMCUSTOMDRAW, look: Look, palette: &Palette, dpi: u32) -> LRESULT {
+    draw_button_sized(nmcd, look, palette, dpi, 12.0)
+}
+
+/// [`draw_button`] with the label at `text_dip` (the size of the window's other text).
+///
+/// # Safety
+/// As [`draw_button`].
+pub unsafe fn draw_button_sized(nmcd: *const NMCUSTOMDRAW, look: Look, palette: &Palette, dpi: u32, text_dip: f32) -> LRESULT {
     let cd = &*nmcd;
     if cd.dwDrawStage != CDDS_PREPAINT {
         return LRESULT(CDRF_DODEFAULT as isize);
@@ -379,7 +399,7 @@ pub unsafe fn draw_button(nmcd: *const NMCUSTOMDRAW, look: Look, palette: &Palet
     let focus = cd.uItemState.contains(CDIS_FOCUS) && ui_state & UISF_HIDEFOCUS == 0;
     let checked = SendMessageW(hwnd, BM_GETCHECK, None, None).0 as u32 == BST_CHECKED.0;
     let label = match look {
-        Look::Push => window_text(hwnd),
+        Look::Push | Look::Primary => window_text(hwnd),
         _ => String::new(),
     };
     let rc = cd.rc;
@@ -421,10 +441,37 @@ pub unsafe fn draw_button(nmcd: *const NMCUSTOMDRAW, look: Look, palette: &Palet
                 };
                 c.fill_round(full, radius, fill);
                 c.stroke_round(full, radius, c.px(1.0), palette.border);
-                c.text(full, &label, Font::Ui, 12.0, if disabled { palette.muted } else { ink });
+                c.text(full, &label, Font::Ui, text_dip, if disabled { palette.muted } else { ink });
+            }
+            Look::Primary if disabled => {
+                c.fill_round(full, radius, palette.field);
+                c.stroke_round(full, radius, c.px(1.0), palette.border);
+                c.text(full, &label, Font::Ui, text_dip, palette.muted);
+            }
+            Look::Primary => {
+                let (fill, ink) = if palette.high_contrast {
+                    (palette.accent, palette.hot_fg)
+                } else {
+                    let fill = if pressed {
+                        mix(palette.accent, palette.bg, 0.25)
+                    } else if hot {
+                        mix(palette.accent, palette.fg, 0.12)
+                    } else {
+                        palette.accent
+                    };
+                    (fill, ink_on(fill))
+                };
+                c.fill_round(full, radius, fill);
+                c.text(full, &label, Font::Ui, text_dip, ink);
+                if focus {
+                    // The accent ring would vanish on the accent fill: a ring in the label's color inside.
+                    let inset = c.px(2.5);
+                    let inner = rect_f(inset, inset, w - inset, h - inset);
+                    c.stroke_round(inner, radius - c.px(1.0), c.px(1.0), ink);
+                }
             }
         }
-        if focus {
+        if focus && !matches!(look, Look::Primary) {
             c.stroke_round(full, radius, c.px(2.0), palette.accent);
         }
     });

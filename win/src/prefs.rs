@@ -2243,7 +2243,53 @@ fn open_folder_in_explorer(dir: &std::path::Path) {
 
 // MARK: Window procedures
 
+/// Draws one page of the navigation list as Windows 11's Settings does: the selected page on a
+/// rounded background with a short accent bar, the keyboard focus as a rounded outline (only when
+/// keyboard cues are shown). Without Direct2D it is drawn with GDI.
 unsafe fn draw_nav_item(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
+    if dis.itemID == u32::MAX {
+        return;
+    }
+    let Some(dpi) = with_state(hwnd, |s: &mut PrefsWindow| s.dpi) else { return };
+    let Some(title) = TAB_TITLES.get(dis.itemID as usize) else { return };
+    let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let focus = (dis.itemState.0 & ODS_FOCUS.0) != 0
+        && (dis.itemState.0 & ODS_NOFOCUSRECT.0) == 0
+        && GetFocus() == dis.hwndItem;
+    let p = crate::chrome::Palette::from_theme(&settings::active_colors());
+    let rc = dis.rcItem;
+    let painted = crate::chrome::paint(dis.hDC, &rc, dpi, |c| {
+        use crate::chrome::{rect_f, Font};
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        c.fill(rect_f(0.0, 0.0, w, h), p.bg);
+        let pill = rect_f(c.px(6.0), c.px(2.0), w - c.px(6.0), h - c.px(2.0));
+        let radius = c.px(4.0);
+        let mut ink = p.fg;
+        if selected {
+            c.fill_round(pill, radius, if p.high_contrast { p.accent } else { p.hover });
+            let bar_h = c.px(16.0).min(pill.bottom - pill.top);
+            let top = (h - bar_h) / 2.0;
+            let bar = rect_f(pill.left, top, pill.left + c.px(3.0), top + bar_h);
+            c.fill_round(bar, c.px(1.5), if p.high_contrast { p.hot_fg } else { p.accent });
+            ink = p.hot_fg;
+        }
+        if focus {
+            c.stroke_round(pill, radius, c.px(2.0), if p.high_contrast { p.fg } else { p.accent });
+        }
+        c.text_leading(rect_f(c.px(18.0), 0.0, w - c.px(8.0), h), title, Font::Ui, 13.0, ink);
+    });
+    match painted {
+        crate::chrome::Painted::Yes => {}
+        crate::chrome::Painted::No => draw_nav_item_gdi(hwnd, dis),
+        crate::chrome::Painted::Retry => {
+            draw_nav_item_gdi(hwnd, dis);
+            let _ = InvalidateRect(Some(dis.hwndItem), None, false);
+        }
+    }
+}
+
+unsafe fn draw_nav_item_gdi(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
     if dis.itemID == u32::MAX {
         return;
     }

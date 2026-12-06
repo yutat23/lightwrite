@@ -306,12 +306,12 @@ fn apply_control_themes(c: &Controls) {
     }
 }
 
-/// Replaces the ListView's sunken `WS_EX_CLIENTEDGE` (which stays bright in dark mode) with a flat
-/// 1px themed frame drawn by the parent window.
-fn update_list_border(list: HWND, dark: bool) {
+/// Keeps the ListView flat: its frame is drawn by the parent window (rounded, like the fields), in
+/// light and dark alike.
+fn update_list_border(list: HWND, _dark: bool) {
     unsafe {
         let ex = GetWindowLongW(list, GWL_EXSTYLE) as u32;
-        let next = if dark { ex & !WS_EX_CLIENTEDGE.0 } else { ex | WS_EX_CLIENTEDGE.0 };
+        let next = ex & !WS_EX_CLIENTEDGE.0;
         if next != ex {
             SetWindowLongW(list, GWL_EXSTYLE, next as i32);
             let _ = SetWindowPos(
@@ -484,6 +484,8 @@ struct GrepWindow {
     fonts: GrepFonts,
     brushes: ThemeBrushes,
     list_border_rect: RECT,
+    /// The frames drawn around the search, folder, file and exclude fields (the EDITs sit inside).
+    field_rects: [RECT; 4],
     results: GrepResults,
     active_search_id: u64,
     searching: bool,
@@ -767,6 +769,7 @@ fn create_grep_window() -> Result<HWND> {
                 fonts,
                 brushes,
                 list_border_rect: RECT::default(),
+                field_rects: [RECT::default(); 4],
                 results: GrepResults::new(),
                 active_search_id: 0,
                 searching: false,
@@ -832,14 +835,15 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
     let def_btn_style = WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP;
 
     let lbl_pattern = mk(w!("STATIC"), "検索:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
-    let pattern = mk(w!("EDIT"), "", edit_style, WS_EX_CLIENTEDGE, ID_PATTERN)?;
+    // The fields' frames are drawn by the window (`paint`), Windows 11 style: no client edges.
+    let pattern = mk(w!("EDIT"), "", edit_style, WINDOW_EX_STYLE::default(), ID_PATTERN)?;
     let lbl_folder = mk(w!("STATIC"), "フォルダー:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
-    let folder = mk(w!("EDIT"), "", edit_style, WS_EX_CLIENTEDGE, ID_FOLDER)?;
+    let folder = mk(w!("EDIT"), "", edit_style, WINDOW_EX_STYLE::default(), ID_FOLDER)?;
     let browse = mk(w!("BUTTON"), "参照...", btn_style, WINDOW_EX_STYLE::default(), ID_BROWSE)?;
     let lbl_files = mk(w!("STATIC"), "ファイル:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
-    let files = mk(w!("EDIT"), "*", edit_style, WS_EX_CLIENTEDGE, ID_FILES)?;
+    let files = mk(w!("EDIT"), "*", edit_style, WINDOW_EX_STYLE::default(), ID_FILES)?;
     let lbl_exclude = mk(w!("STATIC"), "除外:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
-    let exclude = mk(w!("EDIT"), "", edit_style, WS_EX_CLIENTEDGE, ID_EXCLUDE)?;
+    let exclude = mk(w!("EDIT"), "", edit_style, WINDOW_EX_STYLE::default(), ID_EXCLUDE)?;
 
     let regex = mk(w!("BUTTON"), "正規表現", check_style, WINDOW_EX_STYLE::default(), ID_REGEX)?;
     let case_sensitive = mk(
@@ -890,7 +894,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
             | LVS_SHOWSELALWAYS
             | LVS_NOCOLUMNHEADER,
     ) | WS_TABSTOP;
-    let list = mk(WC_LISTVIEWW, "", list_style, WS_EX_CLIENTEDGE, ID_LIST)?;
+    let list = mk(WC_LISTVIEWW, "", list_style, WINDOW_EX_STYLE::default(), ID_LIST)?;
 
     Ok(Controls {
         lbl_pattern,
@@ -985,8 +989,55 @@ fn apply_fonts_to_children(c: Controls, font: HFONT) {
     }
 }
 
+/// The EDIT inside a field frame: inset from its sides, as tall as a line of text, centered.
+fn edit_in_field(field: RECT, text_h: i32, dpi: u32) -> RECT {
+    let inset = scale_px(8, dpi);
+    let h = (text_h + 2).min(field.bottom - field.top - 2).max(1);
+    let top = field.top + (field.bottom - field.top - h) / 2;
+    RECT { left: field.left + inset, top, right: (field.right - inset).max(field.left + inset + 1), bottom: top + h }
+}
+
+/// The width of a check box with `hwnd`'s text in `font`: the box, the gap and the text.
+fn check_width(hwnd: HWND, font: HFONT, dpi: u32) -> i32 {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let n = GetWindowTextW(hwnd, &mut buf) as usize;
+        let hdc = GetDC(Some(hwnd));
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &buf[..n], &mut size);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+        size.cx + scale_px(28, dpi)
+    }
+}
+
+fn text_height(hwnd: HWND, font: HFONT) -> i32 {
+    unsafe {
+        let hdc = GetDC(Some(hwnd));
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(hdc, &mut tm);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+        tm.tmHeight
+    }
+}
+
+/// Places the controls:
+///
+/// ```text
+///   検索:      [                                        ]
+///   フォルダー: [                              ] [参照...]
+///   ファイル:   [                                        ]
+///   除外:      [                                        ]
+///   □ 正規表現  □ 大文字と…  □ 単語単位  □ サブフォルダー…  □ 隠し…   (wraps when narrow)
+///   [文字コード ▾]  status…                          [中止] [検索]
+///   ╭ results ──────────────────────────────────────────╮
+/// ```
 fn layout_children(hwnd: HWND) {
-    let Some((c, dpi)) = with_state(hwnd, |s: &mut GrepWindow| (s.controls, s.dpi)) else {
+    let Some((c, dpi, font)) = with_state(hwnd, |s: &mut GrepWindow| (s.controls, s.dpi, s.fonts.ui)) else {
         return;
     };
     unsafe {
@@ -996,89 +1047,82 @@ fn layout_children(hwnd: HWND) {
         let h = (rc.bottom - rc.top).max(0);
 
         let px = |dip: i32| scale_px(dip, dpi);
-        let pad = px(12);
-        let gap = px(6);
-        let label_w = px(72);
-        let row_h = px(24);
-        let btn_w = px(82);
-        let btn_h = px(26);
+        let pad = px(16);
+        let gap = px(8);
+        let label_w = px(76);
+        let row_h = px(30);
+        let btn_w = px(88);
         let edit_x = pad + label_w + gap;
         let full_edit_w = (w - edit_x - pad).max(px(120));
+        let text_h = text_height(hwnd, font);
 
         let mut y = pad;
-
-        // Row 1: Pattern
-        let _ = MoveWindow(c.lbl_pattern, pad, y, label_w, row_h, true);
-        let _ = MoveWindow(c.pattern, edit_x, y, full_edit_w, row_h, true);
-        y += row_h + gap;
-
-        // Row 2: Folder + Browse
-        let folder_w = (full_edit_w - btn_w - gap).max(px(80));
-        let _ = MoveWindow(c.lbl_folder, pad, y, label_w, row_h, true);
-        let _ = MoveWindow(c.folder, edit_x, y, folder_w, row_h, true);
-        let _ = MoveWindow(c.browse, edit_x + folder_w + gap, y - px(1), btn_w, btn_h, true);
-        y += row_h + gap;
-
-        // Row 3: File patterns
-        let _ = MoveWindow(c.lbl_files, pad, y, label_w, row_h, true);
-        let _ = MoveWindow(c.files, edit_x, y, full_edit_w, row_h, true);
-        y += row_h + gap;
-
-        // Row 4: Exclude patterns
-        let _ = MoveWindow(c.lbl_exclude, pad, y, label_w, row_h, true);
-        let _ = MoveWindow(c.exclude, edit_x, y, full_edit_w, row_h, true);
-        y += row_h + px(8);
-
-        // Row 5+: Checkboxes + Encoding combobox (flow-wrapped to fit narrower widths).
-        let check_h = px(22);
-        let right_edge = (w - pad).max(pad + px(160));
-        let items: [(HWND, i32, i32); 6] = [
-            (c.regex, px(84), check_h),
-            (c.case_sensitive, px(152), check_h),
-            (c.whole_word, px(84), check_h),
-            (c.recursive, px(154), check_h),
-            (c.hidden, px(142), check_h),
-            (c.encoding, px(176), px(220)),
+        let mut fields = [RECT::default(); 4];
+        let rows = [
+            (c.lbl_pattern, c.pattern, false),
+            (c.lbl_folder, c.folder, true),
+            (c.lbl_files, c.files, false),
+            (c.lbl_exclude, c.exclude, false),
         ];
+        for (i, (label, edit, with_browse)) in rows.into_iter().enumerate() {
+            let field_w = if with_browse { (full_edit_w - btn_w - gap).max(px(80)) } else { full_edit_w };
+            let field = RECT { left: edit_x, top: y, right: edit_x + field_w, bottom: y + row_h };
+            let e = edit_in_field(field, text_h, dpi);
+            let _ = MoveWindow(label, pad, y, label_w, row_h, true);
+            let _ = MoveWindow(edit, e.left, e.top, e.right - e.left, e.bottom - e.top, true);
+            if with_browse {
+                let _ = MoveWindow(c.browse, field.right + gap, y, btn_w, row_h, true);
+            }
+            fields[i] = field;
+            y += row_h + gap;
+        }
+        y += px(4);
+
+        // Options: each check box as wide as its text, wrapped when the window is narrow.
+        let check_h = px(24);
+        let right_edge = (w - pad).max(pad + px(160));
         let mut x = pad;
-        for (ctrl, cw, ch) in items {
+        for ctrl in [c.regex, c.case_sensitive, c.whole_word, c.recursive, c.hidden] {
+            let cw = check_width(ctrl, font, dpi);
             if x > pad && x + cw > right_edge {
                 x = pad;
-                y += px(26);
+                y += check_h + px(4);
             }
-            let _ = MoveWindow(ctrl, x, y, cw, ch, true);
-            x += cw + px(10);
+            let _ = MoveWindow(ctrl, x, y, cw, check_h, true);
+            x += cw + px(20);
         }
-        y += px(28) + gap;
+        y += check_h + px(12);
 
-        // Action row: Status label + Stop + Search
+        // Encoding, the status, and the buttons on one row.
+        let combo_w = px(200);
+        let _ = MoveWindow(c.encoding, pad, y + (row_h - px(26)) / 2, combo_w, px(240), true);
         let search_x = (w - pad - btn_w).max(pad);
         let stop_x = (search_x - gap - btn_w).max(pad);
-        let status_w = (stop_x - gap - pad).max(0);
-        let _ = MoveWindow(c.status, pad, y, status_w, btn_h, true);
-        let _ = MoveWindow(c.stop, stop_x, y, btn_w, btn_h, true);
-        let _ = MoveWindow(c.search, search_x, y, btn_w, btn_h, true);
-        y += btn_h + px(8);
+        let status_x = pad + combo_w + px(12);
+        let status_w = (stop_x - gap - status_x).max(0);
+        let _ = MoveWindow(c.status, status_x, y, status_w, row_h, true);
+        let _ = MoveWindow(c.stop, stop_x, y, btn_w, row_h, true);
+        let _ = MoveWindow(c.search, search_x, y, btn_w, row_h, true);
+        y += row_h + px(12);
 
-        // Result ListView
+        // The results, inside a rounded frame drawn by the window (2px in, clear of its corners).
         let list_h = (h - y - pad).max(px(60));
         let list_w = (w - pad * 2).max(px(120));
         let border_rc = RECT { left: pad, top: y, right: pad + list_w, bottom: y + list_h };
         with_state(hwnd, |s: &mut GrepWindow| {
             s.list_border_rect = border_rc;
+            s.field_rects = fields;
         });
-        if darkmode::active() {
-            let _ = MoveWindow(
-                c.list,
-                border_rc.left + 1,
-                border_rc.top + 1,
-                (list_w - 2).max(1),
-                (list_h - 2).max(1),
-                true,
-            );
-        } else {
-            let _ = MoveWindow(c.list, border_rc.left, border_rc.top, list_w, list_h, true);
-        }
+        let inset = px(2).max(2);
+        let _ = MoveWindow(
+            c.list,
+            border_rc.left + inset,
+            border_rc.top + inset,
+            (list_w - inset * 2).max(1),
+            (list_h - inset * 2).max(1),
+            true,
+        );
+        let _ = InvalidateRect(Some(hwnd), None, false);
 
         let mut list_rc = RECT::default();
         let _ = GetClientRect(c.list, &mut list_rc);
@@ -1089,6 +1133,47 @@ fn layout_children(hwnd: HWND) {
             Some(WPARAM(0)),
             Some(LPARAM(col_w as isize)),
         );
+    }
+}
+
+/// Paints the window's background, the fields' frames (the focused one with the accent line) and
+/// the results' frame. Without Direct2D, plain GDI frames.
+unsafe fn paint(hwnd: HWND, hdc: HDC, update: &RECT) {
+    let Some((bg, border, list_rc, fields, dpi, c)) = with_state(hwnd, |s: &mut GrepWindow| {
+        (s.brushes.window_bg, s.brushes.border, s.list_border_rect, s.field_rects, s.dpi, s.controls)
+    }) else {
+        return;
+    };
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let focus = GetFocus();
+    let edits = [c.pattern, c.folder, c.files, c.exclude];
+    let pal = crate::chrome::Palette::from_theme(&settings::active_colors());
+    let painted = crate::chrome::paint(hdc, &client, dpi, |cv| {
+        use crate::chrome::rect_f;
+        let f = |r: &RECT| rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        cv.fill(f(&client), pal.bg);
+        for (r, e) in fields.iter().zip(edits) {
+            if r.right > r.left {
+                crate::chrome::draw_field(cv, f(r), focus == e, &pal);
+            }
+        }
+        if list_rc.right > list_rc.left {
+            let radius = cv.px(4.0);
+            cv.fill_round(f(&list_rc), radius, pal.field);
+            cv.stroke_round(f(&list_rc), radius, cv.px(1.0), pal.border);
+        }
+    });
+    if painted != crate::chrome::Painted::Yes {
+        let _ = FillRect(hdc, update, bg);
+        for r in fields.iter().chain(std::iter::once(&list_rc)) {
+            if r.right > r.left {
+                let _ = FrameRect(hdc, r, border);
+            }
+        }
+        if painted == crate::chrome::Painted::Retry {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -1287,6 +1372,9 @@ pub fn start_search(hwnd: HWND) -> bool {
     set_list_item_count(c.list, 0, false);
     set_edit_text(c.status, "検索中…");
     unsafe {
+        let _ = InvalidateRect(Some(c.list), None, true);
+    }
+    unsafe {
         let _ = EnableWindow(c.stop, true);
         SetTimer(Some(hwnd), TIMER_DRAIN, DRAIN_INTERVAL_MS, None);
     }
@@ -1479,6 +1567,8 @@ pub fn drain_events(hwnd: HWND) {
     if out.finished {
         unsafe {
             let _ = EnableWindow(out.stop_btn, false);
+            // The empty list's text changes with the outcome.
+            let _ = InvalidateRect(Some(out.list), None, true);
         }
     }
     // A backlog waits for the timer, so input and painting get their turn in between.
@@ -1613,6 +1703,16 @@ fn bring_frame_to_front(frame_hwnd: HWND) {
 
 // MARK: ListView notifications (`LVN_GETDISPINFOW`, `NM_CUSTOMDRAW`, clicks)
 
+/// The text shown in the results list while it is empty.
+fn empty_text(searching: bool, last: Option<&GrepSummary>) -> &'static str {
+    match (searching, last) {
+        (true, _) => "検索しています…",
+        (false, Some(s)) if s.cancelled => "中止しました。",
+        (false, Some(_)) => "見つかりませんでした。",
+        (false, None) => "検索する文字列とフォルダーを入れて、Enter で検索します。",
+    }
+}
+
 unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     let ptr = lparam.0 as *const NMHDR;
     if ptr.is_null() {
@@ -1621,12 +1721,35 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     let hdr = unsafe { &*ptr };
     if hdr.idFrom != ID_LIST as usize {
         if hdr.code == NM_CUSTOMDRAW {
+            let look = match hdr.idFrom as u16 {
+                ID_SEARCH => Some(crate::chrome::Look::Primary),
+                ID_STOP | ID_BROWSE => Some(crate::chrome::Look::Push),
+                _ => None,
+            };
+            if let Some(look) = look {
+                let dpi = with_state(hwnd, |s: &mut GrepWindow| s.dpi).unwrap_or(96);
+                let pal = crate::chrome::Palette::from_theme(&settings::active_colors());
+                return Some(unsafe {
+                    crate::chrome::draw_button_sized(lparam.0 as *const NMCUSTOMDRAW, look, &pal, dpi, 13.0)
+                });
+            }
             // Check box text in dark mode (themes ignore `WM_CTLCOLORBTN`'s text color).
             return unsafe { darkmode::custom_draw_button(lparam.0 as *const NMCUSTOMDRAW) };
         }
         return None;
     }
     match hdr.code {
+        LVN_GETEMPTYMARKUP => {
+            // What the empty list says: how to start, that a search runs, or that it found nothing.
+            let text = with_state(hwnd, |s: &mut GrepWindow| empty_text(s.searching, s.last_summary.as_ref()))
+                .unwrap_or_default();
+            let markup = unsafe { &mut *(lparam.0 as *mut NMLVEMPTYMARKUP) };
+            markup.dwFlags = EMF_CENTERED;
+            let units: Vec<u16> = text.encode_utf16().take(markup.szMarkup.len() - 1).collect();
+            markup.szMarkup[..units.len()].copy_from_slice(&units);
+            markup.szMarkup[units.len()] = 0;
+            Some(LRESULT(1))
+        }
         LVN_GETDISPINFOW => {
             let disp = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
             if (disp.item.mask.0 & LVIF_TEXT.0) != 0 && disp.item.iItem >= 0 && disp.item.cchTextMax > 0
@@ -1923,45 +2046,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 layout_children(hwnd);
                 LRESULT(0)
             }
-            WM_ERASEBKGND => {
-                if darkmode::high_contrast() {
-                    return DefWindowProcW(hwnd, msg, wparam, lparam);
-                }
-                let info = with_state(hwnd, |s: &mut GrepWindow| {
-                    (s.brushes.window_bg, s.brushes.border, s.list_border_rect)
-                });
-                if let Some((b, border, border_rc)) = info {
-                    let hdc = HDC(wparam.0 as *mut c_void);
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let _ = FillRect(hdc, &rc, b);
-                    if darkmode::active()
-                        && border_rc.right > border_rc.left
-                        && border_rc.bottom > border_rc.top
-                    {
-                        let _ = FrameRect(hdc, &border_rc, border);
-                    }
-                    return LRESULT(1);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
-                if darkmode::high_contrast() {
-                    return DefWindowProcW(hwnd, msg, wparam, lparam);
-                }
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if let Some((b, border, border_rc)) = with_state(hwnd, |s: &mut GrepWindow| {
-                    (s.brushes.window_bg, s.brushes.border, s.list_border_rect)
-                }) {
-                    let _ = FillRect(hdc, &ps.rcPaint, b);
-                    if darkmode::active()
-                        && border_rc.right > border_rc.left
-                        && border_rc.bottom > border_rc.top
-                    {
-                        let _ = FrameRect(hdc, &border_rc, border);
-                    }
-                }
+                paint(hwnd, hdc, &ps.rcPaint);
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
@@ -2000,6 +2089,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as u16;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if matches!(id, ID_PATTERN | ID_FOLDER | ID_FILES | ID_EXCLUDE)
+                    && (code == EN_SETFOCUS || code == EN_KILLFOCUS)
+                {
+                    // The focused field's frame has the accent line.
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 if code == BN_CLICKED || code == 0 {
                     match id {
                         ID_SEARCH => {
@@ -2225,6 +2321,75 @@ pub enum TestResultRow {
 
 pub fn set_prefs_path_override(path: Option<PathBuf>) {
     PREFS_PATH_OVERRIDE.with(|p| *p.borrow_mut() = path);
+}
+
+/// What is wrong with the window's layout (for the self-test): a sunken edge on a field or the
+/// list, a field's EDIT outside its frame, options overlapping or past the right edge, the
+/// encoding, status and buttons overlapping.
+pub fn layout_problems(hwnd: HWND) -> Vec<String> {
+    let Some((c, fields, list_rc)) = with_state(hwnd, |s: &mut GrepWindow| (s.controls, s.field_rects, s.list_border_rect)) else {
+        return vec!["no state".to_string()];
+    };
+    let mut problems = Vec::new();
+    let rect_of = |h: HWND| unsafe {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+        MapWindowPoints(None, Some(hwnd), &mut pts);
+        RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
+    };
+    let inside = |a: &RECT, b: &RECT| a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom;
+    let overlap = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    let edits = [("pattern", c.pattern), ("folder", c.folder), ("files", c.files), ("exclude", c.exclude)];
+    for ((name, e), field) in edits.iter().zip(&fields) {
+        let ex = unsafe { GetWindowLongW(*e, GWL_EXSTYLE) } as u32;
+        if ex & WS_EX_CLIENTEDGE.0 != 0 {
+            problems.push(format!("{name}: client edge"));
+        }
+        if !inside(&rect_of(*e), field) {
+            problems.push(format!("{name}: EDIT outside its frame"));
+        }
+    }
+    if unsafe { GetWindowLongW(c.list, GWL_EXSTYLE) } as u32 & WS_EX_CLIENTEDGE.0 != 0 {
+        problems.push("list: client edge".to_string());
+    }
+    if !inside(&rect_of(c.list), &list_rc) {
+        problems.push("list: outside its frame".to_string());
+    }
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let options = [c.regex, c.case_sensitive, c.whole_word, c.recursive, c.hidden].map(rect_of);
+    for (i, a) in options.iter().enumerate() {
+        if a.right > client.right {
+            problems.push(format!("option {i}: past the right edge"));
+        }
+        for b in &options[i + 1..] {
+            if overlap(a, b) {
+                problems.push(format!("option {i}: overlaps another"));
+            }
+        }
+    }
+    let row = [("encoding", c.encoding), ("status", c.status), ("stop", c.stop), ("search", c.search)];
+    for (i, (na, a)) in row.iter().enumerate() {
+        for (nb, b) in &row[i + 1..] {
+            // The combo's rectangle includes its drop-down list: compare the closed box only.
+            let mut ra = rect_of(*a);
+            if *na == "encoding" {
+                ra.bottom = ra.top + 1;
+            }
+            if overlap(&ra, &rect_of(*b)) {
+                problems.push(format!("{na} overlaps {nb}"));
+            }
+        }
+    }
+    problems
+}
+
+/// The empty results list's text before any search (for the self-test).
+pub fn empty_hint() -> &'static str {
+    empty_text(false, None)
 }
 
 pub fn get_form_values(hwnd: HWND) -> Option<TestFormValues> {

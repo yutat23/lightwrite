@@ -529,7 +529,9 @@ pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
                 if v.doc.encoding == enc { 0 } else { DocumentState::unencodable_count(v.model.table(), enc) }
             })
             .unwrap_or(0);
-            if bad > 0 && !confirm(frame_hwnd, &format!("{} で表せない文字が {bad} 個あります。\nこのまま保存すると失敗します。文字コードを変更しますか？", enc.display_name())) {
+            let question = format!("文字コードを {} に変更しますか？", enc.display_name());
+            let details = format!("{} で表せない文字が {bad} 個あるため、このまま保存すると失敗します。", enc.display_name());
+            if bad > 0 && !confirm(frame_hwnd, &question, &details) {
                 return;
             }
             if view::is_loading(view_hwnd) {
@@ -554,14 +556,12 @@ pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
     }
 }
 
-fn confirm(owner: HWND, message: &str) -> bool {
+fn confirm(owner: HWND, question: &str, details: &str) -> bool {
     // The self-test answers without a dialog.
     if crate::util::env_flag("LIGHTWRITE_SELFTEST") {
         return true;
     }
-    let text = wide(message);
-    let caption = wide("LightWrite");
-    unsafe { MessageBoxW(Some(owner), PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_OKCANCEL | MB_ICONWARNING) == IDOK }
+    crate::dialog::confirm(owner, question, details, "変更する(&C)")
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

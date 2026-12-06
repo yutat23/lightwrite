@@ -2135,6 +2135,22 @@ fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         c.check("grep form values readable", false);
     }
 
+    // The layout (stage 5d): flat fields inside drawn frames, options as wide as their text.
+    let problems = grep::layout_problems(grep_hwnd);
+    c.check(&format!("grep layout: {problems:?}"), problems.is_empty());
+    c.check("grep empty list says how to start", grep::empty_hint().contains("Enter"));
+    let mut wr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(grep_hwnd, &mut wr);
+        // The narrowest the window goes: the options wrap instead of running off.
+        let _ = SetWindowPos(grep_hwnd, None, 0, 0, 100, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
+    }
+    let problems = grep::layout_problems(grep_hwnd);
+    c.check(&format!("grep narrow layout: {problems:?}"), problems.is_empty());
+    unsafe {
+        let _ = SetWindowPos(grep_hwnd, None, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
+    }
+
     // Second invocation reuses singleton window and ignores multi-line selection.
     view::with_view(view, |v| {
         v.model.set_selections(vec![Selection::new(0, 15)]);
