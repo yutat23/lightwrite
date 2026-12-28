@@ -625,6 +625,14 @@ size_t lw_walk_row(const uint8_t *bytes,
                    struct LWCellStep *out,
                    size_t capacity);
 
+// # Safety
+// Both strings must be live UTF-8. The callback receives borrowed image bytes.
+LWStatus lw_markdown_image(struct LWStr document,
+                           struct LWStr src,
+                           bool clicked,
+                           void *ctx,
+                           LWBytesCallback cb);
+
 size_t lw_markdown_auto_limit(void);
 
 size_t lw_markdown_max_bytes(void);

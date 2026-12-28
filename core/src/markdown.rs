@@ -1,6 +1,7 @@
 //! Display-only Markdown. Source locations use UTF-8 bytes, native text runs use UTF-16.
 //! Keep the parsed document off the UI thread. Native views only lay out one bounded page.
 pub mod edit;
+pub mod image;
 mod parse;
 mod stream;
 
@@ -43,6 +44,8 @@ pub struct Span {
     pub style: u8,
     pub token: u8,
     pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Box<image::Image>>,
 }
 
 #[derive(Serialize, Debug, Default)]

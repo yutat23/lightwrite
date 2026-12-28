@@ -1,5 +1,10 @@
 # 変更履歴 / Changelog
 
+## [v0.3.1](https://github.com/yutat23/lightwrite/releases/tag/v0.3.1) — 2026-12-28
+
+- Markdown の分割・プレビューで、同じフォルダとその配下の PNG、JPEG、GIF を表示します。外部画像はクリックしたものだけ取得します。[画像の使い方](docs/MARKDOWN.md#画像)
+- The split and preview modes now display local PNG, JPEG and GIF images. Remote images load only when clicked.
+
 ## [v0.3.0](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0) — 2026-12-28
 
 LightWrite の初回リリースです。v0.1.0 から v0.2.0 までは開発上の区切りです。

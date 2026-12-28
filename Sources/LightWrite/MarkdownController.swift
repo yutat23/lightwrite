@@ -180,6 +180,7 @@ final class MarkdownController: NSObject {
 
     private func clear() {
         cancelWork()
+        reader?.releaseImages()
         reader?.removeFromSuperview()
         reader = nil
         work = nil
@@ -254,7 +255,8 @@ final class MarkdownController: NSObject {
                 switch result {
                 case .success(let document):
                     let source = self.mode == .split && self.following ? editor.model.selections.last?.head : nil
-                    reader.load(document, source: source)
+                    if forced { reader.images.reset() }
+                    reader.load(document, source: source, file: self.owner?.doc?.fileURL)
                     self.shownGeneration = generation
                     self.slow = elapsed > 0.35
                     reader.sourceButton.isEnabled = true

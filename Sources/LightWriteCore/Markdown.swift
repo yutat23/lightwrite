@@ -6,9 +6,24 @@ public final class MarkdownPreview: @unchecked Sendable {
     public static let autoLimit = lw_markdown_auto_limit()
     public static let maxBytes = lw_markdown_max_bytes()
 
+    public struct Image: Decodable, Sendable {
+        public let src: String
+        public let remote: Bool
+        public let width: Int?
+
+        public func data(document: URL?, clicked: Bool) throws -> Data {
+            try output { ctx, cb in
+                withString(document?.path ?? "") { path in
+                    withString(src) { lw_markdown_image(path, $0, clicked, ctx, cb) }
+                }
+            }
+        }
+    }
+
     public struct Span: Decodable, Sendable {
         public let start, len, style, token: Int
         public let link: String?
+        public let image: Image?
     }
 
     public struct Block: Decodable, Sendable {

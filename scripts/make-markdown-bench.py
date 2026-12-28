@@ -1,5 +1,6 @@
 """Create the same UTF-8 inputs for the native Markdown benchmarks on both platforms."""
 from pathlib import Path
+import shutil
 import sys
 
 
@@ -31,6 +32,23 @@ fn main() { println!("LightWrite"); }
         data = section * ((limit - 128) // len(section))
         (folder / f"markdown-{name}.md").write_bytes(data)
         print(f"{name} {len(data)} bytes")
+
+    if "--images" in sys.argv[2:]:
+        source = Path(__file__).resolve().parents[1] / "docs/screenshots"
+        for name in ("mac.png", "windows.png"):
+            shutil.copyfile(source / name, folder / name)
+        (folder / "images.md").write_bytes("""# LightWrite プレビュー
+
+![Mac](mac.png)
+
+画像の後の本文 [案内](https://example.org)
+
+![Windows](windows.png)
+
+![取得しない外部画像](https://example.invalid/no.png)
+
+![見つからない画像](missing.png)
+""".encode("utf-8"))
 
 
 if __name__ == "__main__":

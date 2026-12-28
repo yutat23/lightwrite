@@ -4,7 +4,9 @@ use super::*;
 use lightwrite_core::markdown::{Kind, Page, BOLD, CODE, ITALIC, STRIKE};
 use std::fmt::Write;
 use windows::Win32::UI::Controls::RichEdit::*;
-use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_LINEINDEX, EM_LINESCROLL, EM_SCROLLCARET};
+use windows::Win32::UI::Controls::{
+    EM_GETFIRSTVISIBLELINE, EM_LINEINDEX, EM_LINESCROLL, EM_SCROLLCARET, EM_SETREADONLY,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 
 // Rich Edit wraps to one page width (twips). On a page with a wide table,
@@ -17,20 +19,21 @@ struct Measure {
 
 impl Measure {
     fn new(hwnd: HWND, table: usize, zoom: usize) -> Self {
-        if table == 0 {
-            return Self::default();
+        let viewport = Self::viewport(hwnd, zoom);
+        Self {
+            table,
+            overflow: table.saturating_sub(viewport),
         }
+    }
+
+    fn viewport(hwnd: HWND, zoom: usize) -> usize {
         let mut r = RECT::default();
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1);
         let scrollbar = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
         unsafe {
             let _ = GetWindowRect(hwnd, &mut r);
         }
-        let viewport = (r.right - r.left - scrollbar - 4).max(1) as usize * 144_000 / (dpi as usize * zoom);
-        Self {
-            table,
-            overflow: table.saturating_sub(viewport),
-        }
+        (r.right - r.left - scrollbar - 4).max(1) as usize * 144_000 / (dpi as usize * zoom)
     }
 
     fn apply(self, hwnd: HWND) {
@@ -57,13 +60,40 @@ pub(super) struct Rendered {
     pub index: usize,
     pub count: usize,
     blocks: Vec<Location>,
-    pub links: Vec<(CHARRANGE, String)>,
+    pub links: Vec<(CHARRANGE, String, bool)>,
+    collapsed: Vec<(usize, usize)>,
+    image_width: usize,
     measure: Measure,
 }
 
 impl Rendered {
     pub fn needs_reflow(&self, hwnd: HWND, zoom: usize) -> bool {
-        Measure::new(hwnd, self.measure.table, zoom).overflow != self.measure.overflow
+        (self.measure.table > 0 && Measure::new(hwnd, self.measure.table, zoom).overflow != self.measure.overflow)
+            || (self.image_width > 0 && self.image_width != Measure::viewport(hwnd, zoom))
+    }
+
+    pub fn original(&self, mut pos: usize) -> usize {
+        for &(start, len) in &self.collapsed {
+            if pos <= start {
+                break;
+            }
+            pos += len - 1;
+        }
+        pos
+    }
+
+    pub fn displayed(&self, original: usize, end: bool) -> usize {
+        let mut pos = original;
+        for &(start, len) in &self.collapsed {
+            if original <= start {
+                break;
+            }
+            if original < start + len {
+                return pos - (original - start) + usize::from(end);
+            }
+            pos -= len - 1;
+        }
+        pos
     }
 
     pub fn at(&self, offset: usize) -> Location {
@@ -94,7 +124,51 @@ fn escape(out: &mut String, units: &[u16]) {
     }
 }
 
-fn rtf(page: Page<'_>, colors: settings::ThemeColors, measure: Measure) -> (String, Rendered) {
+// The RTF PNG importer retains compressed data across reader destruction.
+// Insert thumbnails through the native image API after loading just the text.
+struct Picture<'a> {
+    position: i32,
+    width: i32,
+    height: i32,
+    png: &'a [u8],
+    alt: Vec<u16>,
+}
+
+impl Picture<'_> {
+    fn insert(&self, hwnd: HWND) -> bool {
+        // SAFETY: the stream and parameters live through the synchronous call.
+        let Some(stream) = (unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(self.png)) }) else {
+            return false;
+        };
+        let params = RICHEDIT_IMAGE_PARAMETERS {
+            xWidth: self.width,
+            yHeight: self.height,
+            Ascent: self.height,
+            pwszAlternateText: PCWSTR(self.alt.as_ptr()),
+            pIStream: std::mem::ManuallyDrop::new(Some(stream)),
+            ..Default::default()
+        };
+        select(
+            hwnd,
+            CHARRANGE {
+                cpMin: self.position,
+                cpMax: self.position,
+            },
+        );
+        let result = send(hwnd, EM_INSERTIMAGE, 0, &params as *const _ as isize);
+        drop(std::mem::ManuallyDrop::into_inner(params.pIStream));
+        result == 0
+    }
+}
+
+fn rtf<'a>(
+    page: &Page<'_>,
+    colors: settings::ThemeColors,
+    measure: Measure,
+    images: &'a images::Cache,
+    viewport: usize,
+) -> (String, Rendered, Vec<Picture<'a>>) {
+    let mut pictures = Vec::new();
     let mut out = String::from("{\\rtf1\\ansi\\deff0\\uc1{\\fonttbl{\\f0\\fnil\\fcharset128 Yu Gothic UI;}{\\f1\\fmodern Consolas;}}{\\colortbl;");
     for color in [
         colors.fg,
@@ -122,6 +196,9 @@ fn rtf(page: Page<'_>, colors: settings::ThemeColors, measure: Measure) -> (Stri
         ..Default::default()
     };
     let mut offset = 0;
+    let mut removed = 0;
+    let mut image_count = 0;
+    let mut pixels = 0;
     for (i, b) in page.blocks.iter().enumerate() {
         if i > 0 {
             out.push_str("\\par ");
@@ -129,7 +206,7 @@ fn rtf(page: Page<'_>, colors: settings::ThemeColors, measure: Measure) -> (Stri
         }
         rendered.blocks.push(Location {
             source: b.start,
-            offset,
+            offset: offset - removed,
         });
         let margin = if b.columns.is_empty() {
             200 + measure.overflow
@@ -174,6 +251,49 @@ fn rtf(page: Page<'_>, colors: settings::ThemeColors, measure: Measure) -> (Stri
                 continue;
             }
             escape(&mut out, &units[pos..s.start]);
+            let mut url = s.link.as_ref();
+            let mut request = false;
+            if let Some(image) = &s.image {
+                image_count += 1;
+                if image_count <= 16 {
+                    if let Some(thumb) = images
+                        .get(&image.src)
+                        .filter(|t| pixels + t.width * t.height <= 4_194_304)
+                    {
+                        let start = offset + s.start;
+                        let w = (image.width.map_or(thumb.width, u32::from).min(thumb.width) as usize * 15)
+                            .min(viewport.saturating_sub(520 + b.level.min(8) * 250).max(180));
+                        let h = (w * thumb.height as usize / thumb.width as usize).max(1);
+                        pictures.push(Picture {
+                            position: (start - removed) as i32,
+                            width: w as i32,
+                            height: h as i32,
+                            png: &thumb.png,
+                            alt: units[s.start..s.start + s.len].iter().copied().chain([0]).collect(),
+                        });
+                        if let Some(link) = url {
+                            rendered.links.push((
+                                CHARRANGE {
+                                    cpMin: (start - removed) as i32,
+                                    cpMax: (start - removed + 1) as i32,
+                                },
+                                link.clone(),
+                                false,
+                            ));
+                        }
+                        rendered.collapsed.push((start, s.len));
+                        rendered.image_width = viewport;
+                        pixels += thumb.width * thumb.height;
+                        removed += s.len - 1;
+                        pos = s.start + s.len;
+                        continue;
+                    }
+                    if image.remote {
+                        url = Some(&image.src);
+                        request = true;
+                    }
+                }
+            }
             out.push('{');
             if s.style & BOLD != 0 {
                 out.push_str("\\b")
@@ -190,15 +310,16 @@ fn rtf(page: Page<'_>, colors: settings::ThemeColors, measure: Measure) -> (Stri
             if s.token != 0 {
                 let _ = write!(out, "\\cf{}", 5 + s.token);
             }
-            if let Some(url) = &s.link {
+            if let Some(url) = url {
                 out.push_str("\\ul\\cf17");
-                let start = offset + s.start;
+                let start = offset + s.start - removed;
                 rendered.links.push((
                     CHARRANGE {
                         cpMin: start as i32,
                         cpMax: (start + s.len) as i32,
                     },
                     url.clone(),
+                    request,
                 ));
             }
             out.push(' ');
@@ -211,10 +332,10 @@ fn rtf(page: Page<'_>, colors: settings::ThemeColors, measure: Measure) -> (Stri
     }
     // Rich Edit applies the final paragraph's indent at its paragraph mark.
     out.push_str("\\par }\0");
-    (out, rendered)
+    (out, rendered, pictures)
 }
 
-pub(super) fn install(hwnd: HWND, page: Page<'_>, preserve: bool, zoom: usize) -> Rendered {
+pub(super) fn install(hwnd: HWND, page: Page<'_>, preserve: bool, zoom: usize, images: &images::Cache) -> Rendered {
     let colors = settings::active_colors();
     let table = page
         .blocks
@@ -224,8 +345,17 @@ pub(super) fn install(hwnd: HWND, page: Page<'_>, preserve: bool, zoom: usize) -
         .max()
         .unwrap_or(0)
         .min(32_000);
-    let measure = Measure::new(hwnd, table, zoom);
-    let (stream, rendered) = rtf(page, colors, measure);
+    let measure = if table == 0 {
+        Measure::default()
+    } else {
+        Measure::new(hwnd, table, zoom)
+    };
+    let viewport = if images.is_empty() {
+        0
+    } else {
+        Measure::viewport(hwnd, zoom)
+    };
+    let (stream, mut rendered, pictures) = rtf(&page, colors, measure, images, viewport);
     let mut scroll = POINT::default();
     let selection = selection(hwnd);
     if preserve {
@@ -238,19 +368,32 @@ pub(super) fn install(hwnd: HWND, page: Page<'_>, preserve: bool, zoom: usize) -
         flags: ST_DEFAULT,
         codepage: 0,
     };
-    send(
-        hwnd,
-        EM_SETTEXTEX,
-        &options as *const _ as usize,
-        stream.as_ptr() as isize,
-    );
+    let load = |stream: &str| {
+        send(
+            hwnd,
+            EM_SETTEXTEX,
+            &options as *const _ as usize,
+            stream.as_ptr() as isize,
+        );
+    };
+    load(&stream);
+    if !pictures.is_empty() {
+        send(hwnd, EM_SETREADONLY, 0, 0);
+        let inserted = pictures.iter().all(|picture| picture.insert(hwnd));
+        send(hwnd, EM_SETREADONLY, 1, 0);
+        if !inserted {
+            let (fallback, plain, _) = rtf(&page, colors, measure, &images::Cache::new(), 0);
+            load(&fallback);
+            rendered = plain;
+        }
+    }
     let fmt = CHARFORMATW {
         cbSize: size_of::<CHARFORMATW>() as u32,
         dwMask: CFM_LINK,
         dwEffects: CFE_LINK,
         ..Default::default()
     };
-    for (range, _) in &rendered.links {
+    for (range, _, _) in &rendered.links {
         send(hwnd, EM_EXSETSEL, 0, range as *const _ as isize);
         send(
             hwnd,

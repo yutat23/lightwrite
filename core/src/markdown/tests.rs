@@ -48,7 +48,7 @@ fn gfm_and_code() {
 }
 
 #[test]
-fn no_active_html_images_or_unsafe_links() {
+fn no_active_html_or_unsafe_links() {
     let malformed = doc("[empty](https://) [path](http:///file) [user](http://u@example.org/)");
     assert!(malformed.page(0).blocks[0].spans.is_empty());
     let d=doc("<script>alert(1)</script>\n\n![alt](https://example.org/a.png) ![local](../../home.png) [file](file:///private/tmp/s) [bad](javascript:alert(1))");
@@ -59,6 +59,114 @@ fn no_active_html_images_or_unsafe_links() {
         .all(|b| b.spans.iter().all(|s| s.link.is_none())));
     let s = &d.page(0).blocks[1].text;
     assert!(s.contains("alt") && s.contains("local") && !s.contains("https:") && !s.contains("../"));
+}
+
+#[test]
+fn images_keep_utf16_offsets_and_alt_text() {
+    let d=doc("🦉 ![**図**](./a%20b.png) [案内](https://example.org)\n\n<img src=\"docs/icon.png\" width=\"128\" alt=\"アイコン\">\n\n`![no](x.png)`\n\n![remote][id]\n\n[id]: https://example.org/a.png");
+    let p = d.page(0);
+    let first = &p.blocks[0];
+    assert_eq!(first.text, "🦉 ［画像 図］ 案内");
+    assert_eq!(first.spans[0].start, 3);
+    assert_eq!(first.spans[0].image.as_ref().unwrap().src, "./a%20b.png");
+    assert_eq!(first.spans[1].start, first.text.encode_utf16().count() - 2);
+    let icon = p.blocks[1].spans[0].image.as_ref().unwrap();
+    assert_eq!((icon.src.as_str(), icon.width), ("docs/icon.png", Some(128)));
+    assert!(p.blocks[2].spans.iter().all(|s| s.image.is_none()));
+    assert!(p.blocks[3].spans[0].image.as_ref().unwrap().remote);
+    assert!(p.blocks[3].text.contains("画像を読み込む example.org"));
+    assert!(doc("<img src='x.png' onerror='alert(1)'>").page(0).blocks[0]
+        .spans
+        .is_empty());
+}
+
+#[test]
+fn image_heavy_pages_split_on_paragraph_boundaries() {
+    let preview = doc(&"![図](img.png)\n\n".repeat(9));
+    assert_eq!(preview.page(0).blocks.len(), 8);
+    assert_eq!(preview.page(1).blocks.len(), 1);
+    assert_eq!(preview.page_index(preview.page(1).blocks[0].start), 1);
+}
+
+#[test]
+fn local_images_are_bounded_to_the_document_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("images");
+    std::fs::create_dir(&dir).unwrap();
+    let doc = tmp.path().join("a.md");
+    let png = include_bytes!("../../../docs/icon-preview.png");
+    std::fs::write(dir.join("画像 1.png"), png).unwrap();
+    assert_eq!(
+        image::read(Some(&doc), "./images/画像%201.png#anchor", false).unwrap(),
+        png
+    );
+    assert!(image::read(None, "images/画像%201.png", false).is_none());
+    std::fs::write(dir.join("fake.png"), b"<svg/>").unwrap();
+    for src in [
+        "images/fake.png",
+        "../icon.png",
+        "%2e%2e/icon.png",
+        "/etc/passwd",
+        "file:///a.png",
+        r"\\server\image",
+        "data:image/png,abc",
+        "javascript:a",
+        "http://user@example.org/x",
+    ] {
+        assert!(image::read(Some(&doc), src, false).is_none());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("画像 1.png"), dir.join("link.png")).unwrap();
+        assert!(image::read(Some(&doc), "images/link.png", false).is_none());
+    }
+    std::fs::File::create(dir.join("big.png"))
+        .unwrap()
+        .set_len((8 << 20) + 1)
+        .unwrap();
+    assert!(image::read(Some(&doc), "images/big.png", false).is_none());
+}
+
+#[test]
+fn only_a_click_can_fetch_an_external_image() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/a[1-2].png", server.local_addr().unwrap());
+    assert!(image::read(None, &url, false).is_none());
+    assert!(server.accept().is_err());
+    let data = include_bytes!("../../../docs/icon-preview.png");
+    let task = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut conn = loop {
+            if let Ok((s, _)) = server.accept() {
+                break s;
+            }
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut request = [0; 2048];
+        let prefix = b"GET /a[1-2].png ";
+        let mut n = 0;
+        while !request[..n].ends_with(b"\r\n\r\n") {
+            let got = conn.read(&mut request[n..]).unwrap();
+            assert!(got > 0);
+            n += got;
+        }
+        assert!(request[..n].starts_with(prefix));
+        write!(
+            conn,
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        )
+        .unwrap();
+        conn.write_all(data).unwrap();
+    });
+    let bytes = image::read(None, &url, true);
+    task.join().unwrap();
+    assert_eq!(bytes.unwrap(), data);
 }
 
 #[test]

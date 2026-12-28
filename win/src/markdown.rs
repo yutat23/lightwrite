@@ -1,6 +1,7 @@
 //! Per-document Markdown UI. OS controls and the worker only exist when requested.
 //! Never hold a window state borrow while sending messages to native controls.
 mod controls;
+mod images;
 mod rich;
 
 use crate::commands::{Command, TABLE};
@@ -47,6 +48,7 @@ pub struct Markdown {
     doc: Option<Rc<Preview>>,
     shown: Option<u64>,
     rendered: rich::Rendered,
+    images: images::Images,
     pending: Option<Instant>,
     job: Option<Job>,
     slow: bool,
@@ -135,6 +137,7 @@ fn attach(owner: HWND) -> Result<()> {
         doc: None,
         shown: None,
         rendered: rich::Rendered::default(),
+        images: images::Images::default(),
         job: None,
         pending: None,
         slow: false,
@@ -200,7 +203,8 @@ fn reflow(owner: HWND) {
     }) else {
         return;
     };
-    let rendered = rich::install(text, doc.page(index), true, zoom);
+    let cache = state(owner, |m| m.images.cache.clone()).unwrap_or_default();
+    let rendered = rich::install(text, doc.page(index), true, zoom, &cache);
     state(owner, |m| m.rendered = rendered);
 }
 
@@ -230,7 +234,9 @@ fn change_mode(owner: HWND, next: Command) {
     if old == next {
         return;
     }
-    let Some(view) = frame::view_of(owner) else { return };
+    let Some(view) = frame::view_of(owner) else {
+        return;
+    };
     if next != MdEdit && input(owner, |v| v.model.table().len() > MAX_BYTES) == Some(true) {
         frame::flash_status(owner, TOO_LARGE);
         return;
@@ -247,6 +253,7 @@ fn change_mode(owner: HWND, next: Command) {
             m.doc = None;
             m.shown = None;
             m.rendered = rich::Rendered::default();
+            m.images = images::Images::default();
             m.job = None;
             m.pending = None;
             m.slow = false;
@@ -303,6 +310,9 @@ fn schedule(owner: HWND, immediate: bool, forced: bool) {
     let defer = manual && !forced;
     let delay = if immediate { 0 } else { 180 };
     let empty = state(owner, |m| {
+        if forced {
+            m.images = images::Images::default();
+        }
         if let Some(j) = &m.job {
             j.cancel.cancel()
         }
@@ -428,6 +438,7 @@ pub fn timer(owner: HWND) {
                 state(owner, |m| {
                     m.doc = None;
                     m.shown = None;
+                    m.images = images::Images::default();
                     m.rendered = rich::Rendered::default()
                 });
                 label(c.text(), error);
@@ -436,7 +447,10 @@ pub fn timer(owner: HWND) {
             }
         }
     }
-    if state(owner, |m| m.job.is_some() || m.pending.is_some()) == Some(true) {
+    if let Some(Some(index)) = state(owner, |m| m.images.poll().then_some(m.rendered.index)) {
+        page(owner, index, true);
+    }
+    if state(owner, |m| m.job.is_some() || m.pending.is_some() || m.images.pending()) == Some(true) {
         unsafe {
             SetTimer(Some(owner), TIMER, if composing { 100 } else { 12 }, None);
         }
@@ -448,7 +462,19 @@ fn page(owner: HWND, index: usize, preserve: bool) {
     let Some((Some(doc), old, zoom)) = state(owner, |m| (m.doc.clone(), m.rendered.index, m.zoom)) else {
         return;
     };
-    let rendered = rich::install(text, doc.page(index), preserve && old == index, zoom);
+    let path = frame::view_of(owner).and_then(view::path_of);
+    let Some((cache, pending)) = state(owner, |m| {
+        m.images.show(doc.page(index), path);
+        (m.images.cache.clone(), m.images.pending())
+    }) else {
+        return;
+    };
+    if pending {
+        unsafe {
+            SetTimer(Some(owner), TIMER, 20, None);
+        }
+    }
+    let rendered = rich::install(text, doc.page(index), preserve && old == index, zoom, &cache);
     state(owner, |m| m.rendered = rendered);
     frame::relayout(owner);
 }
@@ -463,8 +489,15 @@ fn reveal(owner: HWND, source: usize, selection: Option<(usize, usize)>) {
     if index != current {
         page(owner, index, false);
     }
-    let offset = state(owner, |m| m.rendered.offset(source)).unwrap_or(0);
-    rich::reveal(text, offset + selection.map_or(0, |s| s.0), selection.map(|s| s.1));
+    if let Some((offset, len)) = state(owner, |m| {
+        let r = &m.rendered;
+        let base = r.original(r.offset(source));
+        let start = base + selection.map_or(0, |s| s.0);
+        let at = r.displayed(start, false);
+        (at, selection.map(|s| r.displayed(start + s.1, true) - at))
+    }) {
+        rich::reveal(text, offset, len);
+    }
 }
 
 fn follow(owner: HWND, scroll: bool) {
@@ -496,7 +529,9 @@ fn follow(owner: HWND, scroll: bool) {
 
 fn jump(owner: HWND) {
     let Some(text) = reader(owner) else { return };
-    let Some(view) = frame::view_of(owner) else { return };
+    let Some(view) = frame::view_of(owner) else {
+        return;
+    };
     let range = rich::selection(text);
     let mut pos = range.cpMin.max(0) as usize;
     if range.cpMin == range.cpMax && !rich::visible(text, pos) {
@@ -566,7 +601,8 @@ fn find(owner: HWND, backwards: bool) {
     let Some((Some(doc), at)) = state(owner, |m| (m.doc.clone(), m.rendered.at(pos))) else {
         return;
     };
-    if let Some(hit) = doc.find(&s, at.source, pos - at.offset, backwards) {
+    let offset = state(owner, |m| m.rendered.original(pos) - m.rendered.original(at.offset)).unwrap_or(0);
+    if let Some(hit) = doc.find(&s, at.source, offset, backwards) {
         reveal(owner, hit.start, Some((hit.offset, hit.length)));
     } else {
         frame::flash_status(owner, "プレビュー内に一致する文字列がありません。");
@@ -575,7 +611,9 @@ fn find(owner: HWND, backwards: bool) {
 
 fn popup(owner: HWND, button: HWND, rows: impl IntoIterator<Item = (usize, String)>) -> usize {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
         for (id, name) in rows {
             let s = wide(&name.replace('&', "&&"));
             let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(s.as_ptr()));
@@ -700,7 +738,9 @@ fn format_name(cmd: Command) -> Option<&'static str> {
 
 pub fn command(owner: HWND, cmd: Command) -> bool {
     use Command::*;
-    let Some(mode) = mode(owner) else { return false };
+    let Some(mode) = mode(owner) else {
+        return false;
+    };
     match cmd {
         MdEdit | MdSplit | MdPreview => change_mode(owner, cmd),
         MdFollow => {
@@ -744,7 +784,9 @@ pub fn command(owner: HWND, cmd: Command) -> bool {
             return false;
         }
         _ if format_name(cmd).is_some() => {
-            let Some(view) = frame::view_of(owner) else { return true };
+            let Some(view) = frame::view_of(owner) else {
+                return true;
+            };
             if reading(owner) || frame::reference_of(owner) == Some(unsafe { GetFocus() }) || view::is_loading(view) {
                 return true;
             }
@@ -757,7 +799,9 @@ pub fn command(owner: HWND, cmd: Command) -> bool {
             }
         }
         _ if reading(owner) => {
-            let Some(text) = reader(owner) else { return false };
+            let Some(text) = reader(owner) else {
+                return false;
+            };
             match cmd {
                 Find => show_find(owner, true),
                 FindNext | FindPrevious => find(owner, cmd == FindPrevious),
@@ -808,7 +852,9 @@ pub fn key(owner: HWND, msg: &MSG) -> bool {
     if !matches!(vk, VK_RETURN | VK_ESCAPE | VK_F6) {
         return false;
     }
-    let Some(c) = controls(owner) else { return false };
+    let Some(c) = controls(owner) else {
+        return false;
+    };
     let h = unsafe { GetFocus() };
     if h == c.get(QUERY) {
         match vk {
@@ -902,11 +948,18 @@ pub unsafe fn notify(owner: HWND, l: LPARAM) -> bool {
             m.rendered
                 .links
                 .iter()
-                .find(|(r, _)| r.cpMin <= first && first < r.cpMax)
-                .map(|(_, s)| s.clone())
+                .find(|(r, _, _)| r.cpMin <= first && first < r.cpMax)
+                .map(|(_, s, image)| (s.clone(), *image))
         })
         .flatten();
-        if let Some(url) = url.filter(|s| s.starts_with("https://") || s.starts_with("http://")) {
+        if let Some((url, image)) = url.filter(|(s, _)| s.starts_with("https://") || s.starts_with("http://")) {
+            if image {
+                state(owner, |m| m.images.request(&url, true));
+                unsafe {
+                    SetTimer(Some(owner), TIMER, 20, None);
+                }
+                return true;
+            }
             unsafe {
                 let _ = windows::Win32::UI::Shell::ShellExecuteW(
                     Some(owner),
@@ -965,10 +1018,14 @@ pub fn drag(owner: HWND, msg: u32, l: LPARAM) -> bool {
     true
 }
 
+pub(crate) fn image_count(owner: HWND) -> usize {
+    state(owner, |m| m.images.cache.len()).unwrap_or(0)
+}
+
 pub(crate) fn ready(owner: HWND) -> bool {
     let generation = input(owner, |v| v.model.generation());
     state(owner, |m| {
-        m.doc.is_some() && m.pending.is_none() && m.job.is_none() && m.shown == generation
+        m.doc.is_some() && !m.images.pending() && m.pending.is_none() && m.job.is_none() && m.shown == generation
     })
     .unwrap_or(false)
 }

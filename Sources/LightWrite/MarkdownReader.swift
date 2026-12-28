@@ -37,6 +37,10 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
     private var wide = false
     private var searching = false
     private var rendering = false
+    let images = MarkdownImages()
+    private var file: URL?
+    private var offsets = MarkdownImageOffsets()
+    private var imageLinks: [Int: MarkdownPreview.Image] = [:]
 
     var focused: Bool {
         guard let r = window?.firstResponder else { return false }
@@ -52,6 +56,8 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         text.isEditable = false
         text.isSelectable = true
         text.isRichText = true
+        text.importsGraphics = true
+        images.changed = { [weak self] in self?.render() }
         text.allowsUndo = false
         text.isAutomaticLinkDetectionEnabled = false
         text.isAutomaticDataDetectionEnabled = false
@@ -131,7 +137,7 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         let size = scroll.contentSize.width
         if size > 0 && abs(size - lastWidth) > 1 {
             lastWidth = size
-            if wide || page?.blocks.contains(where: { !$0.columns.isEmpty }) == true { render() }
+            if wide || !images.thumbnails.isEmpty || page?.blocks.contains(where: { !$0.columns.isEmpty }) == true { render() }
             else { text.setFrameSize(NSSize(width: size, height: text.frame.height)) }
         }
     }
@@ -148,7 +154,17 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         if changed { render() }
     }
 
+    func releaseImages() {
+        images.reset()
+        if !offsets.collapsed.isEmpty {
+            text.textStorage?.setAttributedString(NSAttributedString(string: ""))
+        }
+    }
+
     func message(_ message: String) {
+        images.reset()
+        offsets = MarkdownImageOffsets()
+        imageLinks.removeAll()
         document = nil
         page = nil
         ranges = []
@@ -162,8 +178,9 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         needsLayout = true
     }
 
-    func load(_ document: MarkdownPreview, source: Int?) {
+    func load(_ document: MarkdownPreview, source: Int?, file: URL? = nil) {
         let at = source ?? visibleSource
+        self.file = file
         self.document = document
         showPage(document.pageIndex(at: at), reset: false)
         if let source { reveal(source) }
@@ -177,6 +194,7 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         pageCount.stringValue = "\(page.index + 1) / \(page.count) ページ"
         pageBack.isEnabled = page.index > 0
         pageNext.isEnabled = page.index + 1 < page.count
+        images.show(page, document: file)
         render()
         needsLayout = true
         if reset {
@@ -280,7 +298,7 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         let location = backwards ? selection.location : NSMaxRange(selection)
         guard let i = index(at: location),
               let hit = try? document.find(query.stringValue, source: page.blocks[i].start,
-                                           offset: location - ranges[i].location, backwards: backwards) else {
+                                           offset: offsets.toText(location) - offsets.toText(ranges[i].location), backwards: backwards) else {
             NSSound.beep()
             return
         }
@@ -294,9 +312,11 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
         guard let page, !page.blocks.isEmpty else { return }
         let i = page.blocks.lastIndex { $0.start <= source } ?? 0
         var range = NSRange(location: ranges[i].location, length: 0)
-        if let select, NSMaxRange(select) <= ranges[i].length {
-            range.location += select.location
-            range.length = select.length
+        if let select {
+            let start = offsets.toText(range.location) + select.location
+            range.location = offsets.toView(start)
+            range.length = offsets.toView(start + select.length, end: true) - range.location
+            guard NSMaxRange(range) <= NSMaxRange(ranges[i]) else { return }
             text.setSelectedRange(range)
             if !searching { window?.makeFirstResponder(text) }
         }
@@ -304,6 +324,11 @@ final class MarkdownReader: NSView, NSTextViewDelegate, NSSearchFieldDelegate, N
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        if let url = link as? URL, url.scheme == "lightwrite-image",
+           let key = Int(url.lastPathComponent), let image = imageLinks[key] {
+            images.request(image, document: file, clicked: true)
+            return true
+        }
         if let url = link as? URL, ["https", "http"].contains(url.scheme), url.host != nil { NSWorkspace.shared.open(url) }
         return true
     }
@@ -316,6 +341,12 @@ private extension MarkdownReader {
         defer { rendering = false }
         let saved = scroll.contentView.bounds.origin
         let selection = text.selectedRange()
+        let selectedStart = offsets.toText(selection.location)
+        let selectedEnd = offsets.toText(NSMaxRange(selection))
+        offsets = MarkdownImageOffsets()
+        imageLinks.removeAll(keepingCapacity: true)
+        var imageCount = 0
+        var removed = 0
         let base = 15 * CGFloat(percent) / 100
         let mono = NSFont.monospacedSystemFont(ofSize: base * 0.92, weight: .regular)
         let unit = ("M" as NSString).size(withAttributes: [.font: mono]).width
@@ -383,9 +414,35 @@ private extension MarkdownReader {
             let start = body.length
             body.append(NSAttributedString(string: block.text, attributes: attrs))
             let range = NSRange(location: start, length: body.length - start)
-            ranges.append(range)
+            var replacements: [(NSRange, NSAttributedString)] = []
             for span in block.spans where span.start + span.len <= range.length {
                 let run = NSRange(location: start + span.start, length: span.len)
+                if let image = span.image {
+                    imageCount += 1
+                    guard imageCount <= 16 else { continue }
+                    let alt = (body.string as NSString).substring(with: run)
+                    if let attachment = images.attachment(image, width: max(24, viewport - 56 - style.headIndent),
+                                                          zoom: CGFloat(percent)/100, alt: alt) {
+                        let content = NSMutableAttributedString(attachment: attachment)
+                        let unit = NSRange(location: 0, length: 1)
+                        content.addAttribute(.paragraphStyle, value: style, range: unit)
+                        content.addAttribute(.toolTip, value: alt, range: unit)
+                        if let link = span.link, let url = URL(string: link) {
+                            content.addAttribute(.link, value: url, range: unit)
+                        }
+                        replacements.append((run, content))
+                        offsets.collapsed.append(NSRange(location: run.location + removed, length: run.length))
+                    } else {
+                        if image.remote {
+                            imageLinks[imageCount] = image
+                            let action = URL(string: "lightwrite-image://preview/\(imageCount)")!
+                            body.addAttribute(.link, value: action, range: run)
+                        }
+                        let hint = images.failed.contains(image.src) ? "読み込めませんでした　" : ""
+                        body.addAttribute(.toolTip, value: hint + image.src, range: run)
+                    }
+                    continue
+                }
                 if span.style != 0 {
                     var face = font
                     if span.style & 8 != 0 {
@@ -403,10 +460,17 @@ private extension MarkdownReader {
                     body.addAttribute(.foregroundColor, value: tint, range: run)
                 }
             }
+            for (run, value) in replacements.reversed() {
+                body.replaceCharacters(in: run, with: value)
+                removed += run.length - 1
+            }
+            ranges.append(NSRange(location: start, length: body.length - start))
             if index+1 < page.blocks.count { body.append(NSAttributedString(string: "\n", attributes: attrs)) }
         }
         text.textStorage?.setAttributedString(body)
-        if NSMaxRange(selection) <= body.length { text.setSelectedRange(selection) }
+        let first = offsets.toView(selectedStart)
+        let last = offsets.toView(selectedEnd, end: selection.length > 0)
+        if last <= body.length { text.setSelectedRange(NSRange(location: first, length: last - first)) }
         scroll.contentView.scroll(to: saved)
         scroll.reflectScrolledClipView(scroll.contentView)
     }

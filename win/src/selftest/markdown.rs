@@ -76,12 +76,13 @@ pub(super) fn run(owner: HWND, editor: HWND, c: &mut Checks) {
         md::mode(owner) == Some(MdEdit) && md::reader(owner).is_none(),
     );
     if let Some(file) = std::env::var_os("LIGHTWRITE_MD_BENCH") {
-        let Ok(sample) = fs::read_to_string(file) else {
+        let Ok(sample) = fs::read_to_string(&file) else {
             c.check("read Markdown input", false);
             return;
         };
         view::with_view(editor, |v| {
             set_text(v, &sample);
+            v.path = Some(file.into());
             v.set_caret(0, false);
         });
         let _ = markdown_wait(300, || false);
@@ -100,6 +101,59 @@ pub(super) fn run(owner: HWND, editor: HWND, c: &mut Checks) {
             if let Some(h) = md::reader(owner) {
                 unsafe {
                     let _ = UpdateWindow(h);
+                }
+                if let Ok(n) = std::env::var("LIGHTWRITE_EXPECT_IMAGES") {
+                    let count = n.parse::<usize>().unwrap();
+                    c.eq("loaded images", md::image_count(owner), count);
+                    // Each inserted image must occupy one U+FFFC slot in the native text.
+                    use windows::Win32::UI::Controls::RichEdit::{EM_GETTEXTEX, GETTEXTEX, GT_RAWTEXT};
+                    let mut raw = vec![0u16; 150_000];
+                    let request = GETTEXTEX {
+                        cb: (raw.len() * 2) as u32,
+                        flags: GT_RAWTEXT,
+                        codepage: 1200,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        SendMessageW(
+                            h,
+                            EM_GETTEXTEX,
+                            Some(WPARAM((&request as *const _) as usize)),
+                            Some(LPARAM(raw.as_mut_ptr() as isize)),
+                        );
+                        c.eq("embedded images", raw.iter().filter(|&&u| u == 0xfffc).count(), count);
+                        c.check(
+                            "preview stays read-only",
+                            GetWindowLongW(h, GWL_STYLE) & ES_READONLY != 0,
+                        );
+                    }
+                    let body = String::from_utf16_lossy(&raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())]);
+                    let point = position(h, &body, "画像の後の本文");
+                    log(&format!(
+                        "images {} first text after image y={}",
+                        md::image_count(owner),
+                        point.y
+                    ));
+                    c.check("image occupies display space", point.y > 100);
+                    c.check("external image waits for click", body.contains("画像を読み込む"));
+                    c.check("missing image fallback", body.contains("見つからない画像"));
+                    if i == 1 {
+                        let hit = md::check_find(owner, "画像の後の本文");
+                        // GetWindowText may omit embedded objects. Inspect Rich Edit's actual selection.
+                        let mut selected = vec![0u16; 150_000];
+                        let n = unsafe {
+                            SendMessageW(
+                                h,
+                                windows::Win32::UI::Controls::RichEdit::EM_GETSELTEXT,
+                                None,
+                                Some(LPARAM(selected.as_mut_ptr() as isize)),
+                            )
+                            .0 as usize
+                        };
+                        let found = String::from_utf16_lossy(&selected[..n]);
+                        log(&format!("image search {hit:?} selected {found:?}"));
+                        c.check("match after image", found == "画像の後の本文");
+                    }
                 }
             }
             log(&format!(
@@ -136,6 +190,7 @@ pub(super) fn run(owner: HWND, editor: HWND, c: &mut Checks) {
             let _ = markdown_wait(500, || false);
             log(&format!("md closed {i} {:.2} MiB", markdown_memory()));
             c.check("release controls", md::reader(owner).is_none() && !md::ready(owner));
+            c.eq("release image cache", md::image_count(owner), 0);
         }
         return;
     }

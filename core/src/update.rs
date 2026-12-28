@@ -72,11 +72,11 @@ fn parse(bytes: &[u8]) -> Result<Option<Update>, String> {
     }))
 }
 
-fn fetch(url: &str, max: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn system_curl() -> Result<Command, String> {
     #[cfg(not(windows))]
-    let mut cmd = Command::new("/usr/bin/curl");
+    let cmd = Command::new("/usr/bin/curl");
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         use std::os::windows::process::CommandExt;
         let mut root = [0u16; 512];
         let n =
@@ -89,7 +89,11 @@ fn fetch(url: &str, max: u64) -> Result<Vec<u8>, String> {
         cmd.creation_flags(0x08000000);
         cmd
     };
-    let output = cmd
+    Ok(cmd)
+}
+
+fn fetch(url: &str, max: u64) -> Result<Vec<u8>, String> {
+    let output = system_curl()?
         .args([
             "--disable",
             "--silent",

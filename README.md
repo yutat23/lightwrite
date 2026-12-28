@@ -6,7 +6,7 @@
 
 軽量・高速な macOS / Windows 用テキストエディタ。巨大ファイル（1GB 級）の編集、正規表現検索・置換、矩形選択、複数ファイルの Grep 置換、ログ追従に対応します。
 
-初の正式版 [v0.3.0](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0) で [Markdown の編集・分割・プレビュー](docs/MARKDOWN.md)に対応しました。[軽量性の検証結果](docs/MARKDOWN-PERFORMANCE.md)と[ロードマップ](docs/ROADMAP.md)も参照できます。
+[v0.3.1](https://github.com/yutat23/lightwrite/releases/tag/v0.3.1) から、[Markdown の分割表示とプレビュー](docs/MARKDOWN.md#画像)で画像を確認できます。[軽量性の検証結果](docs/MARKDOWN-IMAGES-PERFORMANCE.md)と[ロードマップ](docs/ROADMAP.md)も参照できます。
 
 - Mac は Swift + AppKit、Windows は Rust + Win32 / Direct2D のネイティブアプリ（Electron / WebView なし）。テキストエンジンは両方で同じ Rust コア
 - 独自テキストエンジン（Piece Table + mmap）と、セル格子に文字を並べる独自描画
@@ -25,13 +25,13 @@
 
 ## 入手方法
 
-お使いの環境に合う ZIP をダウンロードし、展開してからアプリを開いてください。[v0.3.0 のリリースノート](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0)
+お使いの環境に合う ZIP をダウンロードし、展開してからアプリを開いてください。[v0.3.1 のリリースノート](https://github.com/yutat23/lightwrite/releases/tag/v0.3.1)
 
-| 環境 | ダウンロード（v0.3.0） | 起動するファイル |
+| 環境 | ダウンロード（v0.3.1） | 起動するファイル |
 |---|---|---|
-| Mac（Apple Silicon） | [`macos-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-macos-arm64.zip) | `LightWrite.app` |
-| Windows（Intel・AMD） | [`windows-x64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-x64.zip) | `lightwrite.exe` |
-| Windows（Arm） | [`windows-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-arm64.zip) | `lightwrite.exe` |
+| Mac（Apple Silicon） | [`macos-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.1/LightWrite-0.3.1-macos-arm64.zip) | `LightWrite.app` |
+| Windows（Intel・AMD） | [`windows-x64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.1/LightWrite-0.3.1-windows-x64.zip) | `lightwrite.exe` |
+| Windows（Arm） | [`windows-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.1/LightWrite-0.3.1-windows-arm64.zip) | `lightwrite.exe` |
 
 Mac 版は ad-hoc 署名で、Apple の公証は受けていません。Windows 版も発行元のコード署名はありません。OS が初回起動を制限する場合があります。
 
@@ -42,7 +42,7 @@ Rust コアの C API（`ffi/`）を変えるときは、ヘッダーを作り直
 
 ```sh
 scripts/bundle.sh            # build/LightWrite.app を生成（release）
-scripts/package-macos.sh     # build/LightWrite-0.3.0-macos-arm64.zip を生成
+scripts/package-macos.sh     # build/LightWrite-0.3.1-macos-arm64.zip を生成
 open build/LightWrite.app
 ```
 
@@ -74,7 +74,7 @@ Windows 上で Rust（MSVC ツールチェーン）と Visual Studio の C++ ビ
 
 ```powershell
 cargo build --release -p lightwrite-win          # target\release\lightwrite.exe
-scripts\package-windows.ps1                       # build\LightWrite-0.3.0-windows-{arm64,x64}.zip（ポータブル版）
+scripts\package-windows.ps1                       # build\LightWrite-0.3.1-windows-{arm64,x64}.zip（ポータブル版）
 ```
 
 zip は、Rust のターゲット（`aarch64-pc-windows-msvc` / `x86_64-pc-windows-msvc`）が入っているアーキテクチャの分だけ作られます（ないものは警告して飛ばします）。
@@ -122,7 +122,7 @@ macOS 27.2.1 上で各 5 回、ログを折り返しなしで開いたときの�
 - **分割**では未保存の変更を隣に表示します。狭いウィンドウでは上下に並びます。別の段落を読みながら書くときは「追従」をオフにします。
 - **プレビュー**には目次、検索、表示倍率、選択コピーがあります。直したい段落を選んで「原文へ」を押すと、分割表示でその箇所を編集できます。
 
-初期表示は編集です。プレビューを開くまで Markdown の表示用解析や組版は始まりません。1 MiB を超える文書は手動更新、8 MiB を超える文書は原文表示です。画像は代替テキストで表示します。[使い方と制限](docs/MARKDOWN.md)
+初期表示は編集です。プレビューを開くまで Markdown の表示用解析や組版は始まりません。1 MiB を超える文書は手動更新、8 MiB を超える文書は原文表示です。保存済みの Markdown ファイルと同じフォルダとその配下の画像を表示します。外部画像は「画像を読み込む」をクリックしたときだけ取得します。[使い方と制限](docs/MARKDOWN.md)・[画像表示の負荷と通常編集への影響](docs/MARKDOWN-IMAGES-PERFORMANCE.md)
 
 ### ログの調査とデータ加工
 

@@ -273,7 +273,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lightwrite-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cc",
  "csv",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "lightwrite-editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lightwrite-core",
  "serde",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "lightwrite-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lightwrite-core",
  "serde_json",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "lightwrite-win"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "accesskit",
  "accesskit_windows",

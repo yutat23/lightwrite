@@ -7,7 +7,7 @@ const MAX_SPANS: usize = 200_000;
 const MAX_BLOCK_BYTES: usize = 128 * 1024;
 const MAX_LINK: usize = 2048;
 
-fn web_link(url: &str) -> bool {
+pub(super) fn web_link(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
         return false;
     };
@@ -26,6 +26,7 @@ struct Builder {
     count: usize,
     page_bytes: usize,
     page_runs: usize,
+    page_images: usize,
     current: Option<Block>,
     units: usize,
     style: u8,
@@ -41,6 +42,7 @@ struct Builder {
     tokenizer: Option<Tokenizer>,
     total_spans: usize,
     link_bytes: usize,
+    image: Option<(Option<image::Image>, String, usize)>,
 }
 
 impl Builder {
@@ -64,15 +66,19 @@ impl Builder {
         if self.total_spans > MAX_SPANS || self.count >= MAX_BLOCKS || b.spans.len() > 8192 {
             return Err(COMPLEX);
         }
+        let images = b.spans.iter().filter(|s| s.image.is_some()).count();
         if self.pages.last().is_none_or(|p| {
             p.len() >= PAGE_BLOCKS
+                || self.page_images + images > 8
                 || self.page_bytes + b.text.len() > PAGE_BYTES
                 || self.page_runs + b.spans.len() > PAGE_RUNS
         }) {
             self.pages.push(Vec::new());
             self.page_bytes = 0;
             self.page_runs = 0;
+            self.page_images = 0;
         }
+        self.page_images += images;
         self.page_bytes += b.text.len();
         self.page_runs += b.spans.len();
         self.count += 1;
@@ -104,7 +110,9 @@ impl Builder {
     }
 
     fn append(&mut self, value: &str, style: u8) -> Result<(), &'static str> {
-        let Some(b) = &mut self.current else { return Ok(()) };
+        let Some(b) = &mut self.current else {
+            return Ok(());
+        };
         if b.text.len() + value.len() > MAX_BLOCK_BYTES || b.spans.len() > 8192 {
             return Err(COMPLEX);
         }
@@ -124,6 +132,39 @@ impl Builder {
         }
         b.text.push_str(value);
         self.units += len;
+        Ok(())
+    }
+
+    fn image(&mut self, image: Option<image::Image>, alt: &str, r: Range<usize>) -> Result<(), &'static str> {
+        self.paragraph(r)?;
+        let start = self.units;
+        let link = self.link.take();
+        self.append("［画像", 0)?;
+        if let Some(img) = &image {
+            self.link_bytes += img.src.len();
+            if self.link_bytes > MAX_BYTES {
+                return Err(COMPLEX);
+            }
+            if img.remote {
+                self.append("を読み込む ", 0)?;
+                self.append(img.src.split('/').nth(2).unwrap_or_default(), 0)?;
+            }
+        }
+        if !alt.is_empty() {
+            self.append(" ", 0)?;
+            self.append(alt, 0)?;
+        }
+        self.append("］", 0)?;
+        self.link = link;
+        if let Some(img) = image {
+            self.current.as_mut().unwrap().spans.push(Span {
+                start,
+                len: self.units - start,
+                image: Some(Box::new(img)),
+                link: self.link.clone(),
+                ..Default::default()
+            });
+        }
         Ok(())
     }
 
@@ -203,11 +244,9 @@ impl Builder {
                     self.link = Some(dest_url.to_string());
                 }
             }
-            Tag::Image { .. } => {
-                // Alt text is the only image content. Never access files or the network.
+            Tag::Image { dest_url, .. } => {
                 self.paragraph(r)?;
-                self.append("［画像", 0)?;
-                self.append(" ", 0)?;
+                self.image = Some((image::Image::new(&dest_url, None), String::new(), 0));
             }
             _ => {}
         }
@@ -252,7 +291,6 @@ impl Builder {
                 self.style = self.styles.pop().unwrap_or_default()
             }
             TagEnd::Link => self.link = None,
-            TagEnd::Image => self.append("］", 0)?,
             _ => {}
         }
         Ok(())
@@ -305,6 +343,26 @@ pub(super) fn parse(text: &str, cancel: &CancelToken) -> Result<Vec<Vec<Block>>,
     }
     let mut b = Builder::default();
     stream::walk(text, cancel, |e, r| {
+        // The alt text may contain nested markup. Emit one non-overlapping UTF-16 run.
+        if let Some((_, alt, depth)) = &mut b.image {
+            match e {
+                Event::Start(Tag::Image { .. }) => *depth += 1,
+                Event::End(TagEnd::Image) if *depth > 0 => *depth -= 1,
+                Event::End(TagEnd::Image) => {
+                    let (img, alt, _) = b.image.take().unwrap();
+                    b.image(img, &alt, r)?;
+                }
+                Event::Text(s) | Event::Code(s) => alt.push_str(&s),
+                Event::HardBreak | Event::SoftBreak => alt.push(' '),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if let Event::Html(s) | Event::InlineHtml(s) = &e {
+            if let Some((src, alt, width)) = image::tag(s) {
+                return b.image(image::Image::new(src, width), alt, r);
+            }
+        }
         let is_code = matches!(e, Event::Code(_));
         match e {
             Event::Start(t) => b.start(t, r)?,

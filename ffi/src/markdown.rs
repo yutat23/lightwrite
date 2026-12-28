@@ -8,6 +8,27 @@ use std::ffi::c_void;
 
 pub struct LWMarkdown(Preview);
 
+/// # Safety
+/// Both strings must be live UTF-8. The callback receives borrowed image bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lw_markdown_image(
+    document: LWStr,
+    src: LWStr,
+    clicked: bool,
+    ctx: *mut c_void,
+    cb: LWBytesCallback,
+) -> LWStatus {
+    guard(|| {
+        let (Some(doc), Some(src)) = (unsafe { text(document) }, unsafe { text(src) }) else {
+            return invalid("invalid image request");
+        };
+        match lightwrite_core::markdown::image::read(Some(std::path::Path::new(doc)), src, clicked) {
+            Some(bytes) => send(&bytes, ctx, cb),
+            None => invalid("画像を読み込めません。"),
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn lw_markdown_auto_limit() -> usize {
     lightwrite_core::markdown::AUTO_LIMIT

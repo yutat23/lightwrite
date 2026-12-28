@@ -42,6 +42,14 @@ func featureTests() {
         catch { check(!error.localizedDescription.isEmpty) }
         checkEqual(MarkdownPreview.autoLimit, 1 << 20)
         checkEqual(MarkdownPreview.maxBytes, 8 << 20)
+        let images = try MarkdownPreview(PieceTable(string: "![図](icon.png) ![外部](https://example.org/a.png)"), cancel: CancelToken())
+        let spans = try images.page(0).blocks[0].spans
+        checkEqual(spans.first?.image?.src, "icon.png")
+        checkEqual(spans.last?.image?.remote, true)
+        if let remote = spans.last?.image {
+            do { _ = try remote.data(document: nil, clicked: false); check(false) }
+            catch { check(!error.localizedDescription.isEmpty) }
+        }
     }
 
     run("Text tools through Rust ABI") {

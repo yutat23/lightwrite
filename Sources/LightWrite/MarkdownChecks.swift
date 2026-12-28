@@ -247,6 +247,7 @@ extension SelfTest {
     static func markdownBench(_ path: String) {
         guard let sample = try? String(contentsOfFile: path, encoding: .utf8) else { exit(1) }
         let (doc, wc, ed) = newEditor()
+        doc.fileURL = URL(fileURLWithPath: path)
         let model = ed.model
         model.reset(PieceTable(string: sample))
         wc.setLanguage("Markdown")
@@ -267,7 +268,24 @@ extension SelfTest {
             let start = Date()
             md.show(.split)
             if sample.utf8.count > MarkdownPreview.autoLimit { md.refresh() }
-            onceDisplayed(start, { md.reader?.document != nil }) { elapsed in
+            onceDisplayed(start, { md.reader?.document != nil && md.reader?.images.pending == false }) { elapsed in
+                if let expected = ProcessInfo.processInfo.environment["LIGHTWRITE_EXPECT_IMAGES"].flatMap(Int.init),
+                   let reader = md.reader {
+                    let count = reader.text.string.filter { $0 == "\u{fffc}" }.count
+                    guard count == expected, reader.images.thumbnails.count == expected else {
+                        print("image count mismatch", count, reader.images.thumbnails.count); exit(1)
+                    }
+                    if i == 1 {
+                        snapshot(reader, "markdown-images", in: reader.bounds)
+                        if let loc = reader.text.string.range(of: "画像の後の本文") {
+                            reader.query.stringValue = "画像の後の本文"
+                            reader.find(false)
+                            guard reader.text.selectedRange() == NSRange(loc, in: reader.text.string) else {
+                                print("search after image failed"); exit(1)
+                            }
+                        }
+                    }
+                }
                 print(String(format: "md open %d %.2f ms %.2f MiB", i, elapsed, footprintMB()))
                 let typed = Date()
                 let label = "改訂\(i)"
@@ -279,11 +297,16 @@ extension SelfTest {
                 onceDisplayed(typed, { md.reader?.text.string.contains(label) == true }) { total in
                     print(String(format: "md input %d %.2f ms %.2f ms %.2f MiB", i, input, total, footprintMB()))
                     let old = md.reader
+                    let cache = old?.images
+                    let image = cache?.thumbnails.values.first
                     md.show(.edit)
                     wc.window?.displayIfNeeded()
-                    DispatchQueue.main.asyncAfter(deadline: .now()+0.5) { [weak old] in
+                    DispatchQueue.main.asyncAfter(deadline: .now()+0.5) { [weak old, weak image, weak cache] in
                         print(String(format: "md closed %d %.2f MiB", i, footprintMB()))
-                        guard old == nil, md.reader == nil else { print("retained reader"); exit(1) }
+                        guard old == nil, md.reader == nil, cache == nil, image == nil else {
+                            print("retained reader", old != nil, "cache", cache != nil, "image", image != nil)
+                            exit(1)
+                        }
                         if i < 5 { cycle(i+1); return }
                         doc.updateChangeCount(.changeCleared)
                         doc.close()

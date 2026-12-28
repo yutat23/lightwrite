@@ -20,13 +20,13 @@ A shared Rust core handles text, encodings, search and Markdown parsing. The Mac
 
 ## Getting started
 
-Download the ZIP for your system, extract it and open the application. [Read the v0.3.0 release notes](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0).
+Download the ZIP for your system, extract it and open the application. [Read the v0.3.1 release notes](https://github.com/yutat23/lightwrite/releases/tag/v0.3.1).
 
-| Platform | Download (v0.3.0) | Application |
+| Platform | Download (v0.3.1) | Application |
 |---|---|---|
-| macOS 14 or newer, Apple Silicon | [`macos-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-macos-arm64.zip) | `LightWrite.app` |
-| Windows 10 or 11, Intel or AMD | [`windows-x64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-x64.zip) | `lightwrite.exe` |
-| Windows 10 or 11, Arm | [`windows-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-arm64.zip) | `lightwrite.exe` |
+| macOS 14 or newer, Apple Silicon | [`macos-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.1/LightWrite-0.3.1-macos-arm64.zip) | `LightWrite.app` |
+| Windows 10 or 11, Intel or AMD | [`windows-x64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.1/LightWrite-0.3.1-windows-x64.zip) | `lightwrite.exe` |
+| Windows 10 or 11, Arm | [`windows-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.1/LightWrite-0.3.1-windows-arm64.zip) | `lightwrite.exe` |
 
 Mac builds use an ad hoc signature and are not notarized. Windows builds do not carry a publisher signature. Your operating system may restrict the first launch.
 
@@ -61,7 +61,7 @@ Open a `.md`, `.markdown`, `.mdown` or `.mkd` file. For a new document, select `
 | Preview (`プレビュー`) | ⌥⌘3 | Ctrl+Alt+3 |
 | Move focus between panes | ⌥⌘4 | F6 |
 
-Source is the default. In split view, unsaved edits appear after a short pause. Use `目次` to navigate headings or `原文へ` to jump back to the source. The preview is read-only. It displays image alt text and does not execute HTML.
+Source is the default. In split view, unsaved edits appear after a short pause. Use `目次` to navigate headings or `原文へ` to jump back to the source. The preview is read-only. The preview displays images referenced by relative paths within the saved document’s folder and its subfolders. Click `画像を読み込む` to fetch an individual external image. The preview does not execute HTML. See [image preview benchmarks](docs/MARKDOWN-IMAGES-PERFORMANCE.md) (Japanese).
 
 Documents over 1 MiB use manual refresh. Documents over 8 MiB remain in source view. Slow conversions can also trigger manual refresh. See the [Markdown guide in Japanese](docs/MARKDOWN.md).
 
