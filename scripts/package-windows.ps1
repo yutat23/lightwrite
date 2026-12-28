@@ -16,10 +16,12 @@ $Out = Join-Path $Root "build"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 # The C runtime is linked in statically, so the zip runs without the Visual C++ redistributable.
-# CARGO_ENCODED_RUSTFLAGS would take precedence over RUSTFLAGS: it must not be set.
-Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
 $Sysroot = (& rustc --print sysroot).Trim()
+if ($LASTEXITCODE -ne 0) { throw "rustc --print sysroot failed" }
+$CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+$Flags = @("-C", "target-feature=+crt-static", "--remap-path-prefix=$HOME=/home",
+           "--remap-path-prefix=$Sysroot=/toolchain", "--remap-path-prefix=$CargoHome=/cargo",
+           "--remap-path-prefix=$Root=/lightwrite")
 $Built = @()
 
 foreach ($arch in $Targets) {
@@ -29,8 +31,14 @@ foreach ($arch in $Targets) {
         Write-Warning "skipping ${name}: the Rust target $triple is not installed"
         continue
     }
-    & cargo build --release -p lightwrite-win --manifest-path (Join-Path $Root "Cargo.toml") --target $triple --target-dir $TargetDir
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $triple" }
+    $previous = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = $Flags -join [char]31
+        & cargo build --locked --release -p lightwrite-win --manifest-path (Join-Path $Root "Cargo.toml") --target $triple --target-dir $TargetDir
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $triple" }
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previous
+    }
     $exe = Join-Path $TargetDir "$triple\release\lightwrite.exe"
     # Check the result: no Visual C++ runtime DLL among the imports.
     $bytes = [System.IO.File]::ReadAllBytes($exe)
@@ -45,10 +53,12 @@ foreach ($arch in $Targets) {
     Copy-Item -LiteralPath $exe -Destination $stage
     # UTF-8 with a BOM and CRLF (this script itself stays ASCII: Windows PowerShell reads it in the ANSI code page).
     Copy-Item -LiteralPath (Join-Path $Root "win\res\README.txt") -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $stage "LICENSE.txt")
+    Copy-Item -LiteralPath (Join-Path $Root "THIRD-PARTY-NOTICES.txt") -Destination $stage
 
     $zip = Join-Path $Out "LightWrite-$Version-windows-$name.zip"
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-    Compress-Archive -LiteralPath (Join-Path $stage "lightwrite.exe"), (Join-Path $stage "README.txt") -DestinationPath $zip
+    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
     Remove-Item -LiteralPath $stage -Recurse -Force
     $Built += $zip
 }

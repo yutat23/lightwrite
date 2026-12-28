@@ -32,13 +32,17 @@ struct Theme: Codable, Equatable {
     static let builtins: [Theme] = loadBuiltins()
 
     private static func loadBuiltins() -> [Theme] {
-        let bundleURL = Bundle.main.url(forResource: "themes", withExtension: "json")
+        var candidates = [Bundle.main.url(forResource: "themes", withExtension: "json")]
+        #if !LIGHTWRITE_BUNDLE
+        // A standalone SwiftPM executable has no app resources. Never ship its source path.
         let repoURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("editor/data/themes.json")
-        for url in [bundleURL, repoURL].compactMap({ $0 }) {
+        candidates.append(repoURL)
+        #endif
+        for url in candidates.compactMap({ $0 }) {
             if let data = try? Data(contentsOf: url),
                let themes = try? JSONDecoder().decode([Theme].self, from: data),
                themes.count >= 2 {

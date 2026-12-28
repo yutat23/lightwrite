@@ -1,0 +1,71 @@
+name: Test and package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lightwrite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-26
+            target: aarch64-apple-darwin
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check toolchain and test Rust workspace
+        shell: bash
+        run: |
+          rustc -vV
+          rustup target add ${{ matrix.target }}
+          cargo test --locked --workspace --target ${{ matrix.target }}
+      - name: Check notices, build the app and test Swift
+        if: runner.os == 'macOS'
+        run: |
+          python3 scripts/notices.py --check
+          scripts/package-macos.sh
+          swift build --product LightWriteTests
+          .build/debug/LightWriteTests
+      - name: Build the portable app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $architecture = "${{ matrix.target }}".Split("-")[0]
+          ./scripts/package-windows.ps1 -Targets $architecture
+      - name: Check distribution archive and isolated update
+        shell: bash
+        run: |
+          python3 scripts/verify-package.py ${{ matrix.platform }}
+          cargo test --locked -p lightwrite-core --target ${{ matrix.target }} --lib package_update_in_isolation -- --ignored
+      - name: Keep the checked ZIP for review
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: LightWrite-${{ matrix.platform }}
+          path: build/LightWrite-*-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

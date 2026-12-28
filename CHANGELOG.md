@@ -1,0 +1,21 @@
+# 変更履歴 / Changelog
+
+## v0.3.0 — 初回公開候補 / Unreleased
+
+初回配布に向けて、以下の機能をまとめました。v0.1.0 から v0.2.0 までは開発上の区切りです。
+
+- **Markdown**　原文編集、ライブプレビュー付き分割、閲覧表示を切り替えられます。見出し・リスト・表の入力支援、目次、検索、原文への移動に対応しました。[操作ガイド](docs/MARKDOWN.md)
+- **検索と置換**　正規表現、複数ファイルの Grep、変更内容を確認してから実行する Grep 置換、バックアップを利用できます。
+- **編集と表示**　大容量ファイル、矩形選択、複数カーソル、行ブックマーク、可変幅フォント、セッション復元に対応しました。
+- **ログとデータ**　ログ追従、行フィルター、CSV・TSV、JSON 整形、差分表示を追加しました。
+- **更新**　GitHub Releases で新しい通常版を確認し、利用者の承認後に取得します。自動確認は既定でオフです。
+
+### English
+
+This is the first public release candidate. Versions v0.1.0 through v0.2.0 were internal milestones.
+
+- Edit Markdown in source, split or reading mode. Navigate headings, search rendered text and jump back to the source.
+- Search across files with regular expressions. Review replacements and keep backups.
+- Edit large files with multiple cursors, rectangular selections, bookmarks and proportional fonts. Save and restore sessions.
+- Follow logs, filter lines, transform CSV and TSV, format JSON and compare changes.
+- Check GitHub Releases for stable updates. Automatic checks are off by default. Downloads require confirmation.

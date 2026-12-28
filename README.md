@@ -1,5 +1,7 @@
 # LightWrite
 
+[English](README.en.md) · [変更履歴](CHANGELOG.md) · [セキュリティ報告](SECURITY.md)
+
 <img src="docs/icon-preview.png" width="128" alt="LightWrite icon">
 
 軽量・高速な macOS / Windows 用テキストエディタ。巨大ファイル（1GB 級）の編集、正規表現検索・置換、矩形選択、複数ファイルの Grep 置換、ログ追従に対応します。
@@ -10,6 +12,28 @@
 - 独自テキストエンジン（Piece Table + mmap）と、セル格子に文字を並べる独自描画
 - 正規表現は PCRE2（JIT）を静的に組み込み
 - macOS 14 以降 / Apple Silicon、Windows 10 / 11（x64 / ARM64）
+
+## 画面
+
+### macOS
+
+![Mac で Markdown の原文とプレビューを並べて編集](docs/screenshots/mac.png)
+
+### Windows
+
+![Windows のダークテーマで Markdown の表とタスクリストを確認](docs/screenshots/windows.png)
+
+## 入手方法
+
+初回公開候補は v0.3.0 です。公開後は [Releases](https://github.com/yutat23/lightwrite/releases) から ZIP をダウンロードし、展開して使えます。公開前やご自身でビルドする場合は以下の手順を参照してください。
+
+| 環境 | ZIP ファイル名の末尾 | 起動するファイル |
+|---|---|---|
+| Mac（Apple Silicon） | `macos-arm64.zip` | `LightWrite.app` |
+| Windows（Intel・AMD） | `windows-x64.zip` | `lightwrite.exe` |
+| Windows（Arm） | `windows-arm64.zip` | `lightwrite.exe` |
+
+Mac 版は ad-hoc 署名で、Apple の公証は受けていません。Windows 版も発行元のコード署名はありません。OS が初回起動を制限する場合があります。
 
 ## ビルド
 
@@ -32,8 +56,6 @@ scripts/install.sh           # /Applications にインストールし、Launch S
 - **サービス**: 右クリックメニューの下部（項目が多い場合は「サービス」の中）に「LightWriteで開く」（ファイル）と「LightWriteでGrep」（フォルダ）が出ます。表示されないときは「システム設定 → キーボード → キーボードショートカット → サービス → ファイルとフォルダ」でオンにします。ここでショートカットキーも割り当てられます。
 - **Finder のツールバー**: ⌘ を押しながら LightWrite.app を Finder のツールバーへドラッグしておくと、ファイルをそのボタンにドロップして開けます。
 
-ad-hoc 署名のため、初回起動時に確認が出た場合は右クリック →「開く」を選んでください。
-
 ### テスト
 
 ```sh
@@ -41,7 +63,7 @@ scripts/build-core.sh                                                        # R
 swift build --product LightWriteTests && .build/debug/LightWriteTests      # コア（バッファ・文字コード・検索・Grep など）
 LIGHTWRITE_SELFTEST=1 build/LightWrite.app/Contents/MacOS/LightWrite        # アプリ内シナリオ（IME・矩形選択・置換・保存など）
 LIGHTWRITE_SELFTEST=markdown build/LightWrite.app/Contents/MacOS/LightWrite # Markdown の操作、表示、再読み込み
-cargo test                                                                   # Rust コア(core/, ffi/)
+cargo test --workspace --locked                                              # Rust の全テスト
 python3 scripts/make-bench-files.py /tmp/lw 100mb longline                   # ベンチマーク用ファイル生成
 LIGHTWRITE_SELFTEST=1 LIGHTWRITE_BENCH_FILE=/tmp/lw/bench-100mb.log build/LightWrite.app/Contents/MacOS/LightWrite
 ```
@@ -156,3 +178,9 @@ Tests/                  自前のテストランナーとベンチマーク
 docs/DESIGN.md          設計方針
 docs/WINDOWS-PORT.md    Windows 版の計画と記録
 ```
+
+## ライセンスと報告窓口
+
+LightWrite の独自コードは [MIT License](LICENSE) で提供します。PCRE2、SLJIT、Rust の依存ライブラリなどには、それぞれの[ライセンスと著作権表示](THIRD-PARTY-NOTICES.txt)が適用されます。
+
+通常の不具合や改善提案は [Issues](https://github.com/yutat23/lightwrite/issues) へお願いします。脆弱性については [セキュリティ報告手順](SECURITY.md)をご覧ください。

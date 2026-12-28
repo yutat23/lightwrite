@@ -176,6 +176,8 @@ impl Update {
             "LightWrite.app/Contents/PkgInfo",
             "LightWrite.app/Contents/Resources/themes.json",
             "LightWrite.app/Contents/Resources/AppIcon.icns",
+            "LightWrite.app/Contents/Resources/LICENSE.txt",
+            "LightWrite.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
             "LightWrite.app/Contents/_CodeSignature/CodeResources",
         ];
         let mut remaining = 128u64 << 20;
