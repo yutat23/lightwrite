@@ -21,7 +21,7 @@ impl View {
     /// Layout parameters of logical lines (rectangles ignore wrapping).
     pub(crate) fn line_params(&self) -> LayoutParams {
         let p = self.layout.params();
-        LayoutParams::new(p.tab_width, None, p.ascii_width)
+        LayoutParams { wrap_columns: None, ..p }
     }
 
     pub(crate) fn tab_width(&self) -> usize {
@@ -38,6 +38,7 @@ impl View {
 
     /// Applies a plan; an empty plan beeps.
     pub(crate) fn apply_plan(&mut self, plan: EditPlan) {
+        if self.extra.read_only { beep(); return; }
         if plan.is_empty() {
             beep();
             return;
@@ -126,6 +127,7 @@ impl View {
 
     /// Typed text: into the rectangle's rows, or replacing every selection.
     pub(crate) fn type_text(&mut self, text: &str) {
+        if self.extra.read_only { beep(); return; }
         if let Some(r) = self.rect {
             let params = self.line_params();
             let res = rect::rect_replace(&mut self.model, r, text, params, |v| self.widths.cells(v));
@@ -142,11 +144,29 @@ impl View {
     }
 
     pub(crate) fn newline(&mut self) {
+        if self.doc.language_name.as_deref() == Some("Markdown") && self.rect.is_none() {
+            let name = if self.auto_indent() { "enterIndent" } else { "enter" };
+            if self.markdown_edit(name).is_ok() { return; }
+        }
         let plan = ec::plan_insert_newline(self.model.table(), self.model.selections(), self.auto_indent());
         self.apply_plan(plan);
     }
 
+    pub(crate) fn markdown_edit(&mut self, name: &str) -> Result<(), &'static str> {
+        if self.extra.read_only || self.rect.is_some() || self.comp.is_some() {
+            return Err("編集できる原文で操作してください。");
+        }
+        let edits = lightwrite_core::markdown::edit::format(self.model.table(), self.model.selections(), name)?;
+        self.apply_plan(EditPlan {
+            kind: EditKind::Other,
+            selections: edits.iter().map(|e| Selection::new(e.anchor, e.head)).collect(),
+            edits: edits.into_iter().map(|e| lightwrite_core::TextEdit::new(e.start..e.end, e.text)).collect(),
+        });
+        Ok(())
+    }
+
     pub(crate) fn tab(&mut self, back: bool) {
+        if self.extra.read_only { beep(); return; }
         if let Some(r) = self.rect {
             if back {
                 beep();
@@ -170,6 +190,7 @@ impl View {
 
     /// Backspace / Delete, with Ctrl a word at a time.
     pub(crate) fn delete_key(&mut self, forward: bool, word: bool) {
+        if self.extra.read_only { beep(); return; }
         if let Some(r) = self.rect {
             if !word {
                 let params = self.line_params();
@@ -246,6 +267,7 @@ impl View {
 
     /// Removes what Cut copied.
     pub(crate) fn cut_selection(&mut self) {
+        if self.extra.read_only { beep(); return; }
         if let Some(r) = self.rect {
             let params = self.line_params();
             let (_, res) = rect::rect_cut(&mut self.model, r, params, |v| self.widths.cells(v));
@@ -257,6 +279,7 @@ impl View {
     }
 
     pub(crate) fn paste_payload(&mut self, text: &str, kind: ClipboardKind) {
+        if self.extra.read_only { beep(); return; }
         if kind == ClipboardKind::Rectangular {
             let params = self.line_params();
             let cur = self.rect;

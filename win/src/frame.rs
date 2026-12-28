@@ -15,11 +15,12 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::{self, Command, MenuHandles};
+use crate::markdown;
 use crate::util::{set_state, take_state, wide, with_state};
 use crate::{app, file, findbar, grep, prefs, settings, statusbar, titlebar, view};
 
@@ -28,6 +29,8 @@ const CLASS: PCWSTR = w!("LightWriteFrame");
 pub struct Frame {
     pub titlebar: HWND,
     pub view: HWND,
+    pub reference: Option<HWND>,
+    pub markdown: Option<Box<markdown::Markdown>>,
     pub findbar: HWND,
     pub statusbar: HWND,
     pub menus: MenuHandles,
@@ -128,8 +131,11 @@ fn create_frame_window(
                 return Err(e);
             }
         };
-        set_state(hwnd, Frame { titlebar: tb, view, findbar: fb, statusbar: sb, menus, mica_top: None, mica_allowed: true });
+        set_state(hwnd, Frame { titlebar: tb, view, reference: None, markdown: None, findbar: fb, statusbar: sb, menus, mica_top: None, mica_allowed: true });
         app::window_opened(doc_id, hwnd);
+        if !crate::util::env_flag("LIGHTWRITE_SELFTEST") && std::env::var_os("LIGHTWRITE_BENCH_FILE").is_none() {
+            SetTimer(Some(hwnd), crate::workspace::TIMER, 1000, None);
+        }
         DragAcceptFiles(hwnd, true);
         let colors = settings::active_colors();
         settings::apply_titlebar_dark_mode(hwnd, colors.is_dark);
@@ -149,8 +155,11 @@ fn create_frame_window(
         layout_children(hwnd);
         update_title(hwnd);
         update_status(hwnd);
+        if view::menu_state(view).is_some_and(|(_, lang)| lang.as_deref() == Some("Markdown")) {
+            markdown::sync(hwnd, true, false, false, false);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetFocus(Some(view));
+        let _ = SetFocus(markdown::focus(hwnd));
         Ok(hwnd)
     }
 }
@@ -161,6 +170,58 @@ pub fn titlebar_of(hwnd: HWND) -> Option<HWND> {
 
 pub fn view_of(hwnd: HWND) -> Option<HWND> {
     with_state(hwnd, |f: &mut Frame| f.view)
+}
+
+pub fn reference_of(hwnd: HWND) -> Option<HWND> {
+    with_state(hwnd, |f: &mut Frame| f.reference).flatten()
+}
+
+fn toggle_reference(hwnd: HWND) {
+    let Some(primary) = view_of(hwnd) else { return };
+    if let Some(other) = with_state(hwnd, |f: &mut Frame| f.reference.take()).flatten() {
+        unsafe {
+            let _ = SetFocus(Some(primary));
+            let _ = DestroyWindow(other);
+        }
+    } else {
+        match view::create(hwnd, app::next_doc_id()) {
+            Ok(other) => {
+                with_state(hwnd, |f: &mut Frame| f.reference = Some(other));
+                view::with_view(other, |v| v.extra.read_only = true);
+                sync_reference(hwnd);
+            }
+            Err(e) => return crate::dialog::error(hwnd, "分割できませんでした", &e.to_string()),
+        }
+    }
+    layout_children(hwnd);
+}
+
+/// The secondary pane shares the piece buffers but owns its selection, scroll and
+/// layout. It never has a file path, a second writable model or a second undo stack.
+pub fn sync_reference(hwnd: HWND) {
+    let (Some(primary), Some(other)) = (view_of(hwnd), reference_of(hwnd)) else { return };
+    let Some((table, doc, markers, bookmarks)) = view::with_view(primary, |v| {
+        (v.model.table().clone(), v.doc.clone(), v.extra.markers.clone(), v.extra.bookmarks.clone())
+    }) else { return };
+    view::with_view(other, |v| {
+        let old = v.model.selections().to_vec();
+        v.model.reset(table);
+        let clamp = |n| lightwrite_editor::find::clamp_to_char_boundary(v.model.table(), n);
+        let selection = old.into_iter().map(|s| lightwrite_core::Selection::new(clamp(s.anchor), clamp(s.head))).collect();
+        v.model.set_selections(selection);
+        v.mouse.cancel();
+        v.rect = None;
+        v.doc = doc;
+        v.doc.mark_saved(v.model.state_id());
+        v.extra.markers = markers;
+        v.extra.bookmarks = bookmarks;
+        v.layout = lightwrite_editor::layout::EditorLayout::new(v.params(), v.model.table(), &v.widths);
+        v.set_language(v.doc.language_name.clone());
+        v.scroll_row = v.scroll_row.min(v.max_top_row());
+        v.schedule_measure();
+        v.scrollbars_changed = true;
+        v.invalidate();
+    });
 }
 
 pub fn findbar_of(hwnd: HWND) -> Option<HWND> {
@@ -176,6 +237,7 @@ pub fn relayout(hwnd: HWND) {
 }
 
 pub fn on_text_changed(hwnd: HWND) {
+    sync_reference(hwnd);
     if let Some(fb) = findbar_of(hwnd) {
         findbar::on_text_changed(fb);
     }
@@ -219,14 +281,17 @@ pub fn apply_theme(hwnd: HWND) {
     titlebar::set_colors(tb, &colors);
     update_backdrop(hwnd, true);
     view::set_colors(view, colors);
+    if let Some(other) = reference_of(hwnd) { view::set_colors(other, colors); }
     findbar::apply_theme(fb);
     statusbar::set_colors(sb, colors);
+    markdown::theme(hwnd);
 }
 
 /// Applies changed settings: children's layout, colors, and the editor's own options.
 pub fn apply_settings(hwnd: HWND) {
     layout_children(hwnd);
     apply_theme(hwnd);
+    if let Some(other) = reference_of(hwnd) { view::apply_settings(other); prefs::apply_view_settings(other); }
     if let Some(view) = view_of(hwnd) {
         view::apply_settings(view);
         prefs::apply_view_settings(view);
@@ -240,6 +305,7 @@ pub fn try_close(hwnd: HWND) -> bool {
     if !file::confirm_close(hwnd) {
         return false;
     }
+    crate::workspace::remember_closed(hwnd);
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
@@ -302,7 +368,24 @@ fn layout_children(hwnd: HWND) {
             let _ = ShowWindow(fb, SW_HIDE);
         }
         let view_h = (h - tb_h - fb_h - sb_h).max(0);
-        let _ = MoveWindow(view, 0, tb_h + fb_h, w, view_h, true);
+        let area = RECT { left: 0, top: tb_h + fb_h, right: w, bottom: tb_h + fb_h + view_h };
+        let area = markdown::layout(hwnd, area).unwrap_or(area);
+        let mode = markdown::mode(hwnd);
+        let show_source = mode != Some(Command::MdPreview);
+        let show_other = mode.is_none() || mode == Some(Command::MdEdit);
+        let mut right = area.right;
+        let height = (area.bottom - area.top).max(0);
+        if let Some(other) = reference_of(hwnd) {
+            if show_other {
+                right /= 2;
+                let _ = MoveWindow(other, right + 1, area.top, (area.right - right - 1).max(0), height, true);
+            }
+            let _ = ShowWindow(other, if show_other { SW_SHOWNA } else { SW_HIDE });
+        }
+        if show_source {
+            let _ = MoveWindow(view, 0, area.top, right, height, true);
+        }
+        let _ = ShowWindow(view, if show_source { SW_SHOWNA } else { SW_HIDE });
         if show_sb && sb_h > 0 {
             let _ = ShowWindow(sb, SW_SHOW);
             let _ = MoveWindow(sb, 0, tb_h + fb_h + view_h, w, sb_h, true);
@@ -312,8 +395,33 @@ fn layout_children(hwnd: HWND) {
     }
 }
 
-fn command(hwnd: HWND, cmd: Command) {
+pub(crate) fn command(hwnd: HWND, cmd: Command) {
+    if markdown::command(hwnd, cmd) { return; }
+    if let Some(other) = reference_of(hwnd).filter(|&o| o == unsafe { GetFocus() }) {
+        match cmd {
+            Command::Copy | Command::SelectAll | Command::SelectLine | Command::SelectWord => return view::command(other, cmd),
+            Command::Undo | Command::Redo | Command::Paste | Command::Cut | Command::ReplaceAll
+            | Command::Delete | Command::Indent | Command::Outdent | Command::ToggleComment
+            | Command::DuplicateLine | Command::DeleteLine | Command::MoveLineUp | Command::MoveLineDown
+            | Command::SortLines | Command::RemoveDuplicateLines | Command::TrimTrailingWhitespace
+            | Command::Uppercase | Command::Lowercase | Command::Capitalize | Command::ToHalfWidth
+            | Command::ToFullWidth => {
+                return flash_status(hwnd, "右側は参照用です。左側で編集してください");
+            }
+            _ => {}
+        }
+    }
     match cmd {
+        Command::CheckUpdate => crate::update::check(hwnd),
+        Command::AutoUpdate => crate::update::toggle(),
+        Command::Split => toggle_reference(hwnd),
+        Command::ReopenClosed | Command::CopyPath | Command::SaveSession | Command::RestoreSession
+        | Command::Follow | Command::PauseFollow | Command::ReadOnly | Command::ToggleBookmark | Command::ClearBookmarks
+        | Command::NextBookmark | Command::PreviousBookmark | Command::MarkRed | Command::MarkGreen
+        | Command::MarkBlue | Command::MarkYellow | Command::MarkPurple | Command::ClearMarkers
+        | Command::Filter | Command::FilterNumbered | Command::Exclude | Command::Extract | Command::Count | Command::CsvToTsv
+        | Command::TsvToCsv | Command::CsvColumn | Command::PrettyJson | Command::MinifyJson
+        | Command::DiffSaved | Command::DiffFile => crate::workspace::command(hwnd, cmd),
         Command::NewWindow => {
             let _ = open(None);
         }
@@ -488,6 +596,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
         }
         match msg {
+            WM_ERASEBKGND | WM_CTLCOLORBTN | WM_CTLCOLOREDIT if markdown::mode(hwnd).is_some() => {
+                let colors = settings::active_colors();
+                let bg = crate::darkmode::colorref(if msg == WM_CTLCOLOREDIT { colors.bg } else { colors.gutter_bg });
+                let dc = HDC(wparam.0 as *mut c_void);
+                let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+                SetDCBrushColor(dc, bg);
+                if msg == WM_ERASEBKGND {
+                    let mut r = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut r);
+                    FillRect(dc, &r, brush);
+                    LRESULT(1)
+                } else {
+                    SetBkColor(dc, bg);
+                    SetTextColor(dc, crate::darkmode::colorref(colors.fg));
+                    LRESULT(brush.0 as isize)
+                }
+            }
+            WM_NOTIFY if markdown::notify(hwnd, lparam) => LRESULT(0),
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED if markdown::drag(hwnd, msg, lparam) => LRESULT(0),
             WM_NCCALCSIZE if wparam.0 != 0 => {
                 // No caption: the client area starts at the window's top (below the frame's
                 // invisible border when maximized, which would otherwise be off the screen).
@@ -589,7 +716,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SETFOCUS => {
-                if let Some(view) = view_of(hwnd) {
+                if let Some(view) = markdown::focus(hwnd) {
                     let _ = SetFocus(Some(view));
                 }
                 LRESULT(0)
@@ -602,9 +729,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         let loading = view::is_loading(view);
                         let recent = file::recent_display_entries();
                         commands::update_file_menu(&menus, has_path, loading, &recent);
+                        if view::is_read_only(view) {
+                            for cmd in [Command::Save, Command::SaveAs] {
+                                let _ = EnableMenuItem(menus.file_menu, cmd as u32, MF_BYCOMMAND | MF_GRAYED);
+                            }
+                        }
+                    }
+                    if popup == menus.help_menu {
+                        let flag = if crate::update::enabled() { MF_CHECKED } else { MF_UNCHECKED };
+                        let _ = CheckMenuItem(popup, Command::AutoUpdate as u32, (MF_BYCOMMAND | flag).0);
+                    }
+                    if popup == menus.history_menu {
+                        findbar::update_history_menu(popup);
                     }
                     if popup == menus.search_menu {
-                        commands::update_search_menu(&menus, !findbar::shared_query().is_empty());
+                        commands::update_search_menu(&menus, markdown::reading(hwnd) || !findbar::shared_query().is_empty());
                     }
                     if popup == menus.view_menu
                         || popup == menus.lang_menu
@@ -612,13 +751,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     {
                         if let Some((wrap, lang)) = view::menu_state(view) {
                             commands::update_view_menu(&menus, wrap, lang.as_deref());
+                            markdown::update_menu(hwnd, menus.view_menu);
+                            let (follow, paused) = view::with_view(view, |v| (v.extra.following, v.extra.paused)).unwrap_or_default();
+                            let _ = EnableMenuItem(menus.view_menu, Command::PauseFollow as u32, MF_BYCOMMAND | if follow { MF_ENABLED } else { MF_GRAYED });
+                            let _ = EnableMenuItem(menus.view_menu, Command::ReadOnly as u32, MF_BYCOMMAND | if follow { MF_GRAYED } else { MF_ENABLED });
+                            for (cmd, on) in [
+                                (Command::ReadOnly, view::is_read_only(view)),
+                                (Command::Follow, follow),
+                                (Command::PauseFollow, paused),
+                                (Command::Split, reference_of(hwnd).is_some()),
+                            ] {
+                                let flag = if on { MF_CHECKED } else { MF_UNCHECKED };
+                                let _ = CheckMenuItem(menus.view_menu, cmd as u32, (MF_BYCOMMAND | flag).0);
+                            }
                         }
                     }
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == crate::workspace::TIMER => {
+                crate::workspace::poll(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == markdown::TIMER => {
+                markdown::timer(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == crate::workspace::PROCESS_TIMER => {
+                if let Some(view) = view_of(hwnd) { crate::workspace::finish_processing(hwnd, view); }
+                LRESULT(0)
+            }
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as u16;
+                if lparam.0 != 0 && markdown::button(hwnd, id) { return LRESULT(0); }
+                if findbar::choose_history(hwnd, id) { return LRESULT(0); }
                 if let Some(cmd) = Command::from_id(id) {
                     command(hwnd, cmd);
                     return LRESULT(0);
@@ -681,6 +847,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                markdown::theme(hwnd);
                 layout_children(hwnd);
                 LRESULT(0)
             }
@@ -689,6 +856,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                markdown::detach(hwnd);
                 findbar::close_goto_for_frame(hwnd);
                 if let Some(view) = view_of(hwnd) {
                     view::mark_closing(view);

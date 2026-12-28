@@ -81,7 +81,7 @@ pub struct RectEditResult {
 #[inline]
 fn unwrapped_params(params: LayoutParams) -> LayoutParams {
     let p = params.normalized();
-    LayoutParams::new(p.tab_width, None, p.ascii_width)
+    LayoutParams { wrap_columns: None, ..p }
 }
 
 #[inline]

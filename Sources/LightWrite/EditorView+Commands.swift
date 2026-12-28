@@ -1,6 +1,12 @@
 import AppKit
 import LightWriteCore
 
+extension NSPasteboard {
+    /// Test runs must not replace the user's clipboard.
+    static let lightWrite = ProcessInfo.processInfo.environment["LIGHTWRITE_SELFTEST"] == nil
+        ? NSPasteboard.general : NSPasteboard.withUniqueName()
+}
+
 extension NSPasteboard.PasteboardType {
     static let lightwriteRect = NSPasteboard.PasteboardType("com.lightwrite.rectangular")
     static let lightwriteLine = NSPasteboard.PasteboardType("com.lightwrite.fullline")
@@ -12,11 +18,22 @@ extension EditorView: NSMenuItemValidation {
     private var table: PieceTable { model.table }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if model.isReadOnly {
+            switch item.action {
+            case #selector(undo(_:)), #selector(redo(_:)), #selector(cut(_:)), #selector(paste(_:)), #selector(delete(_:)),
+                 #selector(shiftLeft(_:)), #selector(shiftRight(_:)), #selector(toggleComment(_:)),
+                 #selector(duplicateLine(_:)), #selector(deleteLine(_:)), #selector(moveLineUp(_:)), #selector(moveLineDown(_:)),
+                 #selector(sortLines(_:)), #selector(removeDuplicateLines(_:)), #selector(trimTrailingWhitespace(_:)),
+                 #selector(uppercaseWord(_:)), #selector(lowercaseWord(_:)), #selector(capitalizeWord(_:)),
+                 #selector(toHalfWidth(_:)), #selector(toFullWidth(_:)): return false
+            default: break
+            }
+        }
         switch item.action {
         case #selector(undo(_:)): return model.canUndo && marked == nil
         case #selector(redo(_:)): return model.canRedo && marked == nil
         case #selector(cut(_:)), #selector(copy(_:)): return true
-        case #selector(paste(_:)): return NSPasteboard.general.string(forType: .string) != nil
+        case #selector(paste(_:)): return NSPasteboard.lightWrite.string(forType: .string) != nil
         case #selector(toggleComment(_:)): return highlighter?.language.definition.commentPrefix != nil
         default: return true
         }
@@ -41,7 +58,7 @@ extension EditorView: NSMenuItemValidation {
     // MARK: Clipboard
 
     @objc func copy(_ sender: Any?) {
-        let pb = NSPasteboard.general
+        let pb = NSPasteboard.lightWrite
         pb.clearContents()
         if let r = rect {
             let text = rectSelections(r).map { table.string(in: $0.range) }.joined(separator: "\n")
@@ -67,6 +84,7 @@ extension EditorView: NSMenuItemValidation {
     }
 
     @objc func cut(_ sender: Any?) {
+        guard !model.isReadOnly else { return }
         copy(sender)
         if rect != nil { rectReplace(""); return }
         if model.selections.allSatisfy(\.isEmpty) {
@@ -77,7 +95,8 @@ extension EditorView: NSMenuItemValidation {
     }
 
     @objc func paste(_ sender: Any?) {
-        let pb = NSPasteboard.general
+        guard !model.isReadOnly else { return }
+        let pb = NSPasteboard.lightWrite
         guard var text = pb.string(forType: .string) else { return }
         text = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let types = pb.types ?? []
@@ -431,7 +450,7 @@ extension EditorView: NSMenuItemValidation {
 
     /// Replaces the box contents on every line with `text` (lines distributed if counts match).
     func rectReplace(_ text: String) {
-        guard let r = rect else { return }
+        guard !model.isReadOnly, let r = rect else { return }
         let (c0, c1) = r.cells
         let lines = Array(r.lines)
         let parts = text.components(separatedBy: "\n")
@@ -458,7 +477,7 @@ extension EditorView: NSMenuItemValidation {
     }
 
     func rectDelete(backward: Bool) {
-        guard let r = rect else { return }
+        guard !model.isReadOnly, let r = rect else { return }
         let (c0, c1) = r.cells
         if c0 != c1 { rectReplace(""); return }
         if backward && c0 == 0 { NSSound.beep(); return }

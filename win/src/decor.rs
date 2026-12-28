@@ -70,7 +70,9 @@ impl View {
     /// language's tab settings (Mac `languageDidChange`).
     pub(crate) fn set_language(&mut self, name: Option<String>) {
         let s = settings::current();
+        let switch_wrap = (self.doc.language_name.as_deref() == Some("Markdown")) != (name.as_deref() == Some("Markdown"));
         self.doc.language_name = name;
+        if switch_wrap { self.set_wrap(self.doc.initial_wrap_enabled(&s)); }
         let lang = self
             .doc
             .language_name

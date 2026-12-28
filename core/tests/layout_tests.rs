@@ -40,6 +40,90 @@ fn layout_default(s: &str, wrap: Option<usize>, tab: usize) -> LineLayout {
     )
 }
 
+#[test]
+fn proportional_widths_cache_ascii_and_keep_control_rules() {
+    let mut widths = CellWidthTable::proportional(280);
+    let sample = "iWWiiWWii \tあ\u{301}😀".as_bytes();
+    let missing = vec!['i' as u32, 'W' as u32, 'あ' as u32, '😀' as u32];
+    assert_eq!(widths.missing_scalars(sample), missing);
+    let mut out = Vec::new();
+    widths.collect_missing_with(sample, &mut HashSet::new(), &mut out);
+    assert_eq!(out, missing);
+    let revision = widths.revision();
+    assert_eq!(widths.cells('W' as u32), 280);
+    widths.register_advances(3.64, &[('i' as u32, 3.432), ('W' as u32, 10.842)]);
+    assert_ne!(widths.revision(), revision);
+    assert_eq!(widths.cells('i' as u32), 264);
+    assert_eq!(widths.cells('W' as u32), 834);
+    let measured = widths.revision();
+    widths.register_cells(&[('あ' as u32, 1000), ('😀' as u32, 1024), (0x301, 99), (32, 99)]);
+    assert_eq!(widths.revision(), measured);
+    assert_eq!(widths.cells(32), 280);
+    assert_eq!(widths.cells(0x301), 0);
+    assert!(widths.missing_scalars(sample).is_empty());
+    let copy = widths.clone();
+    widths.clear_measured();
+    assert_eq!(widths.missing_scalars(sample), missing);
+    assert_eq!(copy.cells('あ' as u32), 1000);
+    assert_eq!(copy.cells('😀' as u32), 1024);
+}
+
+#[test]
+fn proportional_layout_round_trips_wrapping_tabs_and_selection() {
+    let mut widths = CellWidthTable::proportional(280);
+    widths.register_cells(&[('i' as u32, 264), ('W' as u32, 834), ('あ' as u32, 1000)]);
+    let bytes = "WWWiiiWW\tiあ".as_bytes();
+    let width = |v| widths.cells(v);
+    let boundaries = [
+        (0, 0), (1, 834), (2, 1668), (3, 2502), (4, 2766), (5, 3030),
+        (6, 3294), (7, 4128), (8, 4962), (9, 5600), (10, 5864), (13, 6864),
+    ];
+    for wrap in [None, Some(900), Some(2200), Some(3300)] {
+        let params = LayoutParams::new(4, wrap, 280).with_proportional(true);
+        let layout = LineLayout::new(bytes, params, width);
+        assert_eq!(layout.total_cells(), 6864);
+        assert_eq!(LineLayout::count_rows(bytes, params, width), layout.row_count());
+        assert_eq!(layout.byte_range_for_cells(bytes, params, width, 2502, 3294), (3..6, 2502, 3294));
+        for (byte, expected) in boundaries {
+            let (cell, row) = layout.cell_and_row(bytes, params, width, byte);
+            assert_eq!(cell, expected);
+            assert_eq!(layout.byte_at_row_cell(bytes, params, width, row, cell as f64), byte);
+        }
+    }
+}
+
+#[test]
+fn proportional_row_index_remeasures_after_an_estimate() {
+    let table = PieceTable::from("WWWW\niiii");
+    let mut rows = RowIndex::new(table.line_count());
+    let mut widths = CellWidthTable::proportional(280);
+    let p = LayoutParams::new(4, Some(1120), 280).with_proportional(true);
+    rows.measure_chunk_with_table(&table, p, &widths, 10, None);
+    assert_eq!(rows.total_rows(), 2);
+    widths.register_cells(&[('W' as u32, 834), ('i' as u32, 264)]);
+    rows.measure_chunk_with_table(&table, p, &widths, 10, None);
+    assert_eq!(rows.params(), Some(p));
+    assert_eq!(rows.total_rows(), 5);
+    assert_eq!(rows.position_of_row(4), RowPosition::new(1, 0));
+    rows.measure_chunk_with_table(&table, p.with_proportional(false), &widths, 10, None);
+    assert_eq!(rows.total_rows(), 2);
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn proportional_long_line_checkpoints_keep_large_positions() {
+    let bytes = vec![b'W'; 300_000];
+    let params = LayoutParams::new(4, None, 4096).with_proportional(true);
+    let width = |_| 16_000;
+    let layout = LineLayout::new(&bytes, params, width);
+    assert!(layout.total_cells() > u32::MAX as usize);
+    for i in [1023, 1024, 1025, 299_999, bytes.len()] {
+        let cell = i * 16_000;
+        assert_eq!(layout.cell_and_row(&bytes, params, width, i), (cell, 0));
+        assert_eq!(layout.byte_at_row_cell(&bytes, params, width, 0, cell as f64), i);
+    }
+}
+
 // --- Ported from Tests/LightWriteTests/FeatureTests.swift ---
 
 #[test]
@@ -946,16 +1030,19 @@ fn layout_overflow_safety_on_extreme_inputs() {
         LayoutParams::new(usize::MAX / 2 + 1, Some(16), 2),
         LayoutParams::new(usize::MAX, None, usize::MAX),
         LayoutParams {
+            proportional: false,
             tab_width: usize::MAX / 2 + 1,
             wrap_columns: Some(16),
             ascii_width: 2,
         },
         LayoutParams {
+            proportional: false,
             tab_width: usize::MAX,
             wrap_columns: Some(usize::MAX),
             ascii_width: usize::MAX,
         },
         LayoutParams {
+            proportional: false,
             tab_width: 0,
             wrap_columns: Some(0),
             ascii_width: 0,

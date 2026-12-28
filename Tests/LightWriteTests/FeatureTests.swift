@@ -7,6 +7,59 @@ private func layout(_ s: String, wrap: Int? = nil, tab: Int = 4) -> LineLayout {
 }
 
 func featureTests() {
+    run("Markdown formatting and immutable paged preview through Rust ABI") {
+        let original = "# 目次\n\n🦉重要\n\n" + String(repeating: "- [ ] 処理中\n", count: 600) + "\n## 末尾"
+        let model = TextModel(table: PieceTable(string: original))
+        let at = "# 目次\n\n🦉".utf8.count
+        model.selections = [Selection(at..<at + 6)]
+        try model.applyMarkdown("bold")
+        check(model.table.string.contains("🦉**重要**"))
+        let snapshot = model.table
+        let preview = try MarkdownPreview(snapshot, cancel: CancelToken())
+        model.undo()
+        checkEqual(model.table.string, original)
+        checkEqual(model.selections, [Selection(at..<at + 6)])
+        let page = try preview.page(0)
+        check(page.count > 1)
+        checkEqual(page.blocks[1].spans.first?.start, 2)
+        checkEqual(page.blocks[1].spans.first?.style, 1)
+        let headings = try preview.outline()
+        checkEqual(headings.map(\.title), ["目次", "末尾"])
+        checkEqual(preview.headingCount, 2)
+        let secondHeading = try preview.outline(first: 1, limit: 1)
+        checkEqual(secondHeading.map(\.title), ["末尾"])
+        let last = try preview.find("末尾", source: 0, offset: 0, backwards: false)
+        checkEqual(last?.start, headings.last?.start)
+        checkEqual(preview.pageIndex(at: last?.start ?? 0), page.count - 1)
+        let missing = try preview.find("存在しない", source: 0, offset: 0, backwards: true)
+        check(missing == nil)
+        model.isReadOnly = true
+        try model.applyMarkdown("h1")
+        checkEqual(model.table.string, original)
+        let cancel = CancelToken()
+        cancel.cancel()
+        do { _ = try MarkdownPreview(snapshot, cancel: cancel); check(false) }
+        catch { check(!error.localizedDescription.isEmpty) }
+        checkEqual(MarkdownPreview.autoLimit, 1 << 20)
+        checkEqual(MarkdownPreview.maxBytes, 8 << 20)
+    }
+
+    run("Text tools through Rust ABI") {
+        let input = "INFO id=1\nERR id=2\nERR id=2\n"
+        let lines = try TextTool.filterNumbered.transform(PieceTable(string: input), pattern: "ERR").string
+        checkEqual(lines, "2\tERR id=2\n3\tERR id=2\n")
+        let counted = try TextTool.count.transform(PieceTable(string: input), pattern: #"id=(\d+)"#, replacement: "$1", options: SearchOptions(regex: true))
+        checkEqual(counted.string, "2\t2\n1\t1\n")
+        let column = try TextTool.csvColumn.transform(PieceTable(string: "a,\"b,c\"\n"), pattern: "2").string
+        checkEqual(column, "b,c\n")
+        let json = try TextTool.minifyJson.transform(PieceTable(string: #"{ "日本語": 1.00 }"#)).string
+        checkEqual(json, #"{"日本語":1.00}"#)
+        let diff = try TextTool.diff.transform(PieceTable(string: "a\nb\n"), pattern: "a\nc\n").string
+        check(diff.contains("-c\n+b\n"))
+        do { _ = try TextTool.prettyJson.transform(PieceTable(string: "{")); check(false) }
+        catch { check(!error.localizedDescription.isEmpty) }
+    }
+
     run("Regex search basics") {
         let s = TextSnapshot(PieceTable(string: "foo bar\nFoo baz\nfoobar\n"))
         let r = try Regex("foo", options: SearchOptions())

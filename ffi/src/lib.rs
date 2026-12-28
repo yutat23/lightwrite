@@ -20,20 +20,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod grep;
 mod io;
 mod layout;
+mod markdown;
 mod model;
+mod operations;
 mod rows;
 mod search;
 mod syntax;
 mod table;
+mod update;
 
 pub use grep::*;
 pub use io::*;
 pub use layout::*;
+pub use markdown::*;
 pub use model::*;
+pub use operations::*;
 pub use rows::*;
 pub use search::*;
 pub use syntax::*;
 pub use table::*;
+pub use update::*;
 
 pub type LWStatus = i32;
 pub const LW_STATUS_OK: LWStatus = 0;

@@ -19,17 +19,23 @@ use lightwrite_core::PieceTable;
 /// table does not know (registered, so each is measured once).
 pub struct Widths {
     table: RefCell<CellWidthTable>,
+    full_width_grid: bool,
     measure: Option<Box<dyn Fn(u32) -> usize>>,
 }
 
 impl Widths {
     /// `measure` gives the width of a scalar the core rules do not settle (it must not use this table).
     pub fn new(full_width_grid: bool, measure: Option<Box<dyn Fn(u32) -> usize>>) -> Self {
-        Self { table: RefCell::new(CellWidthTable::new(full_width_grid)), measure }
+        Self { table: RefCell::new(CellWidthTable::new(full_width_grid)), full_width_grid, measure }
+    }
+
+    /// The measuring function applies the optional grid to wide characters.
+    pub fn proportional(space: usize, full_width_grid: bool, measure: Box<dyn Fn(u32) -> usize>) -> Self {
+        Self { table: RefCell::new(CellWidthTable::proportional(space)), full_width_grid, measure: Some(measure) }
     }
 
     pub fn full_width_grid(&self) -> bool {
-        self.table.borrow().full_width_grid()
+        self.full_width_grid
     }
 
     /// Changes when a width that layouts may have used changes.

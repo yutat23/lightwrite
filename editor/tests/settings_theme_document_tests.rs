@@ -22,6 +22,7 @@ fn settings_defaults_json_and_decode_merging() {
     let win = AppSettings::default_for(Platform::Windows);
     assert_eq!(mac.default_line_ending, LineEnding::Lf);
     assert_eq!(win.default_line_ending, LineEnding::Crlf);
+    assert!(mac.show_monospaced_fonts_only && win.show_monospaced_fonts_only);
     assert_eq!(mac.large_file_threshold_mb, 64);
     assert_eq!(mac.tab_width_for(Some("Makefile")), 8);
     assert!(!mac.soft_tabs_for(Some("Makefile")));
@@ -34,6 +35,7 @@ fn settings_defaults_json_and_decode_merging() {
     // JSON schema matches Swift's JSONEncoder output.
     let json = mac.to_json_pretty().unwrap();
     assert!(json.contains("\"largeFileThresholdMB\": 64"));
+    assert!(json.contains("\"showMonospacedFontsOnly\": true"));
     assert!(json.contains("\"defaultEncoding\": \"utf8\""));
     assert!(json.contains("\"defaultLineEnding\": \"lf\""));
     assert!(json.contains("\"fullwidthSpaces\": true"));
@@ -65,6 +67,10 @@ fn settings_defaults_json_and_decode_merging() {
         "unknownFutureKey": 123
     }"#;
     let decoded = AppSettings::decode_merging_with_defaults(partial.as_bytes(), &win).unwrap();
+    assert!(decoded.show_monospaced_fonts_only);
+    let all = AppSettings::decode_merging_str(r#"{"fontName":"Niji Type","showMonospacedFontsOnly":false}"#).unwrap();
+    assert!(!all.show_monospaced_fonts_only);
+    assert_eq!(AppSettings::decode_merging_str(&all.to_json_pretty().unwrap()), Some(all));
     assert_eq!(decoded.font_size, 15.0);
     assert_eq!(decoded.japanese_font_name, "MS Gothic");
     assert_eq!(decoded.appearance, AppearanceMode::Dark);

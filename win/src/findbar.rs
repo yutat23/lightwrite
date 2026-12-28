@@ -107,8 +107,63 @@ pub struct SharedFindState {
 }
 
 thread_local! {
+    static HISTORY: RefCell<Vec<SharedFindState>> = const { RefCell::new(Vec::new()) };
     static SHARED: RefCell<SharedFindState> = RefCell::new(SharedFindState::default());
     static GOTO_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+const HISTORY_BASE: u16 = 1500;
+const HISTORY_CLEAR: u16 = 1520;
+
+/// Remember complete operations, never the intermediate keystrokes. History stays in memory.
+pub(crate) fn remember() {
+    let state = shared_state();
+    if state.query.is_empty() || state.query.len() + state.replacement.len() > 64 << 10 { return; }
+    HISTORY.with(|items| {
+        let mut history = items.borrow_mut();
+        history.retain(|item| *item != state);
+        history.insert(0, state);
+        history.truncate(usize::from(HISTORY_CLEAR - HISTORY_BASE));
+    });
+}
+
+pub fn update_history_menu(menu: HMENU) {
+    let items = HISTORY.with(|items| items.borrow().clone());
+    unsafe {
+        while GetMenuItemCount(Some(menu)) > 0 {
+            let _ = DeleteMenu(menu, 0, MF_BYPOSITION);
+        }
+        if items.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("(なし)"));
+            return;
+        }
+        for (i, item) in items.iter().enumerate() {
+            let short = |s: &str| s.chars().take(36).collect::<String>().replace('&', "&&").replace(['\n','\t','\r'], " ");
+            let flags = [(" .*", item.options.regex), (" Aa", item.options.case_sensitive), (" W", item.options.whole_word)]
+                .into_iter().filter_map(|(label, on)| on.then_some(label)).collect::<String>();
+            let label = wide(&format!("{} → {}{}", short(&item.query), short(&item.replacement), flags));
+            let _ = AppendMenuW(menu, MF_STRING, HISTORY_BASE as usize + i, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, HISTORY_CLEAR as usize, w!("履歴を消去"));
+    }
+}
+
+pub fn choose_history(frame: HWND, id: u16) -> bool {
+    if id == HISTORY_CLEAR {
+        HISTORY.with(|items| items.borrow_mut().clear());
+        return true;
+    }
+    if !(HISTORY_BASE..HISTORY_CLEAR).contains(&id) { return false; }
+    let entry = HISTORY.with(|h| h.borrow().get(usize::from(id - HISTORY_BASE)).cloned());
+    if let (Some(state), Some(fb)) = (entry, frame::findbar_of(frame)) {
+        // The selection used to seed a new search must not override a history entry.
+        show(fb, true);
+        SHARED.with(|s| *s.borrow_mut() = state);
+        sync_ui(fb);
+        recompute(fb, false);
+    }
+    true
 }
 
 pub fn shared_state() -> SharedFindState {
@@ -1420,6 +1475,7 @@ pub fn show(fb: HWND, replace: bool) {
 }
 
 pub fn hide(fb: HWND) {
+    if is_visible(fb) { remember(); }
     unsafe {
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_QUERY);
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_TEXT);
@@ -1931,6 +1987,7 @@ fn search_step_on_snapshot(
 }
 
 pub fn find_next(fb: HWND, backwards: bool) -> bool {
+    remember();
     let shared = shared_state();
     let key = FindKey::new(shared.query.clone(), shared.options);
     let visible = is_visible(fb);
@@ -2257,6 +2314,11 @@ fn drain_step_result(fb: HWND) {
 }
 
 pub fn replace_one(fb: HWND) -> bool {
+    if with_state(fb, |s: &mut FindBarState| s.view).is_some_and(view::is_read_only) {
+        beep();
+        return false;
+    }
+    remember();
     let shared = shared_state();
     if is_visible(fb) {
         sync_ui(fb);
@@ -2318,7 +2380,7 @@ pub fn replace_one(fb: HWND) -> bool {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let empty_to_empty = sr.is_empty() && text.is_empty();
         let applied = view::with_view(view_hwnd, |v| {
-            if v.model.generation() != gen {
+            if v.extra.read_only || v.model.generation() != gen {
                 return false;
             }
             v.rect = None;
@@ -2342,6 +2404,11 @@ pub fn replace_one(fb: HWND) -> bool {
 }
 
 pub fn replace_all(fb: HWND) -> bool {
+    if with_state(fb, |s: &mut FindBarState| s.view).is_some_and(view::is_read_only) {
+        beep();
+        return false;
+    }
+    remember();
     unsafe {
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_QUERY);
         let _ = KillTimer(Some(fb), TIMER_DEBOUNCE_TEXT);
@@ -2565,7 +2632,7 @@ fn drain_replace_result(fb: HWND) {
                 s.suppress_next_text_change = true;
             });
             let applied = view::with_view(view_hwnd, |v| {
-                if v.doc_id != msg.doc_id
+                if v.extra.read_only || v.doc_id != msg.doc_id
                     || v.model.generation() != msg.generation
                     || v.comp.is_some()
                 {
@@ -2727,6 +2794,7 @@ pub fn inspect_layout_at_dip(fb: HWND, width_dip: i32) -> Option<(i32, Vec<RECT>
 // MARK: Go To Line dialog
 
 struct GoToDialog {
+    csv_column: bool,
     owner_frame: HWND,
     owner_view: HWND,
     prompt: HWND,
@@ -2757,6 +2825,14 @@ fn goto_window_size(dpi: u32) -> (i32, i32) {
 
 /// Opens the Go To Line popup dialog owned by `frame_hwnd`.
 pub fn open_goto(frame_hwnd: HWND) {
+    open_number_dialog(frame_hwnd, false)
+}
+
+pub fn open_csv_column(frame_hwnd: HWND) {
+    open_number_dialog(frame_hwnd, true)
+}
+
+fn open_number_dialog(frame_hwnd: HWND, csv_column: bool) {
     let Some(view_hwnd) = frame::view_of(frame_hwnd) else {
         return;
     };
@@ -2780,7 +2856,7 @@ pub fn open_goto(frame_hwnd: HWND) {
         return;
     };
 
-    if let Err(e) = create_goto_dialog(frame_hwnd, view_hwnd, line_count, cur_line) {
+    if let Err(e) = create_goto_dialog(frame_hwnd, view_hwnd, line_count, cur_line, csv_column) {
         log(&format!("failed to open go-to-line dialog: {e}"));
     }
 }
@@ -2869,6 +2945,7 @@ fn create_goto_dialog(
     owner_view: HWND,
     line_count: usize,
     cur_line: usize,
+    csv_column: bool,
 ) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -2882,7 +2959,7 @@ fn create_goto_dialog(
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             GOTO_CLASS,
-            w!("指定行へ移動"),
+            if csv_column { w!("CSV の列を抽出") } else { w!("指定行へ移動") },
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             x,
             y,
@@ -2907,7 +2984,7 @@ fn create_goto_dialog(
         let font_handle = font.handle();
 
         // Two sentences on two lines, so the narrow dialog does not break a word.
-        let prompt_text = go_to_line_prompt(line_count).replacen("。「", "。\n「", 1);
+        let prompt_text = if csv_column { "列番号を入力してください（先頭列は 1）。".into() } else { go_to_line_prompt(line_count).replacen("。「", "。\n「", 1) };
         let prompt = guard.push_child(create_ctrl(
             hwnd,
             instance.into(),
@@ -2930,7 +3007,7 @@ fn create_goto_dialog(
             hwnd,
             instance.into(),
             "BUTTON",
-            "移動",
+            if csv_column { "抽出" } else { "移動" },
             WINDOW_STYLE(BS_DEFPUSHBUTTON as u32) | WS_TABSTOP,
             WINDOW_EX_STYLE::default(),
             ID_GOTO_OK,
@@ -2948,6 +3025,7 @@ fn create_goto_dialog(
         set_state(
             hwnd,
             GoToDialog {
+                csv_column,
                 owner_frame,
                 owner_view,
                 prompt,
@@ -2965,7 +3043,7 @@ fn create_goto_dialog(
         for ctrl in [prompt, edit, ok_btn, cancel_btn] {
             SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(font_handle.0 as usize)), Some(LPARAM(1)));
         }
-        set_cue_banner(edit, &cur_line.to_string());
+        set_cue_banner(edit, &if csv_column { 1 } else { cur_line }.to_string());
         layout_goto_children(hwnd);
         darkmode::apply_control(edit, darkmode::Part::Edit);
         darkmode::apply_control(ok_btn, darkmode::Part::Button);
@@ -3009,8 +3087,8 @@ fn layout_goto_children(dlg: HWND) {
 }
 
 fn submit_goto(dlg: HWND) -> bool {
-    let Some((edit, owner_view)) =
-        with_state(dlg, |s: &mut GoToDialog| (s.edit, s.owner_view))
+    let Some((edit, owner_view, frame_hwnd, csv_column)) =
+        with_state(dlg, |s: &mut GoToDialog| (s.edit, s.owner_view, s.owner_frame, s.csv_column))
     else {
         return false;
     };
@@ -3019,7 +3097,13 @@ fn submit_goto(dlg: HWND) -> bool {
         close_goto(dlg);
         return false;
     }
-    if go_to_line_input(owner_view, &input) {
+    let done = if csv_column {
+        if input.trim().parse::<usize>().is_ok_and(|n| n > 0) {
+            crate::workspace::process(frame_hwnd, crate::commands::Command::CsvColumn, Some(input.trim().into()));
+            true
+        } else { false }
+    } else { go_to_line_input(owner_view, &input) };
+    if done {
         unsafe {
             let _ = DestroyWindow(dlg);
             if IsWindow(Some(owner_view)).as_bool() {

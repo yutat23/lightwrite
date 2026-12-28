@@ -28,7 +28,19 @@ final class EditorResources {
 }
 
 final class EditorWindowController: NSWindowController, NSWindowDelegate, EditorViewDelegate, NSToolbarDelegate, NSMenuItemValidation {
-    let editor: EditorView
+    /// The focused pane owns the shared selection and drives find, the ruler and the minimap.
+    private(set) var editor: EditorView
+    private let split = NSSplitView()
+    private let source = NSView()
+    private let workspace = NSSplitView()
+    private let markdownBar = NSView()
+    private var markdownHeight: NSLayoutConstraint!
+    private(set) var markdown: MarkdownController?
+    private var suspendedSplit: (inactive: EditorScrollView, divider: CGFloat, origin: NSPoint)?
+    private var secondScrollView: EditorScrollView?
+    private var secondScrollObserver: Any?
+    let diskWatch = DocumentWatch()
+    var panes: [EditorView] { [scrollView.editor, secondScrollView?.editor].compactMap { $0 } }
     let scrollView: EditorScrollView
     let findBar: FindBar
     let statusBar: StatusBar
@@ -69,6 +81,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         setupContent()
         setupToolbar()
         editor.delegate = self
+        document.model.onChange = { [weak self] change in
+            guard let self else { return }
+            if self.secondScrollView != nil {
+                for pane in self.panes where pane !== self.editor { pane.textDidChange(change) }
+            }
+            self.editor.textDidChange(change)
+        }
         findController = FindController(editor: editor, bar: findBar, window: self)
         findBar.controller = findController
         statusBar.windowController = self
@@ -89,11 +108,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                 if dark != self.lastAppDark { self.applySettings() }
             }
         }
-        scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
-            self?.editor.scrollDidChange()
-            self?.minimap.needsDisplay = true
-            self?.ruler.needsDisplay = true
-        }
+        scrollObserver = observeScroll(scrollView)
         window.center()
     }
 
@@ -106,19 +121,28 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     deinit {
         if let o = settingsObserver { NotificationCenter.default.removeObserver(o) }
         if let o = scrollObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = secondScrollObserver { NotificationCenter.default.removeObserver(o) }
         if let o = scrollerObserver { NotificationCenter.default.removeObserver(o) }
     }
 
     private func setupContent() {
         guard let content = window?.contentView else { return }
-        scrollView.install(editor)
-        scrollView.wantsLayer = true
-        scrollView.layer?.masksToBounds = true
+        split.isVertical = false
+        split.dividerStyle = .thin
+        workspace.dividerStyle = .thin
+        workspace.addArrangedSubview(source)
+        markdownHeight = markdownBar.heightAnchor.constraint(equalToConstant: 0)
+        markdownBar.isHidden = true
+        installPane(editor, in: scrollView)
         minimapWidth = minimap.widthAnchor.constraint(equalToConstant: 0)
         rulerHeight = ruler.heightAnchor.constraint(equalToConstant: 0)
-        for v in [ruler, scrollView, minimap, statusBar, findBar] as [NSView] {
+        for v in [workspace, markdownBar, statusBar, findBar] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
+        }
+        for v in [ruler, split, minimap] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            source.addSubview(v)
         }
         findBarHeight = findBar.heightAnchor.constraint(equalToConstant: 0)
         statusHeight = statusBar.heightAnchor.constraint(equalToConstant: StatusBar.height)
@@ -127,18 +151,26 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             findBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             findBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             findBarHeight,
-            ruler.topAnchor.constraint(equalTo: findBar.bottomAnchor),
-            ruler.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            ruler.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
+            markdownBar.topAnchor.constraint(equalTo: findBar.bottomAnchor),
+            markdownBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            markdownBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            markdownHeight,
+            workspace.topAnchor.constraint(equalTo: markdownBar.bottomAnchor),
+            workspace.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            workspace.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            workspace.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            ruler.topAnchor.constraint(equalTo: source.topAnchor),
+            ruler.leadingAnchor.constraint(equalTo: source.leadingAnchor),
+            ruler.trailingAnchor.constraint(equalTo: split.trailingAnchor),
             rulerHeight,
-            scrollView.topAnchor.constraint(equalTo: ruler.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: minimap.leadingAnchor),
-            minimap.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            minimap.topAnchor.constraint(equalTo: scrollView.topAnchor),
-            minimap.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            split.topAnchor.constraint(equalTo: ruler.bottomAnchor),
+            split.leadingAnchor.constraint(equalTo: source.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: minimap.leadingAnchor),
+            minimap.trailingAnchor.constraint(equalTo: source.trailingAnchor),
+            minimap.topAnchor.constraint(equalTo: split.topAnchor),
+            minimap.bottomAnchor.constraint(equalTo: split.bottomAnchor),
             minimapWidth,
-            scrollView.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+            split.bottomAnchor.constraint(equalTo: source.bottomAnchor),
             statusBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             statusBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             statusBar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
@@ -147,17 +179,126 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         findBar.isHidden = true
     }
 
+    private func installPane(_ pane: EditorView, in scroll: EditorScrollView) {
+        scroll.install(pane)
+        scroll.wantsLayer = true
+        scroll.layer?.masksToBounds = true
+        split.addArrangedSubview(scroll)
+    }
+
+    private func observeScroll(_ scroll: EditorScrollView) -> Any {
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView,
+                                               queue: .main) { [weak self, weak scroll] _ in
+            guard let self, let pane = scroll?.editor else { return }
+            pane.scrollDidChange()
+            if pane === self.editor {
+                self.minimap.needsDisplay = true
+                self.ruler.needsDisplay = true
+                self.diskWatch.scrolled()
+                self.markdown?.sourceMoved(scrolling: true)
+            }
+        }
+    }
+
+    @objc func toggleSplit(_ sender: Any?) {
+        if let markdown, markdown.mode != .edit { markdown.show(.edit); return }
+        editor.unmarkText()
+        let origin = editor.scrollOrigin
+        if let secondScrollView, let first = scrollView.editor {
+            if let observer = secondScrollObserver { NotificationCenter.default.removeObserver(observer) }
+            secondScrollObserver = nil
+            editorDidFocus(first)
+            secondScrollView.removeFromSuperview()
+            self.secondScrollView = nil
+            split.adjustSubviews()
+            first.scroll(to: origin)
+            window?.makeFirstResponder(first)
+        } else {
+            let res = EditorResources.shared
+            let pane = EditorView(model: editor.model, metrics: res.metrics, widths: res.widths)
+            pane.delegate = self
+            let scroll = EditorScrollView(frame: scrollView.frame)
+            secondScrollView = scroll
+            installPane(pane, in: scroll)
+            secondScrollObserver = observeScroll(scroll)
+            languageDidChange()
+            pane.wrapEnabled = editor.wrapEnabled
+            applySettings()
+            split.adjustSubviews()
+            split.setPosition(split.bounds.height / 2, ofDividerAt: 0)
+            pane.scroll(to: origin)
+            window?.makeFirstResponder(pane)
+        }
+    }
+
+    // MARK: Markdown
+
+    @objc func markdownAction(_ sender: NSMenuItem) {
+        if let command = sender.representedObject as? String { markdown?.performCommand(command) }
+    }
+
+    func displayMarkdown(_ mode: MarkdownMode, reader: MarkdownReader?) {
+        let origin = editor.scrollOrigin
+        if mode != .edit, let secondScrollView, suspendedSplit == nil {
+            let inactive = scrollView.editor === editor ? secondScrollView : scrollView
+            suspendedSplit = (inactive, scrollView.frame.height, inactive.editor?.scrollOrigin ?? .zero)
+            inactive.removeFromSuperview()
+            split.adjustSubviews()
+        }
+        if mode == .preview {
+            if !findBar.isHidden { findController?.hide() }
+            source.removeFromSuperview()
+        } else if source.superview == nil { workspace.insertArrangedSubview(source, at: 0) }
+        if mode == .edit {
+            reader?.removeFromSuperview()
+        } else if let reader, reader.superview == nil {
+            workspace.addArrangedSubview(reader)
+        }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        arrangeMarkdown(reset: true)
+        if mode == .edit, let saved = suspendedSplit {
+            suspendedSplit = nil
+            split.insertArrangedSubview(saved.inactive, at: saved.inactive === scrollView ? 0 : 1)
+            split.adjustSubviews()
+            split.setPosition(saved.divider, ofDividerAt: 0)
+            saved.inactive.editor?.scroll(to: saved.origin)
+        }
+        if mode != .preview {
+            editor.scroll(to: origin)
+            window?.makeFirstResponder(editor)
+        } else { markdown?.focusReader() }
+    }
+
+    func windowDidResize(_ notification: Notification) { arrangeMarkdown(reset: false) }
+
+    private func arrangeMarkdown(reset: Bool) {
+        guard workspace.arrangedSubviews.count == 2 else {
+            if reset { workspace.adjustSubviews() }
+            return
+        }
+        let wide = workspace.bounds.width >= 780
+        guard reset || workspace.isVertical != wide else { return }
+        workspace.isVertical = wide
+        workspace.adjustSubviews()
+        workspace.setPosition((wide ? workspace.bounds.width : workspace.bounds.height) / 2, ofDividerAt: 0)
+    }
+
     // MARK: Document
 
     func documentDidLoad() {
         guard let doc else { return }
-        editor.findMatches = []
-        languageDidChange()
+        languageDidChange(opening: true)
         let s = SettingsStore.shared.settings
-        editor.wrapEnabled = doc.isLarge ? false : s.wrapLines(for: doc.languageName)
+        for pane in panes {
+            pane.findMatches = []
+            pane.rect = nil
+            pane.clearMarked()
+            pane.wrapEnabled = doc.isLarge ? false : s.wrapLines(for: doc.languageName)
+            pane.scroll(to: .zero)
+        }
         applySettings()
         editor.setSelections([Selection(0)])
-        editor.scroll(to: .zero)
+        diskWatch.start(self)
         updateStatus()
         if doc.invalidSequences > 0 {
             statusBar.flash("⚠︎ \(doc.encoding.displayName) として解釈できないバイトが \(doc.invalidSequences) 箇所あります")
@@ -168,24 +309,46 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         }
     }
 
-    func languageDidChange() {
+    func languageDidChange(opening: Bool = false) {
         guard let doc else { return }
-        editor.languageName = doc.languageName
-        if doc.isLarge || doc.languageName == nil {
-            editor.highlighter = nil
-        } else if let lang = LanguageRegistry.language(named: doc.languageName!) {
-            editor.highlighter = SyntaxHighlighter(language: lang)
+        for pane in panes {
+            pane.languageName = doc.languageName
+            if !doc.isLarge, let name = doc.languageName, let lang = LanguageRegistry.language(named: name) {
+                pane.highlighter = SyntaxHighlighter(language: lang)
+            } else {
+                pane.highlighter = nil
+            }
+            pane.softTabs = SettingsStore.shared.settings.softTabs(for: doc.languageName)
+            if pane.layout.params.tabWidth != SettingsStore.shared.settings.tabWidth(for: doc.languageName) {
+                pane.applyLayoutParams()
+            }
         }
-        editor.softTabs = SettingsStore.shared.settings.softTabs(for: doc.languageName)
-        if editor.layout.params.tabWidth != SettingsStore.shared.settings.tabWidth(for: doc.languageName) {
-            editor.applyLayoutParams()
+        if doc.languageName == "Markdown" {
+            if markdown == nil {
+                markdownHeight.constant = 36
+                markdownBar.isHidden = false
+                markdown = MarkdownController(self, bar: markdownBar)
+                if opening, SettingsStore.shared.settings.markdownOpenInPreview, doc.fileURL != nil {
+                    markdown?.show(.preview)
+                }
+            }
+        } else if let current = markdown {
+            current.show(.edit)
+            current.remove()
+            markdown = nil
+            markdownBar.isHidden = true
+            markdownHeight.constant = 0
         }
         updateStatus()
     }
 
     func setLanguage(_ name: String?) {
+        let wasMarkdown = doc?.languageName == "Markdown"
         doc?.languageName = name
         languageDidChange()
+        if wasMarkdown != (name == "Markdown"), doc?.isLarge == false {
+            for pane in panes { pane.wrapEnabled = SettingsStore.shared.settings.wrapLines(for: name) }
+        }
     }
 
     func applySettings() {
@@ -196,7 +359,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         // the window itself then takes the theme's look.
         let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         lastAppDark = dark
-        editor.apply(settings: s, metrics: res.metrics, widths: res.widths, dark: dark)
+        for pane in panes {
+            pane.apply(settings: s, metrics: res.metrics, widths: res.widths, dark: dark)
+            window?.invalidateCursorRects(for: pane)
+        }
         statusHeight.constant = s.showStatusBar ? StatusBar.height : 0
         statusBar.isHidden = !s.showStatusBar
         minimapWidth.constant = s.showMinimap ? MinimapView.width : 0
@@ -207,7 +373,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         ruler.needsDisplay = true
         applyScrollerStyle()
         applyThemeToWindow(editor.theme)
-        window?.invalidateCursorRects(for: editor)
+        updateStatus()
     }
 
     /// Colors the title bar, toolbar, find bar and status bar with the editor theme.
@@ -220,19 +386,45 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         window.titlebarAppearsTransparent = true
         window.backgroundColor = chrome
         scrollView.backgroundColor = bg
+        secondScrollView?.backgroundColor = bg
         findBar.apply(theme: theme)
         statusBar.apply(theme: theme)
+        markdown?.apply(theme)
     }
 
     // MARK: EditorViewDelegate
 
+    func editorDidFocus(_ pane: EditorView) {
+        guard editor !== pane else { return }
+        editor.unmarkText()
+        editor.rect = nil
+        pane.verticalGoal = nil
+        editor.findMatches = []
+        editor.currentFindMatch = nil
+        editor = pane
+        findController?.editor = pane
+        findController?.textDidChange()
+        minimap.editor = pane
+        minimap.invalidateAll()
+        ruler.editor = pane
+        updateStatus()
+    }
+
     func editorDidChangeText(_ editor: EditorView, change: TextChange) {
+        guard editor === self.editor else { return }
+        doc?.annotations.adjust(change)
         doc?.updateDirtyState()
         findBar.controller?.textDidChange()
         minimap.invalidate(from: change.firstLine)
+        markdown?.changed()
     }
 
     func editorDidChangeSelection(_ editor: EditorView) {
+        guard editor === self.editor else { return }
+        markdown?.sourceMoved(scrolling: false)
+        if secondScrollView != nil {
+            for pane in panes where pane !== editor { pane.needsDisplay = true }
+        }
         updateStatus()
     }
 
@@ -247,12 +439,21 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     override func windowTitle(forDocumentDisplayName displayName: String) -> String { displayName }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        diskWatch.check()
         editor.needsDisplay = true
         editor.restartBlink()
     }
 
     func windowDidResignKey(_ notification: Notification) {
         editor.needsDisplay = true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        markdown?.remove()
+        markdown = nil
+        if let url = doc?.fileURL ?? window?.representedURL {
+            EditorSession.rememberClosed(url, position: DocumentPosition(editor))
+        }
     }
 
     override func windowDidLoad() {
@@ -262,7 +463,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        window?.makeFirstResponder(editor)
+        if let markdown, markdown.mode == .preview { markdown.focusReader() }
+        else { window?.makeFirstResponder(editor) }
     }
 
     func setFindBarVisible(_ visible: Bool, height: CGFloat) {
@@ -272,12 +474,35 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     // MARK: Actions (responder chain)
 
-    @objc func showFind(_ sender: Any?) { findBar.controller?.show(replace: false) }
-    @objc func showReplace(_ sender: Any?) { findBar.controller?.show(replace: true) }
-    @objc func findNextMatch(_ sender: Any?) { findBar.controller?.findNext(backwards: false) }
-    @objc func findPreviousMatch(_ sender: Any?) { findBar.controller?.findNext(backwards: true) }
-    @objc func useSelectionForFind(_ sender: Any?) { findBar.controller?.useSelection() }
-    @objc func replaceAllMatches(_ sender: Any?) { findBar.controller?.replaceAll() }
+    @objc func showFind(_ sender: Any?) {
+        if let md = markdown, md.reading { md.reader?.showFind() }
+        else { findBar.controller?.show(replace: false) }
+    }
+    @objc func showReplace(_ sender: Any?) {
+        if markdown?.mode == .preview { markdown?.show(.split) }
+        findBar.controller?.show(replace: true)
+    }
+    @objc func findNextMatch(_ sender: Any?) { findMatch(false) }
+    @objc func findPreviousMatch(_ sender: Any?) { findMatch(true) }
+    private func findMatch(_ backwards: Bool) {
+        if let md = markdown, md.reading { md.reader?.find(backwards) }
+        else { findBar.controller?.findNext(backwards: backwards) }
+    }
+    @objc func useSelectionForFind(_ sender: Any?) {
+        if let md = markdown, md.reading { md.reader?.showFind() }
+        else { findBar.controller?.useSelection() }
+    }
+    @objc func replaceAllMatches(_ sender: Any?) {
+        guard markdown?.reading != true else { return }
+        findBar.controller?.replaceAll()
+    }
+
+    @objc func copyFilePath(_ sender: Any?) {
+        guard let url = doc?.fileURL else { return }
+        NSPasteboard.lightWrite.clearContents()
+        NSPasteboard.lightWrite.setString(url.path, forType: .string)
+        statusBar.flash("ファイルのパスをコピーしました")
+    }
 
     override func cancelOperation(_ sender: Any?) {
         if !findBar.isHidden { findBar.controller?.hide() }
@@ -305,6 +530,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     /// Moves the caret to a 1-based line and (character) column.
     func goTo(line: Int, column: Int? = nil, length: Int = 0) {
+        if markdown?.mode == .preview { markdown?.show(.split) }
         let t = editor.model.table
         let l = max(0, min(t.lineFeeds, line - 1))
         var off = t.lineStart(l)
@@ -320,7 +546,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     }
 
     @objc func toggleWrap(_ sender: Any?) {
-        editor.wrapEnabled.toggle()
+        let enabled = !editor.wrapEnabled
+        for pane in panes { pane.wrapEnabled = enabled }
         editor.scrollToCaret()
         updateStatus()
     }
@@ -341,9 +568,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     /// Always-visible (legacy) scroll bars or the system overlay style. Re-applied when the system preference changes.
     func applyScrollerStyle() {
         let always = SettingsStore.shared.settings.alwaysShowScrollBars
-        scrollView.scrollerStyle = always ? .legacy : NSScroller.preferredScrollerStyle
-        scrollView.autohidesScrollers = !always
-        scrollView.tile()
+        for scroll in [scrollView, secondScrollView].compactMap({ $0 }) {
+            scroll.scrollerStyle = always ? .legacy : NSScroller.preferredScrollerStyle
+            scroll.autohidesScrollers = !always
+            scroll.tile()
+        }
     }
 
     @objc func showGrepForDocument(_ sender: Any?) {
@@ -363,6 +592,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(toggleSplit(_:)):
+            item.title = secondScrollView == nil ? "上下に分割" : "分割を解除"
+            return markdown == nil || markdown?.mode == .edit
+        case #selector(markdownAction(_:)):
+            guard let markdown, let key = item.representedObject as? String else { return false }
+            return markdown.validate(item, key)
+        case #selector(copyFilePath(_:)), #selector(reloadFromDisk(_:)): return doc?.fileURL != nil
+        case #selector(toggleReadOnly(_:)):
+            item.state = editor.model.isReadOnly ? .on : .off
+            return !diskWatch.following
+        case #selector(toggleFollow(_:)):
+            item.state = diskWatch.following ? .on : .off
+            return doc?.fileURL != nil
+        case #selector(pauseFollow(_:)):
+            item.title = diskWatch.paused ? "ログ追従を再開" : "ログ追従を一時停止"
+            return diskWatch.following
+        case #selector(replaceAllMatches(_:)): return !editor.model.isReadOnly && markdown?.reading != true
         case #selector(toggleWrap(_:)): item.state = editor.wrapEnabled ? .on : .off
         case #selector(toggleLineNumbers(_:)): item.state = SettingsStore.shared.settings.showLineNumbers ? .on : .off
         case #selector(toggleStatusBar(_:)): item.state = SettingsStore.shared.settings.showStatusBar ? .on : .off
@@ -373,7 +619,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             item.state = i.tabs || i.spaces || i.newlines ? .on : .off
         case #selector(selectLanguage(_:)): item.state = (item.representedObject as? String) == doc?.languageName ? .on : .off
         case #selector(reopenWithEncoding(_:)): return doc?.fileURL != nil
-        case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)): return !(findBar.controller?.query.isEmpty ?? true)
+        case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)):
+            return markdown?.reading == true || !(findBar.controller?.query.isEmpty ?? true)
         default: break
         }
         return true

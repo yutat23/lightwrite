@@ -11,7 +11,6 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
 use crate::decor::token_index;
-use crate::text::CELLS_PER_HALF;
 use crate::util::rect;
 use crate::view::View;
 
@@ -176,7 +175,13 @@ impl View {
                 Some(t) if t.range.start <= i && t.token_type != TokenType::Plain => token_index(t.token_type) as u8,
                 _ => PLAIN,
             };
-            let w = if v == 9 { tab - col % tab } else { self.widths.cells(v).div_ceil(CELLS_PER_HALF) };
+            let w = if v == 9 {
+                tab - col % tab
+            } else if self.m().proportional {
+                lightwrite_core::CharWidth::cells(v)
+            } else {
+                self.widths.cells(v).div_ceil(self.m().cells_per_space)
+            };
             let blank = v == 32 || v == 9 || v == 0x3000;
             if blank || color != run_color {
                 if let Some(s) = run_start {

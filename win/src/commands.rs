@@ -64,6 +64,66 @@ pub enum Command {
     ReplaceAll,
     Grep,
     GoToLine,
+    ReopenClosed = 500,
+    CopyPath,
+    ReadOnly,
+    Follow,
+    PauseFollow,
+    Split,
+    SaveSession,
+    RestoreSession,
+    ToggleBookmark,
+    NextBookmark,
+    PreviousBookmark,
+    ClearBookmarks,
+    MarkRed,
+    MarkBlue,
+    MarkGreen,
+    MarkYellow,
+    MarkPurple,
+    ClearMarkers,
+    Filter,
+    FilterNumbered,
+    Exclude,
+    Extract,
+    Count,
+    CsvToTsv,
+    TsvToCsv,
+    CsvColumn,
+    PrettyJson,
+    MinifyJson,
+    DiffSaved,
+    DiffFile,
+    CheckUpdate,
+    AutoUpdate,
+    MdEdit = 600,
+    MdSplit,
+    MdPreview,
+    MdSource,
+    MdRefresh,
+    MdFollow,
+    MdDefault,
+    MdContents,
+    MdPrior,
+    MdNext,
+    MdHeading1,
+    MdHeading2,
+    MdHeading3,
+    MdHeading4,
+    MdHeading5,
+    MdHeading6,
+    MdBold,
+    MdItalic,
+    MdStrike,
+    MdLink,
+    MdCode,
+    MdFence,
+    MdQuote,
+    MdBullet,
+    MdNumber,
+    MdTask,
+    MdTable,
+    MdAlign,
 }
 
 impl Command {
@@ -168,13 +228,50 @@ pub struct Entry {
     pub keys: &'static [Key],
 }
 
-pub const MENUS: [&str; 4] = ["ファイル(&F)", "編集(&E)", "検索(&S)", "表示(&V)"];
+pub const MENUS: [&str; 5] = ["ファイル(&F)", "編集(&E)", "検索(&S)", "表示(&V)", "ヘルプ(&H)"];
 /// Index of the Search and View menus in `MENUS`.
 const SEARCH_MENU: usize = 2;
 const VIEW_MENU: usize = 3;
 
 /// Commands shown in a submenu of their menu (the submenu goes where its first command is).
 pub const SUBMENUS: &[(&str, &[Command])] = &[
+    (
+        "Markdown",
+        &[
+            Command::MdEdit,
+            Command::MdSplit,
+            Command::MdPreview,
+            Command::MdSource,
+            Command::MdRefresh,
+            Command::MdFollow,
+            Command::MdDefault,
+            Command::MdContents,
+            Command::MdPrior,
+            Command::MdNext,
+            Command::MdHeading1,
+            Command::MdHeading2,
+            Command::MdHeading3,
+            Command::MdHeading4,
+            Command::MdHeading5,
+            Command::MdHeading6,
+            Command::MdBold,
+            Command::MdItalic,
+            Command::MdStrike,
+            Command::MdLink,
+            Command::MdCode,
+            Command::MdFence,
+            Command::MdQuote,
+            Command::MdBullet,
+            Command::MdNumber,
+            Command::MdTask,
+            Command::MdTable,
+            Command::MdAlign,
+        ],
+    ),
+    ("ブックマーク", &[Command::ToggleBookmark, Command::NextBookmark, Command::PreviousBookmark, Command::ClearBookmarks]),
+    ("選択文字列にマーカー", &[Command::MarkRed, Command::MarkBlue, Command::MarkGreen, Command::MarkYellow, Command::MarkPurple, Command::ClearMarkers]),
+    ("行フィルター・抽出", &[Command::Filter, Command::FilterNumbered, Command::Exclude, Command::Extract, Command::Count]),
+    ("データ加工", &[Command::CsvToTsv, Command::TsvToCsv, Command::CsvColumn, Command::PrettyJson, Command::MinifyJson]),
     ("選択(&S)", &[Command::SelectLine, Command::SelectWord, Command::AddNextMatch]),
     (
         "行(&I)",
@@ -199,6 +296,11 @@ pub const SUBMENUS: &[(&str, &[Command])] = &[
 
 /// Commands with a separator before them (in their menu or submenu).
 pub const SEPARATED: &[Command] = &[
+    Command::MdSource,
+    Command::MdHeading1,
+    Command::MdBold,
+    Command::MdQuote,
+    Command::MdTable,
     Command::Cut,
     Command::SelectLine,
     Command::DuplicateLine,
@@ -235,7 +337,7 @@ pub const TABLE: &[Entry] = &[
         title: "名前を付けて保存(&A)...",
         keys: &[Key { mods: C | S, vk: b'S' as u16, label: "Ctrl+Shift+S" }],
     },
-    Entry { menu: 0, cmd: Command::Revert, title: "最後に保存した状態に戻す(&V)", keys: &[] },
+    Entry { menu: 0, cmd: Command::Revert, title: "最後に保存した状態に戻す(&V)", keys: &[Key { mods: C, vk: b'R' as u16, label: "Ctrl+R" }] },
     Entry { menu: 0, cmd: Command::Duplicate, title: "複製(&D)", keys: &[] },
     Entry { menu: 0, cmd: Command::RevealInExplorer, title: "エクスプローラーで表示(&L)", keys: &[] },
     Entry {
@@ -393,6 +495,66 @@ pub const TABLE: &[Entry] = &[
         title: "標準の文字サイズ",
         keys: &[Key { mods: C, vk: b'0' as u16, label: "Ctrl+0" }],
     },
+    Entry { menu: 0, cmd: Command::ReopenClosed, title: "閉じたファイルを開き直す", keys: &[Key { mods: C | S, vk: b'T' as u16, label: "Ctrl+Shift+T" }] },
+    Entry { menu: 0, cmd: Command::CopyPath, title: "ファイルのパスをコピー", keys: &[] },
+    Entry { menu: 0, cmd: Command::SaveSession, title: "セッションを保存…", keys: &[] },
+    Entry { menu: 0, cmd: Command::RestoreSession, title: "セッションを復元", keys: &[] },
+    Entry { menu: 0, cmd: Command::DiffSaved, title: "保存済みの内容と比較", keys: &[] },
+    Entry { menu: 0, cmd: Command::DiffFile, title: "別のファイルと比較…", keys: &[] },
+    Entry { menu: 3, cmd: Command::ReadOnly, title: "読み取り専用", keys: &[] },
+    Entry { menu: 3, cmd: Command::Follow, title: "ログの末尾に追従", keys: &[] },
+    Entry { menu: 3, cmd: Command::PauseFollow, title: "追従を一時停止", keys: &[] },
+    Entry { menu: 3, cmd: Command::Split, title: "左右に分割（右側は参照用）", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdEdit, title: "編集", keys: &[Key { mods: C | A, vk: b'1' as u16, label: "Ctrl+Alt+1" }] },
+    Entry { menu: 3, cmd: Command::MdSplit, title: "分割", keys: &[Key { mods: C | A, vk: b'2' as u16, label: "Ctrl+Alt+2" }] },
+    Entry { menu: 3, cmd: Command::MdPreview, title: "プレビュー", keys: &[Key { mods: C | A, vk: b'3' as u16, label: "Ctrl+Alt+3" }] },
+    Entry { menu: 3, cmd: Command::MdSource, title: "原文へ", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdRefresh, title: "プレビューを更新", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdFollow, title: "編集位置に追従", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdDefault, title: "Markdown をプレビューで開く", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdContents, title: "目次", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdPrior, title: "前のページ", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdNext, title: "次のページ", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdHeading1, title: "見出し 1", keys: &[Key { mods: C, vk: b'1' as u16, label: "Ctrl+1" }] },
+    Entry { menu: 3, cmd: Command::MdHeading2, title: "見出し 2", keys: &[Key { mods: C, vk: b'2' as u16, label: "Ctrl+2" }] },
+    Entry { menu: 3, cmd: Command::MdHeading3, title: "見出し 3", keys: &[Key { mods: C, vk: b'3' as u16, label: "Ctrl+3" }] },
+    Entry { menu: 3, cmd: Command::MdHeading4, title: "見出し 4", keys: &[Key { mods: C, vk: b'4' as u16, label: "Ctrl+4" }] },
+    Entry { menu: 3, cmd: Command::MdHeading5, title: "見出し 5", keys: &[Key { mods: C, vk: b'5' as u16, label: "Ctrl+5" }] },
+    Entry { menu: 3, cmd: Command::MdHeading6, title: "見出し 6", keys: &[Key { mods: C, vk: b'6' as u16, label: "Ctrl+6" }] },
+    Entry { menu: 3, cmd: Command::MdBold, title: "太字", keys: &[Key { mods: C, vk: b'B' as u16, label: "Ctrl+B" }] },
+    Entry { menu: 3, cmd: Command::MdItalic, title: "斜体", keys: &[Key { mods: C, vk: b'I' as u16, label: "Ctrl+I" }] },
+    Entry { menu: 3, cmd: Command::MdStrike, title: "取り消し線", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdLink, title: "リンク", keys: &[Key { mods: C, vk: b'K' as u16, label: "Ctrl+K" }] },
+    Entry { menu: 3, cmd: Command::MdCode, title: "インラインコード", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdFence, title: "コードブロック", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdQuote, title: "引用", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdBullet, title: "箇条書き", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdNumber, title: "番号付きリスト", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdTask, title: "タスクリスト", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdTable, title: "表を挿入", keys: &[] },
+    Entry { menu: 3, cmd: Command::MdAlign, title: "表の列幅を整える", keys: &[] },
+    Entry { menu: 2, cmd: Command::ToggleBookmark, title: "ブックマークを切り替え", keys: &[Key { mods: C, vk: VK_F2.0, label: "Ctrl+F2" }] },
+    Entry { menu: 2, cmd: Command::NextBookmark, title: "次のブックマーク", keys: &[Key { mods: 0, vk: VK_F2.0, label: "F2" }] },
+    Entry { menu: 2, cmd: Command::PreviousBookmark, title: "前のブックマーク", keys: &[Key { mods: S, vk: VK_F2.0, label: "Shift+F2" }] },
+    Entry { menu: 2, cmd: Command::ClearBookmarks, title: "すべて解除", keys: &[] },
+    Entry { menu: 2, cmd: Command::MarkRed, title: "赤", keys: &[] },
+    Entry { menu: 2, cmd: Command::MarkBlue, title: "青", keys: &[] },
+    Entry { menu: 2, cmd: Command::MarkGreen, title: "緑", keys: &[] },
+    Entry { menu: 2, cmd: Command::MarkYellow, title: "黄", keys: &[] },
+    Entry { menu: 2, cmd: Command::MarkPurple, title: "紫", keys: &[] },
+    Entry { menu: 2, cmd: Command::ClearMarkers, title: "すべて解除", keys: &[] },
+    Entry { menu: 2, cmd: Command::Filter, title: "検索に一致する行を表示", keys: &[] },
+    Entry { menu: 2, cmd: Command::FilterNumbered, title: "一致行を元の行番号付きで表示", keys: &[] },
+    Entry { menu: 2, cmd: Command::Exclude, title: "検索に一致しない行を表示", keys: &[] },
+    Entry { menu: 2, cmd: Command::Extract, title: "一致文字列を抽出", keys: &[] },
+    Entry { menu: 2, cmd: Command::Count, title: "一致文字列を集計", keys: &[] },
+    Entry { menu: 1, cmd: Command::CsvToTsv, title: "CSV → TSV", keys: &[] },
+    Entry { menu: 1, cmd: Command::TsvToCsv, title: "TSV → CSV", keys: &[] },
+    Entry { menu: 1, cmd: Command::CsvColumn, title: "CSV の列を抽出…", keys: &[] },
+    Entry { menu: 1, cmd: Command::PrettyJson, title: "JSON を整形", keys: &[] },
+    Entry { menu: 1, cmd: Command::MinifyJson, title: "JSON を圧縮", keys: &[] },
+    Entry { menu: 4, cmd: Command::CheckUpdate, title: "アップデートを確認…", keys: &[] },
+    Entry { menu: 4, cmd: Command::AutoUpdate, title: "起動時にアップデートを自動確認", keys: &[] },
 ];
 
 /// Menu handles kept by a frame so dynamic submenus and enabled states can be refreshed on open.
@@ -403,6 +565,8 @@ pub struct MenuHandles {
     pub recent_menu: HMENU,
     pub reopen_menu: HMENU,
     pub search_menu: HMENU,
+    pub history_menu: HMENU,
+    pub help_menu: HMENU,
     pub view_menu: HMENU,
     pub lang_menu: HMENU,
     pub theme_menu: HMENU,
@@ -453,6 +617,7 @@ pub fn build_menu() -> Result<MenuHandles> {
 
         append_cmd(file_menu, Command::NewWindow)?;
         append_cmd(file_menu, Command::Open)?;
+        append_cmd(file_menu, Command::ReopenClosed)?;
         let recent_title = wide("最近使った項目(&R)");
         AppendMenuW(file_menu, MF_POPUP, recent_menu.0 as usize, PCWSTR(recent_title.as_ptr()))?;
         append_sep(file_menu)?;
@@ -464,6 +629,13 @@ pub fn build_menu() -> Result<MenuHandles> {
         AppendMenuW(file_menu, MF_POPUP, reopen_menu.0 as usize, PCWSTR(reopen_title.as_ptr()))?;
         append_sep(file_menu)?;
         append_cmd(file_menu, Command::RevealInExplorer)?;
+        append_cmd(file_menu, Command::CopyPath)?;
+        append_sep(file_menu)?;
+        append_cmd(file_menu, Command::DiffSaved)?;
+        append_cmd(file_menu, Command::DiffFile)?;
+        append_sep(file_menu)?;
+        append_cmd(file_menu, Command::SaveSession)?;
+        append_cmd(file_menu, Command::RestoreSession)?;
         append_sep(file_menu)?;
         append_cmd(file_menu, Command::Settings)?;
         append_sep(file_menu)?;
@@ -475,13 +647,19 @@ pub fn build_menu() -> Result<MenuHandles> {
 
         // Edit, Search and View menus from TABLE, with their submenus.
         let mut search_menu = HMENU::default();
+        let history_menu = CreatePopupMenu()?;
         let mut view_menu = HMENU::default();
+        let mut help_menu = HMENU::default();
         let lang_menu = CreatePopupMenu()?;
         let theme_menu = CreatePopupMenu()?;
         for (i, name) in MENUS.iter().enumerate().skip(1) {
             let popup = CreatePopupMenu()?;
             let mut done = vec![false; SUBMENUS.len()];
             for e in TABLE.iter().filter(|e| e.menu == i) {
+                if e.cmd == Command::FindNext {
+                    let label = wide("検索・置換履歴");
+                    AppendMenuW(popup, MF_POPUP, history_menu.0 as usize, PCWSTR(label.as_ptr()))?;
+                }
                 match submenu_of(e.cmd) {
                     None => append_item(popup, e)?,
                     Some(k) if !done[k] => {
@@ -500,6 +678,9 @@ pub fn build_menu() -> Result<MenuHandles> {
                     }
                     Some(_) => {}
                 }
+            }
+            if i == 4 {
+                help_menu = popup;
             }
             if i == SEARCH_MENU {
                 search_menu = popup;
@@ -523,6 +704,8 @@ pub fn build_menu() -> Result<MenuHandles> {
             recent_menu,
             reopen_menu,
             search_menu,
+            history_menu,
+            help_menu,
             view_menu,
             lang_menu,
             theme_menu,
@@ -538,6 +721,9 @@ pub fn update_file_menu(handles: &MenuHandles, has_path: bool, loading: bool, re
         let _ = EnableMenuItem(handles.file_menu, Command::SaveAs as u32, flag(!loading));
         let _ = EnableMenuItem(handles.file_menu, Command::Revert as u32, flag(has_path));
         let _ = EnableMenuItem(handles.file_menu, Command::RevealInExplorer as u32, flag(has_path));
+        let _ = EnableMenuItem(handles.file_menu, Command::CopyPath as u32, flag(has_path));
+        let _ = EnableMenuItem(handles.file_menu, Command::DiffSaved as u32, flag(has_path && !loading));
+        let _ = EnableMenuItem(handles.file_menu, Command::ReopenClosed as u32, flag(crate::workspace::can_reopen()));
         // Enable or gray out every item in the Reopen with Encoding submenu.
         for i in 0..ALL_ENCODINGS.len() {
             let _ = EnableMenuItem(

@@ -182,6 +182,8 @@ mod line_ending_serde {
 pub struct AppSettings {
     /// Empty = system monospaced font.
     pub font_name: String,
+    /// Filters the font pickers without changing the active fonts.
+    pub show_monospaced_fonts_only: bool,
     /// Empty = default Japanese fallback font (Windows: BIZ UDGothic, MS Gothic).
     #[serde(default)]
     pub japanese_font_name: String,
@@ -194,6 +196,8 @@ pub struct AppSettings {
     pub soft_tabs: bool,
     pub wrap_lines: bool,
     pub auto_indent: bool,
+    #[serde(default)]
+    pub markdown_open_in_preview: bool,
     pub show_line_numbers: bool,
     pub highlight_current_line: bool,
     pub invisibles: InvisibleSettings,
@@ -275,6 +279,7 @@ impl AppSettings {
 
         Self {
             font_name: String::new(),
+            show_monospaced_fonts_only: true,
             japanese_font_name: String::new(),
             font_size: 13.0,
             line_spacing: 1.3,
@@ -284,6 +289,7 @@ impl AppSettings {
             soft_tabs: false,
             wrap_lines: false,
             auto_indent: true,
+            markdown_open_in_preview: false,
             show_line_numbers: true,
             highlight_current_line: true,
             invisibles: InvisibleSettings::default(),

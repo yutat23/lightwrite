@@ -8,7 +8,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Version = "1.0"
+$Metadata = & cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $Root "Cargo.toml") | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+$Version = ($Metadata.packages | Where-Object { $_.name -eq "lightwrite-win" }).version
+if (-not $Version) { throw "missing lightwrite-win version" }
 $Out = Join-Path $Root "build"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 

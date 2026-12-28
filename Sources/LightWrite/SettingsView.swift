@@ -2,11 +2,37 @@ import AppKit
 import LightWriteCore
 import SwiftUI
 
+/// Enumerate only while the preferences UI is in use. The saved name identifies
+/// a face (e.g. NijiType-Bold), while the picker lists families (Niji Type).
+struct FontFamilies {
+    let all: [String]
+    let monospaced: [String]
+
+    init() {
+        let manager = NSFontManager.shared
+        all = manager.availableFontFamilies.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        monospaced = all.filter { family in
+            guard let font = Self.face(for: family) else { return false }
+            // Some coding fonts with fixed ASCII widths lack the fixed-pitch flag.
+            return font.isFixedPitch || family.contains("Mono") || family.contains("Code") || family.contains("等幅")
+        }
+    }
+
+    static func face(for family: String) -> NSFont? {
+        NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: 13)
+            ?? NSFontManager.shared.availableMembers(ofFontFamily: family)?.first.flatMap {
+                guard let name = $0.first as? String else { return nil }
+                return NSFont(name: name, size: 13)
+            }
+    }
+}
+
 final class SettingsModel: ObservableObject {
     @Published var s: AppSettings {
         didSet { if s != SettingsStore.shared.settings { SettingsStore.shared.update { $0 = s } } }
     }
     @Published var themes: [Theme] = SettingsStore.shared.themes
+    @Published var fonts = FontFamilies()
     private var observer: Any?
 
     init() {
@@ -17,19 +43,24 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
     func reloadThemes() {
         SettingsStore.shared.loadUserThemes()
         themes = SettingsStore.shared.themes
         NotificationCenter.default.post(name: .settingsChanged, object: nil)
     }
 
-    static let monospaceFamilies: [String] = {
-        let fm = NSFontManager.shared
-        return fm.availableFontFamilies.filter { fam in
-            guard let f = fm.font(withFamily: fam, traits: [], weight: 5, size: 13) else { return false }
-            return f.isFixedPitch || fam.contains("Mono") || fam.contains("Code") || fam.contains("等幅")
-        }.sorted()
-    }()
+    var fontFamily: String {
+        get { s.fontName.isEmpty ? "" : (NSFont(name: s.fontName, size: 13)?.familyName ?? s.fontName) }
+        set { s.fontName = newValue.isEmpty ? "" : (FontFamilies.face(for: newValue)?.fontName ?? newValue) }
+    }
+
+    var fontChoices: [String] {
+        s.showMonospacedFontsOnly ? fonts.monospaced : fonts.all
+    }
 }
 
 struct SettingsView: View {
@@ -44,21 +75,14 @@ struct SettingsView: View {
         }
         .frame(width: 600, height: 620)
         .padding(.vertical, 8)
+        .onReceive(NotificationCenter.default.publisher(for: NSFont.fontSetChangedNotification)) { _ in
+            model.fonts = FontFamilies()
+        }
     }
 }
 
 private struct AppearancePane: View {
     @ObservedObject var model: SettingsModel
-
-    private var familyBinding: Binding<String> {
-        Binding(
-            get: { model.s.fontName.isEmpty ? "" : (NSFont(name: model.s.fontName, size: 13)?.familyName ?? model.s.fontName) },
-            set: { fam in
-                if fam.isEmpty { model.s.fontName = "" } else {
-                    model.s.fontName = NSFontManager.shared.font(withFamily: fam, traits: [], weight: 5, size: 13)?.fontName ?? fam
-                }
-            })
-    }
 
     var body: some View {
         Form {
@@ -80,10 +104,17 @@ private struct AppearancePane: View {
                     .id("\(model.s.lightTheme)\(model.s.darkTheme)\(model.s.fontName)\(model.s.fontSize)\(model.s.lineSpacing)\(model.s.appearance)")
             }
             Section("フォント") {
-                Picker("フォント", selection: familyBinding) {
+                Toggle("等幅フォントのみ表示", isOn: $model.s.showMonospacedFontsOnly)
+                    .toggleStyle(.checkbox)
+                    .help("オフにするとすべてのフォントを選べます。プロポーショナルフォントでは文字ごとの幅で表示します")
+                Picker("フォント", selection: $model.fontFamily) {
                     Text("SF Mono（システム等幅）").tag("")
+                    let current = model.fontFamily
+                    if !current.isEmpty && !model.fontChoices.contains(current) {
+                        Text("\(current)（使用中）").tag(current)
+                    }
                     Divider()
-                    ForEach(SettingsModel.monospaceFamilies, id: \.self) { Text($0).tag($0) }
+                    ForEach(model.fontChoices, id: \.self) { Text($0).tag($0) }
                 }
                 HStack {
                     Text("サイズ")

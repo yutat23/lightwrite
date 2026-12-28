@@ -62,6 +62,8 @@ public final class TextModel {
     public private(set) var stateID = 0
     public private(set) var canUndo = false
     public private(set) var canRedo = false
+    /// Blocks all user edits, including pending replace-all work. A disk reload can still reset the model.
+    public var isReadOnly = false
 
     public var maxUndoLevels: Int {
         get { withExtendedLifetime(box) { lw_model_max_undo_levels(box.raw) } }
@@ -115,7 +117,7 @@ public final class TextModel {
     /// (same order as `edits`).
     @discardableResult
     public func apply(_ edits: [TextEdit], kind: EditKind = .other, selectionsAfter: (([Range<Int>]) -> [Selection])? = nil) -> [Range<Int>] {
-        guard !edits.isEmpty else { return [] }
+        guard !isReadOnly, !edits.isEmpty else { return [] }
         let order = edits.indices.sorted { edits[$0].range.lowerBound < edits[$1].range.lowerBound }
         // New-coordinate ranges, computed in ascending order.
         var inserted = [Range<Int>](repeating: 0..<0, count: edits.count)
@@ -159,6 +161,7 @@ public final class TextModel {
 
     /// Replaces the whole text with a prebuilt table as one undoable step (used by replace-all).
     public func replaceAll(with newTable: PieceTable, selections newSelections: [Selection]) {
+        guard !isReadOnly else { return }
         let sels = newSelections.map { LWSelection(anchor: cSize($0.anchor), head: cSize($0.head)) }
         var c = LWChange()
         let status = withExtendedLifetime(box) { newTable.withRaw { lw_model_replace_all(box.raw, $0, sels, sels.count, &c) } }
@@ -167,6 +170,7 @@ public final class TextModel {
     }
 
     public func undo() {
+        guard !isReadOnly else { return }
         var c = LWChange()
         var didChange = false
         _ = withExtendedLifetime(box) { lw_model_undo(box.raw, &c, &didChange) }
@@ -174,6 +178,7 @@ public final class TextModel {
     }
 
     public func redo() {
+        guard !isReadOnly else { return }
         var c = LWChange()
         var didChange = false
         _ = withExtendedLifetime(box) { lw_model_redo(box.raw, &c, &didChange) }

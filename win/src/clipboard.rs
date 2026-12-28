@@ -10,6 +10,15 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+// Keep isolated UI tests from replacing the user's clipboard, including via VM sharing.
+thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<Option<(String, ClipboardKind)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn isolate_for_test() {
+    TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = Some((String::new(), ClipboardKind::Normal)));
+}
+
 /// Opens the clipboard, waiting a little while another program has it open: clipboard managers
 /// and the clipboard sharing of virtual machines read it right after each copy.
 fn open(hwnd: HWND) -> bool {
@@ -38,6 +47,13 @@ fn marker(kind: ClipboardKind) -> Option<u32> {
 
 /// Puts `payload` on the clipboard with its marker.
 pub fn set_payload(hwnd: HWND, payload: &ClipboardPayload) -> bool {
+    if TEST_CLIPBOARD.with(|clip| {
+        if let Some(item) = clip.borrow_mut().as_mut() {
+            *item = (payload.text.clone(), payload.kind);
+            return true;
+        }
+        false
+    }) { return true; }
     set_text_marked(hwnd, &payload.text, marker(payload.kind))
 }
 
@@ -48,7 +64,7 @@ pub fn get_payload(hwnd: HWND) -> Option<(String, ClipboardKind)> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn set_text(hwnd: HWND, text: &str) -> bool {
-    set_text_marked(hwnd, text, None)
+    set_payload(hwnd, &ClipboardPayload { text: text.to_string(), kind: ClipboardKind::Normal })
 }
 
 fn set_text_marked(hwnd: HWND, text: &str, marker: Option<u32>) -> bool {
@@ -99,6 +115,7 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
 }
 
 fn read(hwnd: HWND) -> Option<(String, ClipboardKind)> {
+    if let Some(text) = TEST_CLIPBOARD.with(|clip| clip.borrow().clone()) { return Some(text); }
     unsafe {
         if !open(hwnd) {
             return None;

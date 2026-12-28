@@ -185,7 +185,15 @@ pub fn unencodable_count(table: &PieceTable, encoding: TextEncoding) -> usize {
 /// Saves `table` to `path`. Characters that do not fit `encoding` fail the save (nothing is
 /// written) unless `allow_lossy` is set. Symbolic links are followed and stay links.
 pub fn save_file(table: &PieceTable, path: impl AsRef<Path>, options: &SaveOptions) -> Result<(), SaveError> {
-    let path = path.as_ref();
+    save_checked(table, path.as_ref(), options, None)
+}
+
+/// Batch edits must recheck the original *after* the last potentially slow encode and sync.
+/// They never use the fallback that writes in place (e.g. for hard links).
+pub(crate) fn save_checked(
+    table: &PieceTable, path: &Path, options: &SaveOptions,
+    check: Option<&dyn Fn() -> io::Result<()>>,
+) -> Result<(), SaveError> {
     if path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL character").into());
     }
@@ -215,12 +223,15 @@ pub fn save_file(table: &PieceTable, path: impl AsRef<Path>, options: &SaveOptio
     }
     if let Some(meta) = &existing {
         if !platform::take_metadata(staging.file(), &target, meta) {
+            if check.is_some() {
+                return Err(io::Error::other("元の属性を保って安全に置換できません").into());
+            }
             return overwrite_in_place(&mut staging, &target, &dir);
         }
     }
     staging.file().sync_all()?;
     staging.close();
-    platform::replace(&mut staging, &target, existing.is_some())?;
+    platform::replace(&mut staging, &target, existing.is_some(), check)?;
     platform::sync_dir(&dir);
     Ok(())
 }
@@ -374,7 +385,10 @@ mod platform {
 
     /// Renames the staging file over the target; a new file never replaces one that another
     /// process created in the meantime.
-    pub(super) fn replace(staging: &mut Staging, target: &Path, exists: bool) -> io::Result<()> {
+    pub(super) fn replace(
+        staging: &mut Staging, target: &Path, exists: bool, check: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> io::Result<()> {
+        if let Some(check) = check { check()?; }
         if exists {
             fs::rename(&staging.path, target)?;
         } else {
@@ -453,7 +467,9 @@ mod platform {
 
     /// Moves the staging file into place. Sharing violations and similar are retried for about
     /// two seconds (editors, virus scanners and indexers often hold a file for a moment).
-    pub(super) fn replace(staging: &mut Staging, target: &Path, mut exists: bool) -> Result<(), SaveError> {
+    pub(super) fn replace(
+        staging: &mut Staging, target: &Path, mut exists: bool, check: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> Result<(), SaveError> {
         // The staging file has a short name (see `Staging::create`).
         let (from, to) = (wide(&staging.path), wide(target));
         let backup_path = target.with_file_name(format!(".lw-{}.bak", unique_suffix()));
@@ -461,6 +477,8 @@ mod platform {
         let mut delay = Duration::from_millis(20);
         let mut attempt = 0;
         loop {
+            // Even a short sharing violation can outlast another writer's edit or a cancellation.
+            if let Some(check) = check { check()?; }
             // SAFETY: all paths are NUL-terminated wide strings that outlive the calls.
             let ok = unsafe {
                 if exists {
@@ -480,8 +498,8 @@ mod platform {
             }
             let (err, code) = last_error();
             match code {
-                // The original went away since we looked: a plain move will do.
-                ERROR_FILE_NOT_FOUND if exists => {
+                // Only an ordinary Save can recreate a file that went away after the last check.
+                ERROR_FILE_NOT_FOUND if exists && check.is_none() => {
                     exists = false;
                     continue;
                 }
@@ -523,4 +541,46 @@ mod platform {
     }
 
     pub(super) fn sync_dir(_dir: &Path) {}
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_replace_rechecks_before_retrying_a_sharing_violation() {
+        use std::cell::Cell;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.txt");
+        fs::write(&path, "original").unwrap();
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let calls = Cell::new(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { Ok(()) } else { Err(io::Error::other("cancelled")) }
+        };
+        let options = SaveOptions::new(TextEncoding::Utf8, false, LineEnding::Lf);
+        let err = save_checked(&PieceTable::from_string("new"), &path, &options, Some(&check)).unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn batch_replace_does_not_recreate_a_deleted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deleted.txt");
+        fs::write(&path, "original").unwrap();
+        let options = SaveOptions::new(TextEncoding::Utf8, false, LineEnding::Lf);
+        let check = || fs::remove_file(&path);
+        assert!(save_checked(&PieceTable::from_string("new"), &path, &options, Some(&check)).is_err());
+        assert!(!path.exists());
+    }
 }

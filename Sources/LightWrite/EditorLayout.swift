@@ -1,14 +1,17 @@
 import AppKit
 import LightWriteCore
 
-/// Font metrics for the layout grid. A cell is 1/`cellsPerHalf` of a half-width character, so
-/// characters from fallback fonts (e.g. Japanese) can keep their natural advance.
+/// Fixed-pitch fonts use the compact six-cell grid. Proportional fonts use
+/// the font's design units so advances stay accurate even on long lines.
 struct FontMetrics {
     static let cellsPerHalf = 6
 
     let font: NSFont
     let ctFont: CTFont
-    /// Advance of one half-width character.
+    let proportional: Bool
+    let cellsPerSpace: Int
+    let digitWidth: CGFloat
+    /// Reference width for tabs, padding and the ruler.
     let halfWidth: CGFloat
     /// Width of one layout cell.
     let cellWidth: CGFloat
@@ -21,31 +24,54 @@ struct FontMetrics {
     init(font: NSFont, lineSpacing: Double) {
         self.font = font
         ctFont = font as CTFont
-        var glyph = CGGlyph(0)
-        var ch = UniChar(0x30)  // "0"
-        CTFontGetGlyphsForCharacters(ctFont, &ch, &glyph, 1)
-        var adv = CGSize.zero
-        CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &glyph, &adv, 1)
-        halfWidth = max(1, adv.width)
-        cellWidth = halfWidth / CGFloat(FontMetrics.cellsPerHalf)
+        // Some coding fonts have identical ASCII advances but lack the fixed-pitch flag.
+        let chars: [UniChar] = font.isFixedPitch ? [0x30] : Array(0x20...0x7E)
+        var glyphs = [CGGlyph](repeating: 0, count: chars.count)
+        var advances = [CGSize](repeating: .zero, count: chars.count)
+        CTFontGetGlyphsForCharacters(ctFont, chars, &glyphs, chars.count)
+        CTFontGetAdvancesForGlyphs(ctFont, .horizontal, glyphs, &advances, chars.count)
+        let zero = font.isFixedPitch ? 0 : 0x30 - 0x20
+        let reference = glyphs[zero] != 0 ? max(1, advances[zero].width) : max(1, font.pointSize / 2)
+        proportional = !font.isFixedPitch && glyphs.indices.contains {
+            glyphs[$0] == 0 || abs(advances[$0].width - reference) > 0.001
+        }
+        if proportional {
+            let em = max(1, Int(CTFontGetUnitsPerEm(ctFont)))
+            let scale = font.pointSize / CGFloat(em)
+            let space = glyphs[0] == 0 ? reference : max(1, advances[0].width)
+            cellsPerSpace = min(16384, max(1, Int((space / scale).rounded())))
+            cellWidth = scale
+            halfWidth = CGFloat(cellsPerSpace) * scale
+            digitWidth = max(reference, advances[zero..<(zero + 10)].map { $0.width }.max() ?? reference)
+        } else {
+            cellsPerSpace = Self.cellsPerHalf
+            halfWidth = reference
+            digitWidth = reference
+            cellWidth = reference / CGFloat(Self.cellsPerHalf)
+        }
         ascent = CTFontGetAscent(ctFont)
         descent = CTFontGetDescent(ctFont)
         let natural = ascent + descent + CTFontGetLeading(ctFont)
         lineHeight = ceil(natural * CGFloat(max(1, lineSpacing)))
         baseline = floor((lineHeight - (ascent + descent)) / 2 + ascent)
     }
+
+    func params(tabWidth: Int, wrapColumns: Int? = nil) -> LayoutParams {
+        LayoutParams(tabWidth: tabWidth, wrapColumns: wrapColumns, asciiWidth: cellsPerSpace, proportional: proportional)
+    }
 }
 
 /// Character widths in cells, measured against the actual font (with fallback fonts). The Rust core
 /// keeps the table; CoreText measures only scalars it does not know yet, once each.
-/// With `fullWidthGrid` every character snaps to 1 or 2 half-width columns (Sakura-style alignment);
-/// otherwise characters keep their natural advance, rounded to cells.
+/// The optional full-width grid aligns wide characters to two digit widths.
 final class CellWidthTable {
     let font: CTFont
     let halfWidth: CGFloat
     let cellWidth: CGFloat
     let fullWidthGrid: Bool
-    private let half = FontMetrics.cellsPerHalf
+    private let half: Int
+    private let proportional: Bool
+    private let wideCells: Int
     /// The Rust table; use from the main thread.
     private(set) var table: WidthTable!
 
@@ -54,13 +80,19 @@ final class CellWidthTable {
         halfWidth = metrics.halfWidth
         cellWidth = metrics.cellWidth
         self.fullWidthGrid = fullWidthGrid
-        table = WidthTable(fullWidthGrid: fullWidthGrid) { [unowned self] in self.measure($0) }
+        half = metrics.cellsPerSpace
+        proportional = metrics.proportional
+        wideCells = Int((2 * metrics.digitWidth / metrics.cellWidth).rounded())
+        let measure: (UInt32) -> Int = { [unowned self] in self.measure($0) }
+        table = proportional ? WidthTable(spaceWidth: half, measure: measure)
+                             : WidthTable(fullWidthGrid: fullWidthGrid, measure: measure)
     }
 
     func cells(_ v: UInt32) -> Int { table.cells(v) }
 
-    /// Width of a scalar the core rules (ASCII, zero-width, wide in the grid) do not settle.
+    /// The core handles spaces, control codes and zero-width characters.
     private func measure(_ v: UInt32) -> Int {
+        if proportional && fullWidthGrid && CharWidth.isWide(v) { return wideCells }
         guard let scalar = Unicode.Scalar(v) else { return half }
         let units = Array(String(Character(scalar)).utf16)
         var glyphs = [CGGlyph](repeating: 0, count: units.count)
@@ -72,6 +104,7 @@ final class CellWidthTable {
         }
         var adv = CGSize.zero
         CTFontGetAdvancesForGlyphs(f, .horizontal, &glyphs, &adv, 1)
+        if proportional { return max(1, Int((adv.width / cellWidth).rounded())) }
         if fullWidthGrid { return adv.width > halfWidth * 1.4 ? half * 2 : half }
         // Natural advance, clamped to 1…2 half-width characters.
         return min(half * 2, max(half / 2, Int((adv.width / cellWidth).rounded())))

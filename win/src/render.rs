@@ -64,6 +64,7 @@ pub struct DrawCtx<'a> {
     /// x of the run's first cell.
     pub origin_x: f32,
     pub cell: f32,
+    pub proportional: bool,
     pub pixels_per_dip: f32,
 }
 
@@ -135,7 +136,7 @@ impl IDWriteTextRenderer_Impl for CellRenderer_Impl {
                 let target = c1.saturating_sub(c0) as f32 * ctx.cell;
                 let natural: f32 = adv[g0..g1.max(g0)].iter().sum();
                 let slack = target - natural;
-                let mut gx = ctx.origin_x + c0 as f32 * ctx.cell + if slack.abs() > 0.5 { slack / 2.0 } else { 0.0 };
+                let mut gx = ctx.origin_x + c0 as f32 * ctx.cell + if !ctx.proportional && slack.abs() > 0.5 { slack / 2.0 } else { 0.0 };
                 for g in g0..g1.min(n) {
                     x[g] = gx;
                     gx += adv[g];

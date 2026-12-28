@@ -573,6 +573,10 @@ pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
     if view::is_loading(view_hwnd) {
         return;
     }
+    if matches!(item, Item::Encoding | Item::LineEnding) && view::is_read_only(view_hwnd) {
+        frame::flash_status(frame_hwnd, "読み取り専用です");
+        return;
+    }
     match item {
         Item::Position => {
             crate::findbar::open_goto(frame_hwnd);

@@ -16,11 +16,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate(ignoringOtherApps: true)
+        LightWriteUpdate.start()
         SelfTest.runIfRequested()
     }
 
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
         ProcessInfo.processInfo.environment["LIGHTWRITE_SELFTEST"] == nil
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Let the current file finish safely and show which changes have already been applied.
+        for window in sender.windows {
+            if let grep = window.windowController as? GrepWindowController, grep.applying {
+                _ = grep.windowShouldClose(window)
+                window.makeKeyAndOrderFront(nil)
+                return .terminateCancel
+            }
+        }
+        return .terminateNow
     }
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
@@ -75,9 +88,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func increaseFontSize(_ sender: Any?) { SettingsStore.shared.update { $0.fontSize = min(72, $0.fontSize + 1) } }
-    @objc func decreaseFontSize(_ sender: Any?) { SettingsStore.shared.update { $0.fontSize = max(6, $0.fontSize - 1) } }
-    @objc func resetFontSize(_ sender: Any?) { SettingsStore.shared.update { $0.fontSize = AppSettings().fontSize } }
+    private var activeReader: MarkdownReader? {
+        guard let md = (NSApp.keyWindow?.windowController as? EditorWindowController)?.markdown, md.reading else { return nil }
+        return md.reader
+    }
+    @objc func increaseFontSize(_ sender: Any?) {
+        if let reader = activeReader { reader.zoom(1); return }
+        SettingsStore.shared.update { $0.fontSize = min(72, $0.fontSize + 1) }
+    }
+    @objc func decreaseFontSize(_ sender: Any?) {
+        if let reader = activeReader { reader.zoom(-1); return }
+        SettingsStore.shared.update { $0.fontSize = max(6, $0.fontSize - 1) }
+    }
+    @objc func resetFontSize(_ sender: Any?) {
+        if let reader = activeReader { reader.zoom(0); return }
+        SettingsStore.shared.update { $0.fontSize = AppSettings().fontSize }
+    }
 
     @objc func selectTheme(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String, let t = SettingsStore.shared.themes.first(where: { $0.name == name }) else { return }
@@ -164,17 +190,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let recentItem = item("最近使った項目を開く", nil)
         recentItem.submenu = recent
         file.addItem(recentItem)
+        file.addItem(item("閉じたファイルを開き直す", #selector(reopenClosed(_:)), "t", [.command, .shift], target: self))
         file.addItem(.separator())
         file.addItem(item("閉じる", #selector(NSWindow.performClose(_:)), "w"))
         file.addItem(item("保存", #selector(NSDocument.save(_:)), "s"))
         file.addItem(item("別名で保存…", #selector(NSDocument.saveAs(_:)), "s", [.command, .shift]))
         file.addItem(item("複製", #selector(NSDocument.duplicate(_:))))
         file.addItem(item("最後に保存した状態に戻す", #selector(NSDocument.revertToSaved(_:))))
+        file.addItem(item("再読み込み", #selector(EditorWindowController.reloadFromDisk(_:)), "r"))
         let reopen = item("文字コードを指定して開き直す", nil)
         reopen.submenu = AppDelegate.encodingReopenMenu()
         file.addItem(reopen)
         file.addItem(.separator())
         file.addItem(item("Finder で表示", #selector(Document.showInFinder(_:))))
+        file.addItem(item("ファイルのパスをコピー", #selector(EditorWindowController.copyFilePath(_:))))
+        file.addItem(.separator())
+        file.addItem(item("セッションを保存…", #selector(saveSession(_:)), target: self))
+        file.addItem(item("セッションを復元", #selector(restoreSession(_:)), target: self))
         addSubmenu(main, file)
 
         // Edit
@@ -239,6 +271,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // View
         let view = NSMenu(title: "表示")
+        view.addItem(item("読み取り専用", #selector(EditorWindowController.toggleReadOnly(_:))))
+        view.addItem(item("ログの末尾に追従", #selector(EditorWindowController.toggleFollow(_:))))
+        view.addItem(item("ログ追従を一時停止", #selector(EditorWindowController.pauseFollow(_:))))
+        view.addItem(item("上下に分割", #selector(EditorWindowController.toggleSplit(_:))))
+        let markdown = item("Markdown", nil)
+        markdown.submenu = MarkdownController.menu()
+        view.addItem(markdown)
+        view.addItem(.separator())
         view.addItem(item("右端で折り返す", #selector(EditorWindowController.toggleWrap(_:)), "w", [.command, .option]))
         view.addItem(item("行番号", #selector(EditorWindowController.toggleLineNumbers(_:))))
         view.addItem(item("ルーラ", #selector(EditorWindowController.toggleRuler(_:)), "r", [.command, .control]))
@@ -263,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.addItem(tb)
         view.addItem(item("フルスクリーンにする", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
         addSubmenu(main, view)
+        addToolMenus(edit: edit, find: find, view: view, app: app)
 
         // Window
         let window = NSMenu(title: "ウインドウ")

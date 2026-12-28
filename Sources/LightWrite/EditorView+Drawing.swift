@@ -25,8 +25,8 @@ final class RowRender {
 private let colorKey = NSAttributedString.Key("LWColor")
 
 extension EditorView {
-    static let longRowCells = 4000 * FontMetrics.cellsPerHalf
-    static let clipBlock = 1024 * FontMetrics.cellsPerHalf
+    private var longRowCells: Int { 4000 * cellsPerHalf }
+    private var clipBlock: Int { 1024 * cellsPerHalf }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -41,6 +41,7 @@ extension EditorView {
         let tx = textOriginX - hScroll
         let textLeft = settings.showLineNumbers ? gutterWidth : 0
 
+        let annotations = (delegate as? EditorWindowController)?.doc?.annotations
         // Caret lines for current-line highlight.
         var caretLines = Set<Int>()
         if settings.highlightCurrentLine && rect == nil {
@@ -76,6 +77,32 @@ extension EditorView {
                 ctx.fill(NSRect(x: textLeft, y: y, width: bounds.width - textLeft, height: lh))
             }
 
+            if let markers = annotations?.markers, !markers.isEmpty, !rr.isEmpty {
+                // Limit matching to the visible part of even a very long row, plus overlap.
+                let firstCell = rowCell + max(0, Int((textLeft - tx) / cw))
+                let endCell = max(firstCell, rowCell + Int((bounds.width - tx) / cw) + 1)
+                for marker in markers {
+                    let extra = marker.word.utf8.count
+                    var start = max(0, layout.byte(e, row: sub, cell: Double(firstCell)) - extra)
+                    while start > 0 && start < e.bytes.count && (e.bytes[start] & 0xC0) == 0x80 { start -= 1 }
+                    let end = min(e.bytes.count, layout.byte(e, row: sub, cell: Double(endCell)) + extra)
+                    guard start < end else { continue }
+                    e.bytes.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return }
+                        marker.matcher.forEachMatch(base, length: buf.count, in: start..<end) { match in
+                            let a = max(match.range.lowerBound, rr.lowerBound), b = min(match.range.upperBound, rr.upperBound)
+                            if a < b {
+                                let x = CGFloat(self.layout.cellAndRow(e, byte: a).cell - rowCell) * cw
+                                let right = CGFloat(self.cellIn(e, byte: b, row: sub) - rowCell) * cw
+                                ctx.setFillColor(EditorAnnotations.colors[marker.color].withAlphaComponent(0.38).cgColor)
+                                ctx.fill(NSRect(x: tx + x, y: y + 1, width: max(2, right - x), height: lh - 2))
+                            }
+                            return true
+                        }
+                    }
+                }
+            }
+
             // Find matches.
             if findGeneration == model.generation && !findMatches.isEmpty {
                 drawMatches(ctx, line: line, info: (info.start, info.end), e: e, sub: sub, rowCell: rowCell, y: y, tx: tx)
@@ -103,9 +130,9 @@ extension EditorView {
             // Text.
             let rowCells = (isLastRow ? e.layout.totalCells : e.layout.rows[sub + 1].cell) - rowCell
             var clip = 0
-            if rowCells > EditorView.longRowCells {
+            if rowCells > longRowCells {
                 let firstVisible = Int(max(0, hScroll) / cw)
-                clip = (firstVisible / EditorView.clipBlock) * EditorView.clipBlock
+                clip = (firstVisible / clipBlock) * clipBlock
             }
             let render = rowRender(line: line, sub: sub, entry: e, clip: clip, rowCells: rowCells)
             let baseY = y + metrics.baseline
@@ -286,10 +313,14 @@ extension EditorView {
             guard sub == 0 else { continue }
             let y = rowY(row)
             if y + lineHeight < dirtyRect.minY || y > dirtyRect.maxY { continue }
+            if (delegate as? EditorWindowController)?.doc?.annotations.bookmarks.contains(line) == true {
+                ctx.setFillColor(NSColor.controlAccentColor.cgColor)
+                ctx.fillEllipse(in: NSRect(x: 3, y: y + lineHeight / 2 - 3.5, width: 7, height: 7))
+            }
             let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: activeLines.contains(line) ? current : normal]
             let ct = CTLineCreateWithAttributedString(NSAttributedString(string: String(line + 1), attributes: attr))
             let w = CTLineGetTypographicBounds(ct, nil, nil, nil)
-            ctx.textPosition = CGPoint(x: gw - CGFloat(w) - halfWidth * 1.1, y: y + metrics.baseline)
+            ctx.textPosition = CGPoint(x: gw - CGFloat(w) - metrics.digitWidth * 1.1, y: y + metrics.baseline)
             CTLineDraw(ct, ctx)
         }
     }
@@ -362,21 +393,23 @@ extension EditorView {
         }
 
         var units: [UniChar] = []
-        var unitCell: [Int32] = []
-        var unitWidth: [Int8] = []
+        // Absolute positions on very long lines and tab advances in font units
+        // can exceed Int32 and Int8 respectively.
+        var unitCell: [Int] = []
+        var unitWidth: [Int] = []
         var unitColor: [UInt8] = []
-        units.reserveCapacity(rr.count)
+        units.reserveCapacity(min(4096, rr.count))
 
         e.bytes.withUnsafeBufferPointer { p in
             let walker = CellWalker(bytes: p, params: params, widths: widths)
             var i = rr.lowerBound
             var cell = rowCell
             var end = rr.upperBound
-            if clip > 0 || rowCells > EditorView.longRowCells {
+            if clip > 0 || rowCells > longRowCells {
                 let startCell = rowCell + clip
                 let s = walker.byte(atOrAfterCell: startCell, from: e.layout.mark(beforeCell: startCell, row: sub), limit: rr.upperBound)
                 (i, cell) = (s.byte, s.cell)
-                let endCell = startCell + EditorView.clipBlock * 2 + Int(bounds.width / cw) + 8
+                let endCell = startCell + clipBlock * 2 + Int(bounds.width / cw) + 2 * cellsPerHalf
                 end = walker.byte(atOrAfterCell: endCell, from: LineLayout.Mark(byte: i, cell: cell), limit: rr.upperBound).byte
             }
             var tk = tokens.firstIndex { $0.range.upperBound > i } ?? tokens.count
@@ -390,7 +423,7 @@ extension EditorView {
                 let x = CGFloat(cell - rowCell) * cw
                 let v = st.scalar
                 func push(_ u: UniChar) {
-                    units.append(u); unitCell.append(Int32(cell)); unitWidth.append(Int8(st.width)); unitColor.append(color)
+                    units.append(u); unitCell.append(cell); unitWidth.append(st.width); unitColor.append(color)
                 }
                 if v == 9 {
                     render.tabs.append(x); push(32)
@@ -446,13 +479,13 @@ extension EditorView {
             var out = [CGPoint](repeating: .zero, count: n)
             for g in 0..<n {
                 let si = min(idx[g], units.count - 1)
-                let w = Int(unitWidth[si])
+                let w = unitWidth[si]
                 if w == 0 || si == lastIndex {
                     out[g] = CGPoint(x: lastBaseX + (pos[g].x - lastBasePos), y: 0)
                 } else {
-                    let cellX = CGFloat(Int(unitCell[si]) - rowCell) * cw
+                    let cellX = CGFloat(unitCell[si] - rowCell) * cw
                     let slack = CGFloat(w) * cw - adv[g].width
-                    let x = cellX + (abs(slack) > 0.5 ? slack / 2 : 0)
+                    let x = cellX + (!metrics.proportional && abs(slack) > 0.5 ? slack / 2 : 0)
                     out[g] = CGPoint(x: x, y: 0)
                     lastBaseX = x
                     lastBasePos = pos[g].x

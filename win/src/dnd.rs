@@ -94,7 +94,7 @@ pub fn press(hwnd: HWND, px: i32, py: i32, flags: usize) -> bool {
     let Some(data) = data_object(&text) else { return true };
     let source: IDropSource = DropSource.into();
     // Another program reads the text only up to a NUL: moving it there would lose the rest.
-    let allowed = if text.contains('\0') { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE };
+    let allowed = if crate::view::is_read_only(hwnd) || text.contains('\0') { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE };
     DRAG.with(|d| *d.borrow_mut() = Some(Drag { source: hwnd, ranges, text, generation, moved_inside: false }));
     let mut effect = DROPEFFECT_NONE;
     let hr = unsafe { DoDragDrop(&data, &source, allowed, &mut effect) };
@@ -179,7 +179,7 @@ impl DropTarget {
         let (px, py) = self.client_point(pt);
         // Text is not dropped on the scroll bars' lanes (no place in the text is there).
         let (loading, on_lane) =
-            with_state(self.hwnd, |v: &mut View| (v.loading, v.on_scroll_lane(px, py))).unwrap_or((true, false));
+            with_state(self.hwnd, |v: &mut View| (v.loading || v.extra.read_only, v.on_scroll_lane(px, py))).unwrap_or((true, false));
         let pick = |e: DROPEFFECT| if allowed.0 & e.0 != 0 { e } else { DROPEFFECT_NONE };
         match self.what.get() {
             What::None => DROPEFFECT_NONE,
@@ -210,7 +210,7 @@ impl DropTarget {
         }
         let (px, py) = self.client_point(pt);
         with_view(self.hwnd, |v: &mut View| {
-            if v.on_scroll_lane(px, py) {
+            if v.extra.read_only || v.on_scroll_lane(px, py) {
                 v.end_drop();
             } else {
                 v.track_drop(px, py);
@@ -382,7 +382,7 @@ impl View {
 
     /// Inserts dropped text at the point and selects it.
     pub(crate) fn insert_drop(&mut self, text: &str, px: i32, py: i32) -> bool {
-        if self.loading {
+        if self.loading || self.extra.read_only {
             return false;
         }
         let off = self.hit(px, py);
@@ -399,7 +399,7 @@ impl View {
     pub(crate) fn move_ranges(&mut self, ranges: &[Range<usize>], generation: u64, text: &str, px: i32, py: i32) -> bool {
         let off = self.hit(px, py);
         // The ranges are those of the text when the drag began: not if it has changed since.
-        if self.loading || self.model.generation() != generation || ranges.iter().any(|r| r.start <= off && off <= r.end) {
+        if self.loading || self.extra.read_only || self.model.generation() != generation || ranges.iter().any(|r| r.start <= off && off <= r.end) {
             return false;
         }
         let mut edits: Vec<TextEdit> = ranges.iter().map(|r| TextEdit::new(r.clone(), "")).collect();
@@ -417,6 +417,7 @@ impl View {
 
     /// Takes out the text a drag moved to another place.
     pub(crate) fn delete_ranges(&mut self, ranges: &[Range<usize>]) {
+        if self.extra.read_only { return; }
         let mut ranges = ranges.to_vec();
         ranges.sort_by_key(|r| r.start);
         let Some(first) = ranges.first().map(|r| r.start) else { return };

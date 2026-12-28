@@ -5,11 +5,13 @@
 pub mod commands;
 pub mod document;
 pub mod find;
+pub mod follow;
 pub mod goto;
 pub mod grep;
 pub mod layout;
 pub mod recent;
 pub mod rect;
+pub mod session;
 pub mod settings;
 pub mod theme;
 pub mod transform;

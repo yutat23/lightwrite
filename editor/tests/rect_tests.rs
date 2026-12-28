@@ -11,6 +11,18 @@ fn model_with(s: &str) -> TextModel {
 }
 
 #[test]
+fn proportional_rect_keeps_measured_columns_while_unwrapping() {
+    let mut model = model_with("WiiiW\nWiiiW");
+    let params = LayoutParams::new(4, Some(1120), 280).with_proportional(true);
+    let width = |v| if v == 'i' as u32 { 264 } else { 834 };
+    let rect = RectSelection::new(0, 834.0, 1, 1626.0);
+    assert_eq!(rect_copy(model.table(), rect, params, width).text, "iii\niii");
+    let result = rect_replace(&mut model, rect, "W", params, width);
+    assert_eq!(model.table().string(), "WWW\nWWW");
+    assert_eq!(result.rect.cells(), (1668, 1668));
+}
+
+#[test]
 fn selftest_box_selection_scenarios() {
     // Ported directly from Sources/LightWrite/SelfTest.swift ("Box selection").
     let widths = CellWidthTable::new(true);

@@ -43,6 +43,8 @@ mod grep;
 #[cfg(windows)]
 mod ime;
 #[cfg(windows)]
+mod markdown;
+#[cfg(windows)]
 mod mouse;
 #[cfg(windows)]
 mod overview;
@@ -67,11 +69,19 @@ mod titlebar;
 #[cfg(windows)]
 mod util;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
+mod workspace;
+#[cfg(windows)]
 mod view;
 
 #[cfg(windows)]
 fn main() {
-    std::process::exit(app::run());
+    let code = app::run();
+    if code == 0 {
+        update::finish();
+    }
+    std::process::exit(code);
 }
 
 #[cfg(not(windows))]

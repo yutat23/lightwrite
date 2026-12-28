@@ -242,7 +242,7 @@ mod tests {
             assert_eq!(lw_table_from_bytes(text.as_ptr(), text.len(), &mut t), LW_STATUS_OK);
             let w = lw_widths_new(false);
             let src = LWWidthSource { widths: w, ctx: std::ptr::null_mut(), measure: Some(wide) };
-            let p = LWLayoutParams { tab_width: 4, wrap_columns: 24, ascii_width: 6 };
+            let p = LWLayoutParams { tab_width: 4, wrap_columns: 24, ascii_width: 6, proportional: false };
             let r = lw_rows_new(3);
             assert_eq!(lw_rows_measure(r, t, &p, &src, usize::MAX, -1.0), 3);
             assert_eq!(lw_rows_measured_up_to(r), 3);
@@ -305,7 +305,7 @@ mod tests {
             let text = "\u{3042}\u{3042}\u{3042}";
             let mut t = std::ptr::null_mut();
             assert_eq!(lw_table_from_bytes(text.as_ptr(), text.len(), &mut t), LW_STATUS_OK);
-            let p = LWLayoutParams { tab_width: 4, wrap_columns: 24, ascii_width: 6 };
+            let p = LWLayoutParams { tab_width: 4, wrap_columns: 24, ascii_width: 6, proportional: false };
             let mut e = Reentry { w: lw_widths_new(false), r: lw_rows_new(1), p, t, free: false, seen: Vec::new() };
             let src = LWWidthSource { widths: e.w, ctx: &mut e as *mut _ as *mut c_void, measure: Some(reenter) };
             assert_eq!(lw_rows_measure(e.r, t, &p, &src, usize::MAX, -1.0), 1);
@@ -334,7 +334,7 @@ mod tests {
             let mut t = std::ptr::null_mut();
             assert_eq!(lw_table_from_bytes(text.as_ptr(), text.len(), &mut t), LW_STATUS_OK);
             let w = lw_widths_new(false);
-            let p = LWLayoutParams { tab_width: 4, wrap_columns: 12, ascii_width: 6 };
+            let p = LWLayoutParams { tab_width: 4, wrap_columns: 12, ascii_width: 6, proportional: false };
             let r = lw_rows_new(2);
             let estimate = LWWidthSource { widths: w, ctx: std::ptr::null_mut(), measure: None };
             assert_eq!(lw_rows_measure(r, t, &p, &estimate, 1, -1.0), 1);

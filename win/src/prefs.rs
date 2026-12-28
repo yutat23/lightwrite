@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -65,6 +66,7 @@ pub const ID_FONT_SIZE_UD: u16 = 116;
 pub const ID_LINE_SPACING: u16 = 117;
 pub const ID_LIGATURES: u16 = 118;
 pub const ID_FULL_WIDTH_GRID: u16 = 119;
+pub const ID_MONOSPACED_ONLY: u16 = 120;
 // Tab 1: エディタ
 pub const ID_TAB_WIDTH_EDIT: u16 = 130;
 pub const ID_TAB_WIDTH_UD: u16 = 131;
@@ -203,6 +205,7 @@ struct Controls {
     lbl_dark_theme: HWND,
     dark_theme: HWND,
     grp_font: HWND,
+    monospaced_only: HWND,
     lbl_font: HWND,
     font_name: HWND,
     lbl_jp_font: HWND,
@@ -319,6 +322,7 @@ impl Controls {
             self.light_theme,
             self.lbl_dark_theme,
             self.dark_theme,
+            self.monospaced_only,
             self.lbl_font,
             self.font_name,
             self.lbl_jp_font,
@@ -375,13 +379,14 @@ impl Controls {
     }
 
     /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
-    fn themed_parts(&self) -> [(HWND, darkmode::Part); 44] {
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 45] {
         use darkmode::Part::{Button, ComboBox, Edit, Scrolling, Spin};
         [
             (self.nav, Scrolling),
             (self.appearance, ComboBox),
             (self.light_theme, ComboBox),
             (self.dark_theme, ComboBox),
+            (self.monospaced_only, Button),
             (self.font_name, ComboBox),
             (self.japanese_font, ComboBox),
             (self.font_size_edit, Edit),
@@ -445,6 +450,7 @@ impl Controls {
             ID_APPEARANCE => self.appearance,
             ID_LIGHT_THEME => self.light_theme,
             ID_DARK_THEME => self.dark_theme,
+            ID_MONOSPACED_ONLY => self.monospaced_only,
             ID_FONT_NAME => self.font_name,
             ID_JAPANESE_FONT => self.japanese_font,
             ID_FONT_SIZE_EDIT => self.font_size_edit,
@@ -616,10 +622,8 @@ struct PrefsWindow {
     active_tab: usize,
     light_themes: Vec<String>,
     dark_themes: Vec<String>,
-    /// Index 0 is `""` (system default Consolas); subsequent entries are enumerated family names.
-    mono_fonts: Vec<String>,
-    /// Index 0 is `""` (default CJK fallback); subsequent entries are Japanese family names.
-    jp_fonts: Vec<String>,
+    families: Rc<FontFamilies>,
+    displayed_filter: Option<bool>,
 }
 
 impl Drop for PrefsWindow {
@@ -1042,44 +1046,35 @@ fn is_monospace_name_hint(name: &str) -> bool {
         || name.contains("等幅")
 }
 
-fn is_japanese_font_hint(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("gothic")
-        || lower.contains("mincho")
-        || lower.contains("meiryo")
-        || lower.contains("yu ")
-        || lower.contains("biz ")
-        || lower.contains("ud ")
-        || lower.contains("mono")
-        || lower.contains("code")
-        || name.contains("ゴシック")
-        || name.contains("明朝")
-        || name.contains("メイリオ")
-        || name.contains("等幅")
+#[derive(Default)]
+struct FontFamilies {
+    all: Vec<String>,
+    mono: Vec<String>,
+    japanese_mono: Vec<String>,
 }
 
-thread_local! {
-    static FONT_LISTS: std::cell::OnceCell<(Vec<String>, Vec<String>)> = const { std::cell::OnceCell::new() };
+impl FontFamilies {
+    fn choices(&self, filtered: bool, japanese: bool) -> &[String] {
+        if !filtered {
+            &self.all
+        } else if japanese {
+            &self.japanese_mono
+        } else {
+            &self.mono
+        }
+    }
 }
 
-/// The font lists, enumerated once per run (checking every family takes a while).
-fn font_lists() -> (Vec<String>, Vec<String>) {
-    FONT_LISTS.with(|f| f.get_or_init(enumerate_fonts).clone())
-}
-
-/// Enumerates `(monospace_families, japanese_families)` from DirectWrite's system font collection.
-fn enumerate_fonts() -> (Vec<String>, Vec<String>) {
+/// Enumerate on opening preferences and on WM_FONTCHANGE, never on editor startup.
+fn enumerate_fonts() -> FontFamilies {
     let sh = app::shared();
-    let mut mono = Vec::new();
-    let mut jp = Vec::new();
+    let mut families = FontFamilies::default();
     unsafe {
         let mut col: Option<IDWriteFontCollection> = None;
-        if sh.dw.GetSystemFontCollection(&mut col, false).is_err() {
-            return (mono, jp);
+        if sh.dw.GetSystemFontCollection(&mut col, true).is_err() {
+            return families;
         }
-        let Some(col) = col else {
-            return (mono, jp);
-        };
+        let Some(col) = col else { return families };
         let count = col.GetFontFamilyCount();
         for i in 0..count {
             let Ok(family) = col.GetFontFamily(i) else {
@@ -1091,6 +1086,8 @@ fn enumerate_fonts() -> (Vec<String>, Vec<String>) {
             let Some(name) = localized_family_name(&names) else {
                 continue;
             };
+            // A family may have no regular face. Keep it in the unfiltered list.
+            families.all.push(name.clone());
             let Ok(font) = family.GetFirstMatchingFont(
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -1101,20 +1098,19 @@ fn enumerate_fonts() -> (Vec<String>, Vec<String>) {
             let is_fixed = font
                 .cast::<IDWriteFont1>()
                 .is_ok_and(|f1| f1.IsMonospacedFont().as_bool());
-            let has_ja = font.HasCharacter('あ' as u32).is_ok_and(|b| b.as_bool());
             if is_fixed || is_monospace_name_hint(&name) {
-                mono.push(name.clone());
-            }
-            if has_ja && (is_fixed || is_japanese_font_hint(&name)) {
-                jp.push(name);
+                if font.HasCharacter('あ' as u32).is_ok_and(|b| b.as_bool()) {
+                    families.japanese_mono.push(name.clone());
+                }
+                families.mono.push(name);
             }
         }
     }
-    mono.sort_by_key(|s| s.to_ascii_lowercase());
-    mono.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    jp.sort_by_key(|s| s.to_ascii_lowercase());
-    jp.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    (mono, jp)
+    for list in [&mut families.all, &mut families.mono, &mut families.japanese_mono] {
+        list.sort_by_cached_key(|s| s.to_ascii_lowercase());
+        list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    }
+    families
 }
 
 // MARK: Window creation and layout
@@ -1156,14 +1152,6 @@ fn create_prefs_window() -> Result<HWND> {
                 return Err(e);
             }
         };
-        let (mono_found, jp_found) = font_lists();
-        let mut mono_fonts = Vec::with_capacity(mono_found.len() + 1);
-        mono_fonts.push(String::new());
-        mono_fonts.extend(mono_found);
-        let mut jp_fonts = Vec::with_capacity(jp_found.len() + 1);
-        jp_fonts.push(String::new());
-        jp_fonts.extend(jp_found);
-
         set_state(
             hwnd,
             PrefsWindow {
@@ -1175,14 +1163,14 @@ fn create_prefs_window() -> Result<HWND> {
                 active_tab: 0,
                 light_themes: Vec::new(),
                 dark_themes: Vec::new(),
-                mono_fonts,
-                jp_fonts,
+                families: Rc::new(enumerate_fonts()),
+                displayed_filter: None,
             },
         );
         PREFS_HWND.with(|h| h.set(hwnd));
 
         apply_fonts_to_children(controls, fonts);
-        populate_static_controls(hwnd, controls);
+        populate_static_controls(controls);
         resize_to_client_dips(hwnd, dpi);
         layout_children(hwnd);
         select_tab(hwnd, 0);
@@ -1355,6 +1343,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
         let dark_theme = combo(p0, ID_DARK_THEME)?;
 
         let grp_font = group(p0, "フォント")?;
+        let monospaced_only = check(p0, "等幅フォントのみ表示", ID_MONOSPACED_ONLY)?;
         let lbl_font = label(p0, "フォント:")?;
         let font_name = combo(p0, ID_FONT_NAME)?;
         let lbl_jp_font = label(p0, "日本語フォント:")?;
@@ -1461,6 +1450,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
             lbl_dark_theme,
             dark_theme,
             grp_font,
+            monospaced_only,
             lbl_font,
             font_name,
             lbl_jp_font,
@@ -1531,7 +1521,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
     }
 }
 
-fn populate_static_controls(hwnd: HWND, c: Controls) {
+fn populate_static_controls(c: Controls) {
     let _guard = SyncGuard::enter();
     for (_, label) in APPEARANCE_MODES {
         combo_add(c.appearance, label);
@@ -1553,8 +1543,6 @@ fn populate_static_controls(hwnd: HWND, c: Controls) {
     configure_updown(c.tab_width_ud, c.tab_width_edit, 1, 16, 1);
     configure_updown(c.page_guide_ud, c.page_guide_edit, 20, 400, 10);
     configure_updown(c.large_file_ud, c.large_file_edit, 1, 2048, 16);
-
-    populate_font_combos(hwnd, c);
 }
 
 fn configure_updown(ud: HWND, buddy: HWND, min: i32, max: i32, step: u32) {
@@ -1573,48 +1561,39 @@ fn configure_updown(ud: HWND, buddy: HWND, min: i32, max: i32, step: u32) {
     }
 }
 
-fn populate_font_combos(hwnd: HWND, c: Controls) {
-    let Some((mono, jp)) = with_state(hwnd, |s: &mut PrefsWindow| {
-        (s.mono_fonts.clone(), s.jp_fonts.clone())
-    }) else {
-        return;
+/// Item 0 is the system default. Keep a filtered-out or custom selection visible
+/// only while it is in use, without adding it to the installed font lists.
+fn sync_font_combo(cb: HWND, default_label: &str, choices: &[String], name: &str, rebuild: bool) {
+    let name = name.trim();
+    let selected = if name.is_empty() {
+        Some(0)
+    } else {
+        choices.iter().position(|f| f.eq_ignore_ascii_case(name)).map(|i| i + 1)
     };
-    combo_clear(c.font_name);
-    for fam in &mono {
-        if fam.is_empty() {
-            combo_add(c.font_name, "Consolas（システム等幅）");
-        } else {
-            combo_add(c.font_name, fam);
+    let base_count = choices.len() + 1;
+    if rebuild {
+        combo_clear(cb);
+        combo_add(cb, default_label);
+        for family in choices {
+            combo_add(cb, family);
         }
+    } else if unsafe { SendMessageW(cb, CB_GETCOUNT, None, None).0 } > base_count as isize {
+        unsafe { SendMessageW(cb, CB_DELETESTRING, Some(WPARAM(base_count)), None) };
     }
-    combo_clear(c.japanese_font);
-    for fam in &jp {
-        if fam.is_empty() {
-            combo_add(c.japanese_font, "既定（BIZ UDGothic / MS Gothic）");
-        } else {
-            combo_add(c.japanese_font, fam);
-        }
+    if selected.is_none() {
+        combo_add(cb, &format!("{name}（使用中）"));
     }
+    combo_select(cb, selected.unwrap_or(base_count));
 }
 
-/// Ensures custom font names from `settings.json` appear in the font comboboxes so they aren't lost.
-fn ensure_custom_fonts_listed(hwnd: HWND, c: Controls, s: &AppSettings) {
-    let mut need_rebuild = false;
-    let font_trim = s.font_name.trim().to_string();
-    let jp_trim = s.japanese_font_name.trim().to_string();
-    with_state(hwnd, |st: &mut PrefsWindow| {
-        if !font_trim.is_empty() && !st.mono_fonts.iter().any(|f| f.eq_ignore_ascii_case(&font_trim)) {
-            st.mono_fonts.push(font_trim.clone());
-            need_rebuild = true;
-        }
-        if !jp_trim.is_empty() && !st.jp_fonts.iter().any(|f| f.eq_ignore_ascii_case(&jp_trim)) {
-            st.jp_fonts.push(jp_trim.clone());
-            need_rebuild = true;
-        }
-    });
-    if need_rebuild {
-        populate_font_combos(hwnd, c);
+fn selected_font(hwnd: HWND, cb: HWND, japanese: bool) -> Option<String> {
+    let i = combo_cursel(cb)?;
+    if i == 0 {
+        return Some(String::new());
     }
+    with_state(hwnd, |st: &mut PrefsWindow| {
+        st.families.choices(st.displayed_filter?, japanese).get(i - 1).cloned()
+    }).flatten()
 }
 
 fn populate_theme_combos(hwnd: HWND, c: Controls) {
@@ -1710,7 +1689,8 @@ fn layout_children(hwnd: HWND) {
         mv(c.lbl_dark_theme, lx, sc(110), lw, rh);
         mv(c.dark_theme, fx, sc(110), fw, cb_h);
 
-        mv(c.grp_font, lx, sc(152), cw_in, hh);
+        mv(c.grp_font, lx, sc(152), lw, hh);
+        mv(c.monospaced_only, fx, sc(152), fw, hh);
         mv(c.lbl_font, lx, sc(182), lw, rh);
         mv(c.font_name, fx, sc(182), fw, cb_h);
         mv(c.lbl_jp_font, lx, sc(214), lw, rh);
@@ -1840,15 +1820,10 @@ fn sync_from_settings(hwnd: HWND) {
     let _guard = SyncGuard::enter();
 
     populate_theme_combos(hwnd, c);
-    ensure_custom_fonts_listed(hwnd, c, &s);
-
-    let Some((light_themes, dark_themes, mono_fonts, jp_fonts)) = with_state(hwnd, |st: &mut PrefsWindow| {
-        (
-            st.light_themes.clone(),
-            st.dark_themes.clone(),
-            st.mono_fonts.clone(),
-            st.jp_fonts.clone(),
-        )
+    let filtered = s.show_monospaced_fonts_only;
+    let Some((light_themes, dark_themes, families, rebuild)) = with_state(hwnd, |st: &mut PrefsWindow| {
+        let rebuild = st.displayed_filter.replace(filtered) != Some(filtered);
+        (st.light_themes.clone(), st.dark_themes.clone(), st.families.clone(), rebuild)
     }) else {
         return;
     };
@@ -1872,27 +1847,14 @@ fn sync_from_settings(hwnd: HWND) {
         .unwrap_or(0);
     combo_select(c.dark_theme, dt_idx);
 
-    let font_trim = s.font_name.trim();
-    let font_idx = if font_trim.is_empty() {
-        0
-    } else {
-        mono_fonts
-            .iter()
-            .position(|f| f.eq_ignore_ascii_case(font_trim))
-            .unwrap_or(0)
-    };
-    combo_select(c.font_name, font_idx);
-
-    let jp_trim = s.japanese_font_name.trim();
-    let jp_idx = if jp_trim.is_empty() {
-        0
-    } else {
-        jp_fonts
-            .iter()
-            .position(|f| f.eq_ignore_ascii_case(jp_trim))
-            .unwrap_or(0)
-    };
-    combo_select(c.japanese_font, jp_idx);
+    set_checked(c.monospaced_only, filtered);
+    sync_font_combo(
+        c.font_name, "Consolas（システム等幅）", families.choices(filtered, false), &s.font_name, rebuild,
+    );
+    sync_font_combo(
+        c.japanese_font, "既定（BIZ UDGothic / MS Gothic）", families.choices(filtered, true),
+        &s.japanese_font_name, rebuild,
+    );
 
     set_updown_pos(c.font_size_ud, (s.font_size.round() as i32).clamp(8, 48));
     combo_select(c.line_spacing, line_spacing_index(s.line_spacing));
@@ -2007,19 +1969,13 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
                 }
             }
             ID_FONT_NAME => {
-                if let Some(i) = combo_cursel(c.font_name) {
-                    let fam = with_state(hwnd, |st: &mut PrefsWindow| st.mono_fonts.get(i).cloned()).flatten();
-                    if let Some(fam) = fam {
-                        settings::update(|s| s.font_name = fam);
-                    }
+                if let Some(fam) = selected_font(hwnd, c.font_name, false) {
+                    settings::update(|s| s.font_name = fam);
                 }
             }
             ID_JAPANESE_FONT => {
-                if let Some(i) = combo_cursel(c.japanese_font) {
-                    let fam = with_state(hwnd, |st: &mut PrefsWindow| st.jp_fonts.get(i).cloned()).flatten();
-                    if let Some(fam) = fam {
-                        settings::update(|s| s.japanese_font_name = fam);
-                    }
+                if let Some(fam) = selected_font(hwnd, c.japanese_font, true) {
+                    settings::update(|s| s.japanese_font_name = fam);
                 }
             }
             ID_LINE_SPACING => {
@@ -2058,6 +2014,10 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
 
     if code == BN_CLICKED as u16 {
         match id {
+            ID_MONOSPACED_ONLY => {
+                let on = is_checked(c.monospaced_only);
+                settings::update(|s| s.show_monospaced_fonts_only = on);
+            }
             ID_LIGATURES => {
                 let on = is_checked(c.ligatures);
                 settings::update(|s| s.use_ligatures = on);
@@ -2511,6 +2471,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 darkmode::refresh_high_contrast();
                 app::refresh_theme_all_frames();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_FONTCHANGE => {
+                let families = Rc::new(enumerate_fonts());
+                with_state(hwnd, |st: &mut PrefsWindow| {
+                    st.families = families;
+                    st.displayed_filter = None;
+                });
+                sync_from_settings(hwnd);
+                LRESULT(0)
             }
             WM_SETTINGCHANGE => {
                 let contrast = darkmode::refresh_high_contrast();

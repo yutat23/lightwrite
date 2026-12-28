@@ -5,6 +5,7 @@ pub mod encoding;
 pub mod grep;
 pub mod layout;
 pub mod load;
+pub mod markdown;
 pub mod model;
 pub mod nav;
 pub mod piece;
@@ -13,6 +14,8 @@ pub mod save;
 pub mod search;
 pub mod snapshot;
 pub mod syntax;
+pub mod tools;
+pub mod update;
 pub mod unicode_tables;
 
 pub use buffer::{ByteBuffer, IndexInfo};

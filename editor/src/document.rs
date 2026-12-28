@@ -363,7 +363,7 @@ where
         selections,
         caret_line,
         caret_cell,
-        p.ascii_width,
+        p,
         rect,
         doc,
         tab_width,
@@ -378,14 +378,21 @@ pub fn format_status_bar_with_caret(
     selections: &[Selection],
     caret_line: usize,
     caret_cell: usize,
-    ascii_width: usize,
+    params: LayoutParams,
     rect: Option<RectSelection>,
     doc: &DocumentState,
     tab_width: usize,
     soft_tabs: bool,
 ) -> StatusBarInfo {
-    let unit = ascii_width.max(1);
-    let position = format!("行 {}, 桁 {}", caret_line + 1, caret_cell / unit + 1);
+    let unit = params.ascii_width.max(1);
+    // Match Go To Line when the font has no fixed column width.
+    let column = if params.proportional {
+        let head = selections.last().map_or(0, |s| s.head.min(table.len()));
+        table.utf16_offset_at(head).saturating_sub(table.utf16_offset_at(table.line_start(caret_line)))
+    } else {
+        caret_cell / unit
+    };
+    let position = format!("行 {}, 桁 {}", caret_line + 1, column + 1);
 
     let selection = if let Some(r) = rect {
         format!("矩形 {} 行 × {} 桁", r.line_count(), r.column_width(unit))

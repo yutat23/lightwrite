@@ -21,14 +21,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lightwrite_core::grep::{GrepHit, GrepOptions, GrepSearch, GrepSummary};
+use lightwrite_core::grep::{GrepHit, GrepOptions, GrepReplacePlan, GrepSearch, GrepSummary};
 use lightwrite_core::load::TextEncoding;
 use lightwrite_core::model::Selection;
 use lightwrite_core::search::{CancelToken, SearchOptions};
 use lightwrite_editor::document::ALL_ENCODINGS;
 use lightwrite_editor::goto::{apply_go_to, GoToTarget};
 use lightwrite_editor::grep::{
-    format_hit_display, format_status_finished, format_status_searching, strip_verbatim_prefix,
+    format_hit_display, format_status_finished, format_status_searching, relative_display_path, strip_verbatim_prefix,
     GrepPrefs, GrepResults, HitDisplay, ResultRow, MAX_DISPLAY_UTF16,
 };
 use windows::core::*;
@@ -47,7 +47,7 @@ use crate::edit::beep;
 use crate::settings::{self, ThemeColors};
 use crate::util::{env_flag, log, set_state, take_state, wide, with_state};
 use crate::view::View;
-use crate::{app, darkmode, frame, ime, view};
+use crate::{app, darkmode, dialog, frame, ime, view};
 
 const CLASS: PCWSTR = w!("LightWriteGrep");
 const WM_APP_GREP_EVENT: u32 = WM_APP + 20;
@@ -74,6 +74,9 @@ const ID_SEARCH: u16 = IDOK.0 as u16;
 const ID_STOP: u16 = 113;
 const ID_STATUS: u16 = 114;
 const ID_LIST: u16 = 115;
+const ID_REPLACEMENT: u16 = 116;
+const ID_PREVIEW: u16 = 117;
+const ID_APPLY: u16 = 118;
 
 const MIN_WIDTH_DIP: i32 = 560;
 const MIN_HEIGHT_DIP: i32 = 360;
@@ -230,6 +233,10 @@ fn nearest(text: &str, needle: &str, want: usize) -> Option<usize> {
 struct Controls {
     lbl_pattern: HWND,
     pattern: HWND,
+    lbl_replacement: HWND,
+    replacement: HWND,
+    preview: HWND,
+    apply: HWND,
     lbl_folder: HWND,
     folder: HWND,
     browse: HWND,
@@ -250,10 +257,14 @@ struct Controls {
 }
 
 impl Controls {
-    fn all_for_font(&self) -> [HWND; 19] {
+    fn all_for_font(&self) -> [HWND; 23] {
         [
             self.lbl_pattern,
             self.pattern,
+            self.lbl_replacement,
+            self.replacement,
+            self.preview,
+            self.apply,
             self.lbl_folder,
             self.folder,
             self.browse,
@@ -275,10 +286,13 @@ impl Controls {
     }
 
     /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
-    fn themed_parts(&self) -> [(HWND, darkmode::Part); 14] {
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 17] {
         use darkmode::Part::{Button, ComboBox, Edit, ListView};
         [
             (self.pattern, Edit),
+            (self.replacement, Edit),
+            (self.preview, Button),
+            (self.apply, Button),
             (self.folder, Edit),
             (self.browse, Button),
             (self.files, Edit),
@@ -293,6 +307,10 @@ impl Controls {
             (self.search, Button),
             (self.list, ListView),
         ]
+    }
+
+    fn edits(&self) -> [HWND; 5] {
+        [self.pattern, self.replacement, self.folder, self.files, self.exclude]
     }
 }
 
@@ -472,10 +490,89 @@ impl ThemeBrushes {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrepForm {
+    pub pattern: String,
+    pub replacement: String,
+    pub folder: String,
+    pub files: String,
+    pub exclude: String,
+    pub encoding: Option<TextEncoding>,
+    pub regex: bool,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub recursive: bool,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Search,
+    Preview,
+    Apply,
+}
+
+enum Job {
+    Search(GrepSearch),
+    Preview(GrepSearch, GrepForm),
+    Apply(Arc<GrepReplacePlan>, Vec<usize>, Vec<PathBuf>),
+}
+
+/// Two rows per change keep the replacement visible even when the original line is long.
+#[derive(Clone, Copy)]
+enum PreviewRow {
+    File(usize),
+    Change { file: usize, change: usize, after: bool },
+}
+
+struct Preview {
+    plan: Arc<GrepReplacePlan>,
+    form: GrepForm,
+    rows: Vec<PreviewRow>,
+    checked: Vec<bool>,
+    selected_files: usize,
+    selected_hits: usize,
+}
+
+impl Preview {
+    fn new(plan: GrepReplacePlan, form: GrepForm) -> Self {
+        let mut rows = Vec::new();
+        for (i, f) in plan.files().iter().enumerate() {
+            rows.push(PreviewRow::File(i));
+            for change in 0..f.changes.len() {
+                for after in [false, true] {
+                    rows.push(PreviewRow::Change { file: i, change, after });
+                }
+            }
+        }
+        let selected_files = plan.files().len();
+        let selected_hits = plan.summary.hits;
+        Self {
+            plan: Arc::new(plan), form, rows, checked: vec![true; selected_files], selected_files, selected_hits,
+        }
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let hits = self.plan.files()[i].changes.len();
+        self.checked[i] = !self.checked[i];
+        if self.checked[i] {
+            self.selected_files += 1;
+            self.selected_hits += hits;
+        } else {
+            self.selected_files -= 1;
+            self.selected_hits -= hits;
+        }
+    }
+
+    fn selected(&self) -> Vec<usize> {
+        self.checked.iter().enumerate().filter_map(|(i, on)| on.then_some(i)).collect()
+    }
+}
+
 enum GrepEvent {
     Hits { search_id: u64, hits: Vec<GrepHit> },
     Progress { search_id: u64, files_searched: usize },
-    Finished { search_id: u64, summary: GrepSummary },
+    Finished { search_id: u64, summary: GrepSummary, preview: Option<Box<Preview>> },
 }
 
 struct GrepWindow {
@@ -484,11 +581,13 @@ struct GrepWindow {
     fonts: GrepFonts,
     brushes: ThemeBrushes,
     list_border_rect: RECT,
-    /// The frames drawn around the search, folder, file and exclude fields (the EDITs sit inside).
-    field_rects: [RECT; 4],
+    /// Frames enclosing the EDIT controls, in the order of Controls::edits.
+    field_rects: [RECT; 5],
     /// The client height the layout needs at the current width (the results at their smallest).
     min_client_h: i32,
     results: GrepResults,
+    operation: Operation,
+    preview: Option<Box<Preview>>,
     active_search_id: u64,
     searching: bool,
     cancel: Option<CancelToken>,
@@ -514,9 +613,94 @@ enum RowPaint {
     Header {
         relative_path: String,
         hit_count: usize,
-        expanded: bool,
+        prefix: &'static str,
     },
     Hit(HitDisplay),
+}
+
+impl GrepWindow {
+    fn applying(&self) -> bool {
+        self.searching && self.operation == Operation::Apply
+    }
+
+    fn errors(&self) -> &[String] {
+        self.last_summary.as_ref().map_or(&[], |s| s.errors.as_slice())
+    }
+
+    fn row_count(&self) -> usize {
+        if self.operation == Operation::Search {
+            self.results.row_count()
+        } else {
+            self.errors().len() + self.preview.as_ref().map_or(0, |p| p.rows.len())
+        }
+    }
+
+    fn preview_row(&self, row: usize) -> Option<PreviewRow> {
+        self.preview.as_ref()?.rows.get(row.checked_sub(self.errors().len())?).copied()
+    }
+
+    fn replace_status(&self) -> String {
+        let Some(summary) = &self.last_summary else { return String::new() };
+        let mut text = if self.operation == Operation::Apply {
+            let prefix = if summary.cancelled { "中止しました ・" } else { "" };
+            format!("{prefix}{} ファイルで {} 件を置換しました", summary.files_matched, summary.hits)
+        } else if summary.cancelled {
+            "プレビューを中止しました".to_string()
+        } else if summary.truncated {
+            "上限に達しました。条件を絞って再度プレビューしてください".to_string()
+        } else if let Some(p) = &self.preview {
+            format!("{} ファイル・{} 件を選択中（ファイル名をクリック、または Space で切り替え）",
+                p.selected_files, p.selected_hits)
+        } else {
+            "置換する箇所はありません".to_string()
+        };
+        if !summary.errors.is_empty() {
+            text.push_str(&format!(" ・スキップ／エラー {} 件", summary.errors.len()));
+        }
+        if summary.skipped_binary > 0 {
+            text.push_str(&format!(" ・バイナリ {} 件をスキップ", summary.skipped_binary));
+        }
+        text
+    }
+
+    /// The same text is used for painting and for the virtual list's accessibility callbacks.
+    fn replacement_paint(&self, row: usize) -> Option<RowPaint> {
+        if let Some(error) = self.errors().get(row) {
+            return Some(RowPaint::Hit(HitDisplay {
+                line_prefix: "⚠  ".to_string(), text: error.clone(), matches_utf16: Vec::new(), truncated: false,
+            }));
+        }
+        let p = self.preview.as_ref()?;
+        match self.preview_row(row)? {
+            PreviewRow::File(i) => {
+                let f = &p.plan.files()[i];
+                Some(RowPaint::Header {
+                    prefix: if p.checked[i] { "☑ " } else { "☐ " },
+                    relative_path: relative_display_path(&f.path, Some(Path::new(p.form.folder.trim()))),
+                    hit_count: f.changes.len(),
+                })
+            }
+            PreviewRow::Change { file, change, after } => {
+                let c = &p.plan.files()[file].changes[change];
+                let (kind, text) = if after { ("変更後", &c.after) } else { ("変更前", &c.before) };
+                Some(RowPaint::Hit(HitDisplay {
+                    line_prefix: format!("{:>6}  {kind}  ", c.line), text: text.clone(),
+                    matches_utf16: Vec::new(), truncated: false,
+                }))
+            }
+        }
+    }
+
+    fn plain_row_text(&self, row: usize) -> String {
+        if self.operation == Operation::Search {
+            return self.results.plain_row_text(row);
+        }
+        match self.replacement_paint(row) {
+            Some(RowPaint::Header { prefix, relative_path, hit_count }) => format!("{prefix}{relative_path}  ({hit_count})"),
+            Some(RowPaint::Hit(d)) => format!("{}{}", d.line_prefix, d.text),
+            None => String::new(),
+        }
+    }
 }
 
 // MARK: Public API (called from app, frame, file, selftest)
@@ -567,7 +751,10 @@ pub fn open_window(folder: Option<PathBuf>, pattern: Option<String>) -> Result<H
         create_grep_window()?
     };
 
-    if let Some(controls) = with_state(hwnd, |s: &mut GrepWindow| s.controls) {
+    if let Some((controls, true)) = with_state(hwnd, |s: &mut GrepWindow| (s.controls, s.applying())) {
+        bring_frame_to_front(hwnd);
+        unsafe { let _ = SetFocus(Some(controls.stop)); }
+    } else if let Some(controls) = with_state(hwnd, |s: &mut GrepWindow| s.controls) {
         if let Some(f) = folder {
             set_edit_text(controls.folder, &strip_verbatim_prefix(&f));
         }
@@ -613,6 +800,10 @@ pub fn shutdown() {
     let hwnd = GREP_HWND.with(|h| h.get());
     if !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
         stop_search(hwnd);
+        if with_state(hwnd, |s: &mut GrepWindow| s.applying()) == Some(true) {
+            // Keep the message loop running until the worker has finished the current file.
+            return;
+        }
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -680,14 +871,24 @@ pub fn handle_dialog_message(msg: &MSG) -> bool {
                     open_selected_row(hwnd);
                     return true;
                 }
-                let is_push_btn =
-                    msg.hwnd == controls.browse || msg.hwnd == controls.stop || msg.hwnd == controls.search;
+                if msg.hwnd == controls.replacement {
+                    start_preview(hwnd);
+                    return true;
+                }
+                let is_push_btn = [controls.browse, controls.stop, controls.search, controls.preview, controls.apply]
+                    .contains(&msg.hwnd);
                 if !is_push_btn {
                     let dropped =
                         msg.hwnd == controls.encoding
                             && SendMessageW(controls.encoding, CB_GETDROPPEDSTATE, None, None).0 != 0;
                     if !dropped {
                         let _ = start_search(hwnd);
+                        return true;
+                    }
+                }
+            } else if vk == VK_SPACE.0 && msg.hwnd == controls.list {
+                if let Some(row) = selected_list_row(controls.list) {
+                    if toggle_preview_file(hwnd, row) {
                         return true;
                     }
                 }
@@ -771,9 +972,11 @@ fn create_grep_window() -> Result<HWND> {
                 fonts,
                 brushes,
                 list_border_rect: RECT::default(),
-                field_rects: [RECT::default(); 4],
+                field_rects: [RECT::default(); 5],
                 min_client_h: 0,
                 results: GrepResults::new(),
+                operation: Operation::Search,
+                preview: None,
                 active_search_id: 0,
                 searching: false,
                 cancel: None,
@@ -840,6 +1043,10 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
     let lbl_pattern = mk(w!("STATIC"), "検索:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
     // The fields' frames are drawn by the window (`paint`), Windows 11 style: no client edges.
     let pattern = mk(w!("EDIT"), "", edit_style, WINDOW_EX_STYLE::default(), ID_PATTERN)?;
+    let lbl_replacement = mk(w!("STATIC"), "置換:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
+    let replacement = mk(w!("EDIT"), "", edit_style, WINDOW_EX_STYLE::default(), ID_REPLACEMENT)?;
+    let preview = mk(w!("BUTTON"), "置換プレビュー", btn_style, WINDOW_EX_STYLE::default(), ID_PREVIEW)?;
+    let apply = mk(w!("BUTTON"), "置換を実行…", btn_style, WINDOW_EX_STYLE::default(), ID_APPLY)?;
     let lbl_folder = mk(w!("STATIC"), "フォルダー:", lbl_style, WINDOW_EX_STYLE::default(), 0)?;
     let folder = mk(w!("EDIT"), "", edit_style, WINDOW_EX_STYLE::default(), ID_FOLDER)?;
     let browse = mk(w!("BUTTON"), "参照...", btn_style, WINDOW_EX_STYLE::default(), ID_BROWSE)?;
@@ -902,6 +1109,10 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
     Ok(Controls {
         lbl_pattern,
         pattern,
+        lbl_replacement,
+        replacement,
+        preview,
+        apply,
         lbl_folder,
         folder,
         browse,
@@ -925,6 +1136,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE) -> Result<Controls>
 fn configure_children(c: Controls, pal: GrepPalette) {
     unsafe {
         set_cue_banner(c.pattern, "検索する文字列");
+        set_cue_banner(c.replacement, "置換後の文字列（空欄で削除）");
         set_cue_banner(c.folder, "検索するフォルダー");
         set_cue_banner(c.files, "*.rs; *.txt（空欄または * ですべて）");
         set_cue_banner(c.exclude, ".git; node_modules");
@@ -949,6 +1161,7 @@ fn configure_children(c: Controls, pal: GrepPalette) {
         SendMessageW(c.encoding, CB_SETCURSEL, Some(WPARAM(0)), None);
 
         let _ = EnableWindow(c.stop, false);
+        let _ = EnableWindow(c.apply, false);
 
         // Configure virtual ListView.
         let ex = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize;
@@ -1035,11 +1248,13 @@ fn text_height(hwnd: HWND, font: HFONT) -> i32 {
 ///
 /// ```text
 ///   検索:      [                                        ]
+///   置換:      [                  ] [置換プレビュー] [置換を実行…]
 ///   フォルダー: [                              ] [参照...]
 ///   ファイル:   [                                        ]
 ///   除外:      [                                        ]
 ///   □ 正規表現  □ 大文字と…  □ 単語単位  □ サブフォルダー…  □ 隠し…   (wraps when narrow)
-///   [文字コード ▾]  status…                          [中止] [検索]
+///   [文字コード ▾]                                   [中止] [検索]
+///   status…
 ///   ╭ results ──────────────────────────────────────────╮
 /// ```
 fn layout_children(hwnd: HWND) {
@@ -1063,21 +1278,27 @@ fn layout_children(hwnd: HWND) {
         let text_h = text_height(hwnd, font);
 
         let mut y = pad;
-        let mut fields = [RECT::default(); 4];
+        let mut fields = [RECT::default(); 5];
+        let preview_w = px(124);
+        let apply_w = px(108);
         let rows = [
-            (c.lbl_pattern, c.pattern, false),
-            (c.lbl_folder, c.folder, true),
-            (c.lbl_files, c.files, false),
-            (c.lbl_exclude, c.exclude, false),
+            (c.lbl_pattern, c.pattern, 0),
+            (c.lbl_replacement, c.replacement, preview_w + apply_w + gap * 2),
+            (c.lbl_folder, c.folder, btn_w + gap),
+            (c.lbl_files, c.files, 0),
+            (c.lbl_exclude, c.exclude, 0),
         ];
-        for (i, (label, edit, with_browse)) in rows.into_iter().enumerate() {
-            let field_w = if with_browse { (full_edit_w - btn_w - gap).max(px(80)) } else { full_edit_w };
+        for (i, (label, edit, reserved)) in rows.into_iter().enumerate() {
+            let field_w = (full_edit_w - reserved).max(px(80));
             let field = RECT { left: edit_x, top: y, right: edit_x + field_w, bottom: y + row_h };
             let e = edit_in_field(field, text_h, dpi);
             let _ = MoveWindow(label, pad, y, label_w, row_h, true);
             let _ = MoveWindow(edit, e.left, e.top, e.right - e.left, e.bottom - e.top, true);
-            if with_browse {
+            if edit == c.folder {
                 let _ = MoveWindow(c.browse, field.right + gap, y, btn_w, row_h, true);
+            } else if edit == c.replacement {
+                let _ = MoveWindow(c.preview, field.right + gap, y, preview_w, row_h, true);
+                let _ = MoveWindow(c.apply, field.right + gap * 2 + preview_w, y, apply_w, row_h, true);
             }
             fields[i] = field;
             y += row_h + gap;
@@ -1099,17 +1320,16 @@ fn layout_children(hwnd: HWND) {
         }
         y += check_h + px(12);
 
-        // Encoding, the status, and the buttons on one row.
+        // The status has a full line for preview counts and errors, even in a narrow window.
         let combo_w = px(200);
         let _ = MoveWindow(c.encoding, pad, y + (row_h - px(26)) / 2, combo_w, px(240), true);
         let search_x = (w - pad - btn_w).max(pad);
         let stop_x = (search_x - gap - btn_w).max(pad);
-        let status_x = pad + combo_w + px(12);
-        let status_w = (stop_x - gap - status_x).max(0);
-        let _ = MoveWindow(c.status, status_x, y, status_w, row_h, true);
         let _ = MoveWindow(c.stop, stop_x, y, btn_w, row_h, true);
         let _ = MoveWindow(c.search, search_x, y, btn_w, row_h, true);
-        y += row_h + px(12);
+        y += row_h;
+        let _ = MoveWindow(c.status, pad, y, (w - pad * 2).max(1), row_h, true);
+        y += row_h;
 
         // The results, inside a rounded frame drawn by the window (2px in, clear of its corners).
         let min_client_h = y + px(80) + pad;
@@ -1155,7 +1375,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, update: &RECT) {
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
     let focus = GetFocus();
-    let edits = [c.pattern, c.folder, c.files, c.exclude];
+    let edits = c.edits();
     let pal = crate::chrome::Palette::from_theme(&settings::active_colors());
     let painted = crate::chrome::paint(hdc, &client, dpi, |cv| {
         use crate::chrome::rect_f;
@@ -1298,76 +1518,166 @@ fn set_status_text(hwnd: HWND, text: &str) {
     }
 }
 
+pub fn get_form_values(hwnd: HWND) -> Option<GrepForm> {
+    let c = with_state(hwnd, |s: &mut GrepWindow| s.controls)?;
+    let enc_idx = get_combo_sel(c.encoding);
+    let encoding = enc_idx.and_then(|i| if i == 0 { None } else { ALL_ENCODINGS.get(i - 1).copied() });
+    Some(GrepForm {
+        pattern: get_window_text(c.pattern),
+        replacement: get_window_text(c.replacement),
+        folder: get_window_text(c.folder),
+        files: get_window_text(c.files),
+        exclude: get_window_text(c.exclude),
+        encoding,
+        regex: get_check(c.regex),
+        case_sensitive: get_check(c.case_sensitive),
+        whole_word: get_check(c.whole_word),
+        recursive: get_check(c.recursive),
+        hidden: get_check(c.hidden),
+    })
+}
+
 pub fn start_search(hwnd: HWND) -> bool {
-    let Some(c) = with_state(hwnd, |s: &mut GrepWindow| s.controls) else {
+    start_lookup(hwnd, false)
+}
+
+pub fn start_preview(hwnd: HWND) -> bool {
+    start_lookup(hwnd, true)
+}
+
+fn start_lookup(hwnd: HWND, preview: bool) -> bool {
+    if with_state(hwnd, |s: &mut GrepWindow| s.applying()) != Some(false) {
         return false;
-    };
-    let pattern = get_window_text(c.pattern);
-    if pattern.is_empty() {
+    }
+    let Some(form) = get_form_values(hwnd) else { return false };
+    if form.pattern.is_empty() {
         beep();
         return false;
     }
-    let folder_str = get_window_text(c.folder).trim().to_string();
-    let folder_path = PathBuf::from(&folder_str);
-    if folder_str.is_empty() || !folder_path.is_dir() {
+    let folder = form.folder.trim();
+    let folder_path = PathBuf::from(folder);
+    if folder.is_empty() || !folder_path.is_dir() {
         set_status_text(hwnd, "フォルダーが見つかりません");
         return false;
     }
-
-    let files_str = get_window_text(c.files);
-    let exclude_str = get_window_text(c.exclude);
-    let regex = get_check(c.regex);
-    let case_sensitive = get_check(c.case_sensitive);
-    let whole_word = get_check(c.whole_word);
-    let recursive = get_check(c.recursive);
-    let hidden = get_check(c.hidden);
-    let enc_idx = get_combo_sel(c.encoding);
-    let encoding = enc_idx.and_then(|i| if i == 0 { None } else { ALL_ENCODINGS.get(i - 1).copied() });
-
-    let prefs = GrepPrefs {
-        files: files_str.clone(),
-        exclude: exclude_str.clone(),
-        regex,
-        case_sensitive,
-        whole_word,
-        recursive,
-        hidden,
+    save_prefs(&GrepPrefs {
+        files: form.files.clone(),
+        exclude: form.exclude.clone(),
+        regex: form.regex,
+        case_sensitive: form.case_sensitive,
+        whole_word: form.whole_word,
+        recursive: form.recursive,
+        hidden: form.hidden,
         folder: strip_verbatim_prefix(&folder_path),
-    };
-    save_prefs(&prefs);
-
+    });
     let options = GrepOptions {
         folder: folder_path.clone(),
-        file_patterns: GrepOptions::parse_patterns(&files_str),
-        exclude_patterns: GrepOptions::parse_patterns(&exclude_str),
-        recursive,
-        search: SearchOptions { regex, case_sensitive, whole_word },
-        encoding,
+        file_patterns: GrepOptions::parse_patterns(&form.files),
+        exclude_patterns: GrepOptions::parse_patterns(&form.exclude),
+        recursive: form.recursive,
+        search: SearchOptions { regex: form.regex, case_sensitive: form.case_sensitive, whole_word: form.whole_word },
+        encoding: form.encoding,
         max_hits: 100_000,
-        include_hidden: hidden,
+        include_hidden: form.hidden,
     };
-
-    let search = match GrepSearch::new(options, &pattern) {
+    let search = match GrepSearch::new(options, &form.pattern) {
         Ok(s) => s,
         Err(err) => {
             set_status_text(hwnd, &format!("⚠︎ {err}"));
             return false;
         }
     };
+    let job = if preview { Job::Preview(search, form) } else { Job::Search(search) };
+    start_job(hwnd, job, Some(folder_path))
+}
 
+/// Confirmation runs a nested message loop. Revalidate both the form and the exact preview
+/// (including its checked files) afterwards, then take the snapshot of open and loading paths.
+pub(crate) fn apply_preview(hwnd: HWND, confirm: impl FnOnce(&str, &str) -> bool) -> bool {
+    let Some((id, form, selected, hits)) = with_state(hwnd, |s: &mut GrepWindow| {
+        let p = s.preview.as_ref()?;
+        (p.selected_files > 0).then(|| (s.active_search_id, p.form.clone(), p.selected(), p.selected_hits))
+    }).flatten() else { return false };
+    if get_form_values(hwnd).as_ref() != Some(&form) {
+        invalidate_preview(hwnd);
+        return false;
+    }
+    let question = format!("{} ファイルの {hits} 件を置換しますか？", selected.len());
+    let mut detail = format!("対象フォルダー: {}\n", form.folder.trim());
+    if form.replacement.is_empty() {
+        detail.push_str("置換後の文字列が空のため、一致した部分を削除します。\n");
+    }
+    detail.push_str("元ファイルと同じ場所に .lightwrite.bak のバックアップを作成します。開いているファイルやプレビュー後に変更されたファイルはスキップします。中止しても処理済みの変更は残ります。");
+    if !confirm(&question, &detail) || get_form_values(hwnd).as_ref() != Some(&form) {
+        return false;
+    }
+    let plan = with_state(hwnd, |s: &mut GrepWindow| {
+        let p = s.preview.as_ref()?;
+        (s.active_search_id == id && p.selected() == selected).then(|| Arc::clone(&p.plan))
+    }).flatten();
+    let Some(plan) = plan else { return false };
+    let open_paths = app::open_frames().into_iter().filter_map(frame::view_of).flat_map(view::open_paths).collect();
+    start_job(hwnd, Job::Apply(plan, selected, open_paths), None)
+}
+
+/// Changes to any option discard even an in-flight preview. The worker's old receiver goes
+/// away, so its result cannot enable Apply again when it arrives later.
+fn invalidate_preview(hwnd: HWND) {
+    let controls = with_state(hwnd, |s: &mut GrepWindow| {
+        if s.operation != Operation::Preview {
+            return None;
+        }
+        if let Some(token) = s.cancel.take() {
+            token.cancel();
+        }
+        s.preview = None;
+        s.operation = Operation::Search;
+        s.searching = false;
+        s.last_summary = None;
+        s.rx = None;
+        Some(s.controls)
+    }).flatten();
+    let Some(c) = controls else { return };
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_DRAIN);
+        let _ = EnableWindow(c.apply, false);
+        let _ = EnableWindow(c.stop, false);
+    }
+    set_list_item_count(c.list, 0, false);
+    set_status_text(hwnd, "条件が変わりました。もう一度プレビューしてください");
+}
+
+fn set_form_enabled(c: Controls, enabled: bool) {
+    for ctrl in c.edits().into_iter().chain([
+        c.browse, c.regex, c.case_sensitive, c.whole_word, c.recursive, c.hidden,
+        c.encoding, c.preview, c.search,
+    ]) {
+        unsafe { let _ = EnableWindow(ctrl, enabled); }
+    }
+}
+
+fn start_job(hwnd: HWND, job: Job, root: Option<PathBuf>) -> bool {
+    let Some(c) = with_state(hwnd, |s: &mut GrepWindow| (!s.applying()).then_some(s.controls)).flatten() else {
+        return false;
+    };
+    let (operation, status) = match &job {
+        Job::Search(_) => (Operation::Search, "検索中…"),
+        Job::Preview(..) => (Operation::Preview, "置換のプレビューを作成中…"),
+        Job::Apply(..) => (Operation::Apply, "置換中…"),
+    };
     // Cancel any previous search and reset state for the new search.
     let search_id = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
     let cancel = CancelToken::new();
     let (tx, rx) = mpsc::channel::<GrepEvent>();
     let notify_pending = Arc::new(AtomicBool::new(false));
-    // The same root the search walks: its hits' paths start with it (a junction is not resolved).
-    let root_for_rel = folder_path;
 
     let installed = with_state(hwnd, |s: &mut GrepWindow| {
         if let Some(prev) = s.cancel.take() {
             prev.cancel();
         }
-        s.results.clear(Some(root_for_rel));
+        s.results.clear(root);
+        s.operation = operation;
+        s.preview = None;
         s.active_search_id = search_id;
         s.searching = true;
         s.cancel = Some(cancel.clone());
@@ -1376,7 +1686,7 @@ pub fn start_search(hwnd: HWND) -> bool {
         s.rx = Some(rx);
         s.notify_pending = Arc::clone(&notify_pending);
         s.last_summary = None;
-        s.last_status = "検索中…".to_string();
+        s.last_status = status.to_string();
     })
     .is_some();
 
@@ -1385,12 +1695,19 @@ pub fn start_search(hwnd: HWND) -> bool {
     }
 
     set_list_item_count(c.list, 0, false);
-    set_edit_text(c.status, "検索中…");
+    set_edit_text(c.status, status);
+    if operation == Operation::Apply {
+        set_form_enabled(c, false);
+    }
     unsafe {
         let _ = InvalidateRect(Some(c.list), None, true);
     }
     unsafe {
         let _ = EnableWindow(c.stop, true);
+        let _ = EnableWindow(c.apply, false);
+        if operation == Operation::Apply {
+            let _ = SetFocus(Some(c.stop));
+        }
         SetTimer(Some(hwnd), TIMER_DRAIN, DRAIN_INTERVAL_MS, None);
     }
 
@@ -1409,23 +1726,36 @@ pub fn start_search(hwnd: HWND) -> bool {
                 }
             }
         };
-        let tx_prog = tx.clone();
-        let tx_hits = tx.clone();
-        let summary = search.run(
-            &cancel,
-            |files_searched| {
-                if tx_prog.send(GrepEvent::Progress { search_id, files_searched }).is_ok() {
-                    wake();
-                }
-            },
-            |hits| {
-                if tx_hits.send(GrepEvent::Hits { search_id, hits }).is_ok() {
-                    wake();
-                }
-            },
-        );
+        let (summary, preview) = match job {
+            Job::Search(search) => {
+                let tx_prog = tx.clone();
+                let tx_hits = tx.clone();
+                let summary = search.run(
+                    &cancel,
+                    |files_searched| {
+                        if tx_prog.send(GrepEvent::Progress { search_id, files_searched }).is_ok() {
+                            wake();
+                        }
+                    },
+                    |hits| {
+                        if tx_hits.send(GrepEvent::Hits { search_id, hits }).is_ok() {
+                            wake();
+                        }
+                    },
+                );
+                (summary, None)
+            }
+            Job::Preview(search, form) => {
+                let plan = search.preview_replace(&form.replacement, &cancel);
+                let summary = plan.summary.clone();
+                let preview = (!summary.truncated && !summary.cancelled && !plan.files().is_empty())
+                    .then(|| Box::new(Preview::new(plan, form)));
+                (summary, preview)
+            }
+            Job::Apply(plan, selected, open_paths) => (plan.apply(&selected, &open_paths, &cancel), None),
+        };
         // Nobody listens any more (a newer search or the window closed): nothing to wake.
-        if tx.send(GrepEvent::Finished { search_id, summary }).is_err() {
+        if tx.send(GrepEvent::Finished { search_id, summary, preview }).is_err() {
             return;
         }
         // Always ensure a wakeup for Finished even if a prior drain raced with swap (the drain
@@ -1484,6 +1814,7 @@ pub fn drain_events(hwnd: HWND) {
         let mut received_hits = false;
         let mut received_progress = false;
         let mut finished_summary: Option<GrepSummary> = None;
+        let mut worker_error = None;
         let mut more_pending = false;
         let mut processed = 0usize;
 
@@ -1504,8 +1835,13 @@ pub fn drain_events(hwnd: HWND) {
                                 received_progress = true;
                             }
                         }
-                        GrepEvent::Finished { search_id, summary } => {
+                        GrepEvent::Finished { search_id, mut summary, preview } => {
                             if search_id == s.active_search_id {
+                                if s.operation == Operation::Preview && s.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                                    summary.cancelled = true;
+                                } else {
+                                    s.preview = preview;
+                                }
                                 finished_summary = Some(summary);
                                 break;
                             }
@@ -1516,7 +1852,23 @@ pub fn drain_events(hwnd: HWND) {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // A worker that exited without a summary must not leave the window
+                    // permanently locked in Apply, or claim that no files were changed.
+                    let message = if s.applying() {
+                        "置換結果を取得できませんでした。対象のファイルとバックアップを確認してください。"
+                    } else {
+                        "検索結果を取得できませんでした。"
+                    };
+                    worker_error = Some(message);
+                    finished_summary = Some(GrepSummary {
+                        cancelled: true,
+                        errors: vec![message.to_string()],
+                        ..Default::default()
+                    });
+                    break;
+                }
             }
         }
 
@@ -1532,11 +1884,17 @@ pub fn drain_events(hwnd: HWND) {
             s.rx = None;
             s.searched_files = summary.files_searched;
             let elapsed = s.started.map_or(0.0, |st| st.elapsed().as_secs_f64());
-            let text = format_status_finished(&summary, elapsed);
-            s.last_status = text.clone();
             s.last_summary = Some(summary);
+            let text = if let Some(error) = worker_error {
+                error.to_string()
+            } else if s.operation == Operation::Search {
+                format_status_finished(s.last_summary.as_ref().unwrap(), elapsed)
+            } else {
+                s.replace_status()
+            };
+            s.last_status = text.clone();
             status_text = Some(text);
-            row_count = Some(s.results.row_count());
+            row_count = Some(s.row_count());
             reset_list = true;
             finished = true;
             more_pending = false;
@@ -1580,6 +1938,14 @@ pub fn drain_events(hwnd: HWND) {
         set_edit_text(out.status_hwnd, &text);
     }
     if out.finished {
+        if let Some((c, operation, can_apply)) = with_state(hwnd, |s: &mut GrepWindow| {
+            (s.controls, s.operation, s.preview.is_some())
+        }) {
+            if operation == Operation::Apply {
+                set_form_enabled(c, true);
+            }
+            unsafe { let _ = EnableWindow(c.apply, can_apply); }
+        }
         unsafe {
             let _ = EnableWindow(out.stop_btn, false);
             // The empty list's text changes with the outcome.
@@ -1649,9 +2015,49 @@ fn open_selected_row(hwnd: HWND) {
     }
 }
 
+fn toggle_preview_file(hwnd: HWND, row: usize) -> bool {
+    let changed = with_state(hwnd, |s: &mut GrepWindow| {
+        let PreviewRow::File(i) = s.preview_row(row)? else { return None };
+        let p = s.preview.as_mut()?;
+        p.toggle(i);
+        let enabled = p.selected_files != 0;
+        Some((s.controls, enabled, s.replace_status()))
+    }).flatten();
+    let Some((c, enabled, status)) = changed else { return false };
+    unsafe {
+        let _ = EnableWindow(c.apply, enabled);
+        let _ = InvalidateRect(Some(c.list), None, false);
+    }
+    set_status_text(hwnd, &status);
+    true
+}
+
+/// Enter and double-click show the full row, including long paths and text clipped by the list.
+fn show_replace_detail(hwnd: HWND, row: usize) {
+    let detail = with_state(hwnd, |s: &mut GrepWindow| {
+        if let Some(error) = s.errors().get(row) {
+            return Some(error.clone());
+        }
+        let PreviewRow::Change { file, change, .. } = s.preview_row(row)? else { return None };
+        let f = &s.preview.as_ref()?.plan.files()[file];
+        let c = &f.changes[change];
+        Some(format!("{}（{} 行目）\n\n変更前\n{}\n\n変更後\n{}", strip_verbatim_prefix(&f.path), c.line, c.before, c.after))
+    }).flatten();
+    if let Some(text) = detail {
+        let text = wide(&text);
+        unsafe { let _ = MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Grep 置換"), MB_OK); }
+    }
+}
+
 /// Activates row `row_idx` (double-click or Enter): header opens/focuses the file; hit opens or
 /// focuses the file and selects & scrolls to the match. Returns the target frame HWND if opened.
 pub fn activate_row(hwnd: HWND, row_idx: usize) -> Option<HWND> {
+    if with_state(hwnd, |s: &mut GrepWindow| s.operation)? != Operation::Search {
+        if !toggle_preview_file(hwnd, row_idx) {
+            show_replace_detail(hwnd, row_idx);
+        }
+        return None;
+    }
     let target = with_state(hwnd, |s: &mut GrepWindow| match s.results.row(row_idx)? {
         ResultRow::FileHeader { file_idx } => {
             let path = s.results.file(file_idx)?.path.clone();
@@ -1732,7 +2138,12 @@ unsafe extern "system" fn list_subclass(
     if msg == WM_PAINT && SendMessageW(list, LVM_GETITEMCOUNT, None, None).0 == 0 {
         let parent = HWND(parent as *mut c_void);
         let Some((text, font, color)) = with_state(parent, |s: &mut GrepWindow| {
-            (empty_text(s.searching, s.last_summary.as_ref()), s.fonts.ui, s.brushes.palette.muted)
+            let text = if s.operation == Operation::Search {
+                empty_text(s.searching, s.last_summary.as_ref()).to_string()
+            } else {
+                s.last_status.clone()
+            };
+            (text, s.fonts.ui, s.brushes.palette.muted)
         }) else {
             return r;
         };
@@ -1779,8 +2190,8 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             // The default button (Enter) is filled: Search, or the push button that has the focus.
             let is_default = || unsafe { GetWindowLongW(hdr.hwndFrom, GWL_STYLE) } as u32 & 0xF == BS_DEFPUSHBUTTON as u32;
             let look = match hdr.idFrom as u16 {
-                ID_SEARCH | ID_STOP | ID_BROWSE if is_default() => Some(crate::chrome::Look::Primary),
-                ID_SEARCH | ID_STOP | ID_BROWSE => Some(crate::chrome::Look::Push),
+                ID_SEARCH | ID_STOP | ID_BROWSE | ID_PREVIEW | ID_APPLY if is_default() => Some(crate::chrome::Look::Primary),
+                ID_SEARCH | ID_STOP | ID_BROWSE | ID_PREVIEW | ID_APPLY => Some(crate::chrome::Look::Push),
                 _ => None,
             };
             if let Some(look) = look {
@@ -1801,7 +2212,7 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             if (disp.item.mask.0 & LVIF_TEXT.0) != 0 && disp.item.iItem >= 0 && disp.item.cchTextMax > 0
             {
                 let idx = disp.item.iItem as usize;
-                let text = with_state(hwnd, |s: &mut GrepWindow| s.results.plain_row_text(idx))
+                let text = with_state(hwnd, |s: &mut GrepWindow| s.plain_row_text(idx))
                     .unwrap_or_default();
                 let max = disp.item.cchTextMax as usize;
                 let dst = disp.item.pszText.0;
@@ -1829,7 +2240,12 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
         NM_DBLCLK => {
             let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
             if act.iItem >= 0 {
-                let _ = activate_row(hwnd, act.iItem as usize);
+                let idx = act.iItem as usize;
+                // File check marks already responded to the first click.
+                let header = with_state(hwnd, |s: &mut GrepWindow| matches!(s.preview_row(idx), Some(PreviewRow::File(_))));
+                if header != Some(true) {
+                    let _ = activate_row(hwnd, idx);
+                }
             }
             Some(LRESULT(0))
         }
@@ -1837,6 +2253,9 @@ unsafe fn handle_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
             if act.iItem >= 0 {
                 let idx = act.iItem as usize;
+                if toggle_preview_file(hwnd, idx) {
+                    return Some(LRESULT(0));
+                }
                 let on_arrow = with_state(hwnd, |s: &mut GrepWindow| (act.ptAction.x <= scale_px(22, s.dpi), s.controls.list));
                 if let Some((true, list)) = on_arrow {
                     change_rows(hwnd, list, |r| r.toggle_header(idx));
@@ -1866,13 +2285,16 @@ unsafe fn handle_custom_draw(hwnd: HWND, cd: *mut NMLVCUSTOMDRAW) -> LRESULT {
 
     // Snapshot all data needed for painting and release the window state borrow immediately.
     let snap = with_state(hwnd, |s: &mut GrepWindow| {
+        if s.operation != Operation::Search {
+            return Some((s.replacement_paint(row_idx)?, s.controls.list, s.fonts, s.brushes.palette, s.dpi));
+        }
         let paint = match s.results.row(row_idx)? {
             ResultRow::FileHeader { file_idx } => {
                 let f = s.results.file(file_idx)?;
                 RowPaint::Header {
                     relative_path: f.relative_path.clone(),
                     hit_count: f.hits.len(),
-                    expanded: f.expanded,
+                    prefix: if f.expanded { "▾ " } else { "▸ " },
                 }
             }
             ResultRow::Hit { file_idx, hit_idx } => {
@@ -1926,10 +2348,9 @@ unsafe fn handle_custom_draw(hwnd: HWND, cd: *mut NMLVCUSTOMDRAW) -> LRESULT {
         let row_h = (rc.bottom - rc.top).max(1);
 
         match paint {
-            RowPaint::Header { relative_path, hit_count, expanded } => {
+            RowPaint::Header { relative_path, hit_count, prefix } => {
                 let mut x = rc.left + pad_x;
-                let arrow = if expanded { "▾ " } else { "▸ " };
-                let arrow_w: Vec<u16> = arrow.encode_utf16().collect();
+                let arrow_w: Vec<u16> = prefix.encode_utf16().collect();
                 let mut sz = SIZE::default();
                 let _ = GetTextExtentPoint32W(hdc, &arrow_w, &mut sz);
                 let y = rc.top + (row_h - sz.cy) / 2;
@@ -2102,7 +2523,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 // A click inside a field's frame (outside its EDIT, which is inset) goes to the field.
                 let pt = POINT { x: crate::util::lo(lparam.0), y: crate::util::hi(lparam.0) };
                 let target = with_state(hwnd, |s: &mut GrepWindow| {
-                    let edits = [s.controls.pattern, s.controls.folder, s.controls.files, s.controls.exclude];
+                    let edits = s.controls.edits();
                     s.field_rects.iter().zip(edits).find(|(r, _)| PtInRect(*r, pt).as_bool()).map(|(_, e)| e)
                 })
                 .flatten();
@@ -2160,15 +2581,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as u16;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                if matches!(id, ID_PATTERN | ID_FOLDER | ID_FILES | ID_EXCLUDE)
-                    && (code == EN_SETFOCUS || code == EN_KILLFOCUS)
-                {
+                let edit = matches!(id, ID_PATTERN | ID_REPLACEMENT | ID_FOLDER | ID_FILES | ID_EXCLUDE);
+                if edit && (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
                     // The focused field's frame has the accent line.
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
                 }
+                if (edit && code == EN_CHANGE)
+                    || (id == ID_ENCODING && code == CBN_SELCHANGE)
+                    || (matches!(id, ID_CASE | ID_REGEX | ID_WORD | ID_RECURSIVE | ID_HIDDEN) && code == BN_CLICKED)
+                {
+                    invalidate_preview(hwnd);
+                    return LRESULT(0);
+                }
                 if code == BN_CLICKED || code == 0 {
                     match id {
+                        ID_PREVIEW => {
+                            start_preview(hwnd);
+                            return LRESULT(0);
+                        }
+                        ID_APPLY => {
+                            apply_preview(hwnd, |question, detail| dialog::confirm(hwnd, question, detail, "置換を実行(&R)"));
+                            return LRESULT(0);
+                        }
                         ID_SEARCH => {
                             let _ = start_search(hwnd);
                             return LRESULT(0);
@@ -2218,6 +2653,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_CLOSE => {
                 stop_search(hwnd);
+                if with_state(hwnd, |s: &mut GrepWindow| s.applying()) == Some(true) {
+                    set_status_text(hwnd, "中止しています。処理済みの変更は残ります…");
+                    return LRESULT(0);
+                }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -2362,20 +2801,6 @@ fn selected_list_row(list: HWND) -> Option<usize> {
 // MARK: Selftest inspection & control helpers
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestFormValues {
-    pub pattern: String,
-    pub folder: String,
-    pub files: String,
-    pub exclude: String,
-    pub encoding: Option<TextEncoding>,
-    pub regex: bool,
-    pub case_sensitive: bool,
-    pub whole_word: bool,
-    pub recursive: bool,
-    pub hidden: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestResultRow {
     Header {
         relative_path: String,
@@ -2411,7 +2836,7 @@ pub fn layout_problems(hwnd: HWND) -> Vec<String> {
     };
     let inside = |a: &RECT, b: &RECT| a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom;
     let overlap = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-    let edits = [("pattern", c.pattern), ("folder", c.folder), ("files", c.files), ("exclude", c.exclude)];
+    let edits = [("pattern", c.pattern), ("replacement", c.replacement), ("folder", c.folder), ("files", c.files), ("exclude", c.exclude)];
     for ((name, e), field) in edits.iter().zip(&fields) {
         let ex = unsafe { GetWindowLongW(*e, GWL_EXSTYLE) } as u32;
         if ex & WS_EX_CLIENTEDGE.0 != 0 {
@@ -2442,7 +2867,10 @@ pub fn layout_problems(hwnd: HWND) -> Vec<String> {
             }
         }
     }
-    let row = [("encoding", c.encoding), ("status", c.status), ("stop", c.stop), ("search", c.search)];
+    let row = [
+        ("encoding", c.encoding), ("status", c.status), ("stop", c.stop), ("search", c.search),
+        ("replacement", c.replacement), ("preview", c.preview), ("apply", c.apply),
+    ];
     for (i, (na, a)) in row.iter().enumerate() {
         for (nb, b) in &row[i + 1..] {
             // The combo's rectangle includes its drop-down list: compare the closed box only.
@@ -2463,27 +2891,19 @@ pub fn empty_hint() -> &'static str {
     empty_text(false, None)
 }
 
-pub fn get_form_values(hwnd: HWND) -> Option<TestFormValues> {
-    let c = with_state(hwnd, |s: &mut GrepWindow| s.controls)?;
-    let enc_idx = get_combo_sel(c.encoding);
-    let encoding = enc_idx.and_then(|i| if i == 0 { None } else { ALL_ENCODINGS.get(i - 1).copied() });
-    Some(TestFormValues {
-        pattern: get_window_text(c.pattern),
-        folder: get_window_text(c.folder),
-        files: get_window_text(c.files),
-        exclude: get_window_text(c.exclude),
-        encoding,
-        regex: get_check(c.regex),
-        case_sensitive: get_check(c.case_sensitive),
-        whole_word: get_check(c.whole_word),
-        recursive: get_check(c.recursive),
-        hidden: get_check(c.hidden),
-    })
+pub fn displayed_rows(hwnd: HWND) -> Vec<String> {
+    with_state(hwnd, |s: &mut GrepWindow| (0..s.row_count()).map(|i| s.plain_row_text(i)).collect()).unwrap_or_default()
 }
 
-pub fn set_form_values(hwnd: HWND, v: &TestFormValues) {
+pub fn apply_enabled(hwnd: HWND) -> bool {
+    with_state(hwnd, |s: &mut GrepWindow| s.controls.apply)
+        .is_some_and(|apply| unsafe { IsWindowEnabled(apply).as_bool() })
+}
+
+pub fn set_form_values(hwnd: HWND, v: &GrepForm) {
     let Some(c) = with_state(hwnd, |s: &mut GrepWindow| s.controls) else { return };
     set_edit_text(c.pattern, &v.pattern);
+    set_edit_text(c.replacement, &v.replacement);
     set_edit_text(c.folder, &v.folder);
     set_edit_text(c.files, &v.files);
     set_edit_text(c.exclude, &v.exclude);

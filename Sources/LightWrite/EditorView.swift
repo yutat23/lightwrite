@@ -2,6 +2,7 @@ import AppKit
 import LightWriteCore
 
 protocol EditorViewDelegate: AnyObject {
+    func editorDidFocus(_ editor: EditorView)
     func editorDidChangeText(_ editor: EditorView, change: TextChange)
     func editorDidChangeSelection(_ editor: EditorView)
 }
@@ -126,11 +127,10 @@ final class EditorView: NSView {
 
     init(model: TextModel, metrics: FontMetrics, widths: CellWidthTable) {
         self.model = model
-        layout = EditorLayout(model: model, metrics: metrics, widths: widths, params: LayoutParams(tabWidth: SettingsStore.shared.settings.tabWidth, asciiWidth: FontMetrics.cellsPerHalf))
+        layout = EditorLayout(model: model, metrics: metrics, widths: widths, params: metrics.params(tabWidth: SettingsStore.shared.settings.tabWidth))
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
-        model.onChange = { [weak self] change in self?.textDidChange(change) }
         layout.onRowsChanged = { [weak self] in self?.rowsChangedAsync() }
         registerForDraggedTypes([.fileURL, .string])
         updateGutterWidth()
@@ -146,7 +146,12 @@ final class EditorView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    override func becomeFirstResponder() -> Bool { restartBlink(); needsDisplay = true; return true }
+    override func becomeFirstResponder() -> Bool {
+        delegate?.editorDidFocus(self)
+        restartBlink()
+        needsDisplay = true
+        return true
+    }
     override func resignFirstResponder() -> Bool { blinkTimer?.invalidate(); caretOn = true; needsDisplay = true; return true }
 
     // MARK: Configuration
@@ -161,7 +166,12 @@ final class EditorView: NSView {
         settings = s
         theme = SettingsStore.shared.theme(dark: dark)
         softTabs = s.softTabs(for: languageName)
-        layout.configure(metrics: metrics, widths: widths, params: currentParams())
+        if widths !== layout.widths {
+            verticalGoal = nil
+            // Keep the selected byte ranges if a font change invalidates the box's x coordinates.
+            if metrics.proportional || layout.metrics.proportional { rect = nil }
+        }
+        layout.configure(metrics: metrics, widths: widths, params: currentParams(using: metrics))
         rowCache.removeAll()
         updateGutterWidth()
         updateDocumentSize()
@@ -169,12 +179,12 @@ final class EditorView: NSView {
         needsDisplay = true
     }
 
-    func currentParams() -> LayoutParams {
+    func currentParams(using newMetrics: FontMetrics? = nil) -> LayoutParams {
+        let m = newMetrics ?? metrics
         let tab = settings.tabWidth(for: languageName)
-        let unit = FontMetrics.cellsPerHalf
-        guard wrapEnabled else { return LayoutParams(tabWidth: tab, asciiWidth: unit) }
+        guard wrapEnabled else { return m.params(tabWidth: tab) }
         let w = bounds.width - textOriginX - textInset - 14
-        return LayoutParams(tabWidth: tab, wrapColumns: max(20 * unit, Int(w / cellWidth)), asciiWidth: unit)
+        return m.params(tabWidth: tab, wrapColumns: max(20 * m.cellsPerSpace, Int(w / m.cellWidth)))
     }
 
     func applyLayoutParams() {
@@ -209,7 +219,7 @@ final class EditorView: NSView {
 
     func updateGutterWidth() {
         let digits = max(3, String(model.table.lineCount).count)
-        let w = ceil(CGFloat(digits) * halfWidth + halfWidth * 2.2)
+        let w = ceil((CGFloat(digits) + 2.2) * metrics.digitWidth)
         if w != gutterWidth {
             gutterWidth = w
             if wrapEnabled && currentParams() != layout.params { applyLayoutParams() }

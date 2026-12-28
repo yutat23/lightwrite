@@ -24,10 +24,15 @@ enum SelfTest {
     }
 
     static func snapshot(_ wc: EditorWindowController, _ name: String) {
-        guard let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SNAPSHOT_DIR"], let view = wc.window?.contentView else { return }
+        guard let view = wc.window?.contentView else { return }
+        snapshot(view, name, in: view.bounds)
+    }
+
+    static func snapshot(_ view: NSView, _ name: String, in rect: NSRect) {
+        guard let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SNAPSHOT_DIR"] else { return }
         view.layoutSubtreeIfNeeded()
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: rect) else { return }
+        view.cacheDisplay(in: rect, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
     }
 
@@ -37,7 +42,16 @@ enum SelfTest {
         setvbuf(stdout, nil, _IONBF, 0)
         print("startup footprint: \(String(format: "%.1f", footprintMB())) MB")
         DispatchQueue.main.async {
-            if let path = env["LIGHTWRITE_BENCH_FILE"] { bench(path) } else { scenarios() }
+            if let path = env["LIGHTWRITE_MD_BENCH"] {
+                markdownBench(path)
+            } else if env["LIGHTWRITE_SELFTEST"] == "markdown" {
+                markdownChecks()
+            } else if env["LIGHTWRITE_SELFTEST"] == "fonts" {
+                fontPickerChecks()
+                print(failures == 0 ? "ALL PASSED" : "\(failures) FAILURES")
+                exit(failures == 0 ? 0 : 1)
+            } else if let path = env["LIGHTWRITE_BENCH_FILE"] { bench(path) }
+            else { GrepWindowController.testReplacement { documentScenarios(then: scenarios) } }
         }
     }
 
@@ -49,7 +63,78 @@ enum SelfTest {
         return (doc, wc, wc.editor)
     }
 
+    private static func fontPickerChecks() {
+        section("Font picker")
+        let model = SettingsModel()
+        let original = model.s
+        defer { model.s = original }
+        model.s = AppSettings()
+        check(model.s.showMonospacedFontsOnly, "default filter is on")
+        let legacy = AppSettings.decodeMerging(Data(#"{"fontName":"Helvetica"}"#.utf8))
+        check(legacy?.showMonospacedFontsOnly == true && legacy?.fontName == "Helvetica", "old settings keep their font")
+        let filtered = Set(model.fontChoices)
+        model.s.showMonospacedFontsOnly = false
+        check(Set(model.fontChoices) == Set(NSFontManager.shared.availableFontFamilies), "all installed families")
+        check(filtered.isStrictSubset(of: Set(model.fontChoices)), "font filter narrows the list")
+        guard let name = ["Niji Type", "Helvetica", "Arial"].first(where: { model.fontChoices.contains($0) && !filtered.contains($0) }) else {
+            check(false, "proportional font available")
+            return
+        }
+        let (doc, wc, ed) = newEditor()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        let sample = "WWWiii 0123456789"
+        let text = sample + "\ni\tW\n\(name)  日本語と英数字 ABC abc 123\nLightWrite v0.3.0"
+        ed.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        let fixed = ed.layout.entry(0).layout.totalCells
+        ed.wrapEnabled = true
+        model.s.useLigatures = true
+        model.fontFamily = name
+        let selected = model.s.font()
+        check(selected.familyName == name && model.fontFamily == name, "selected \(name) resolves to \(selected.fontName)")
+        wc.window?.displayIfNeeded()
+        check(ed.metrics.proportional && ed.layout.params.proportional, "switching fonts updates wrap parameters")
+        let entry = ed.layout.entry(0)
+        let row = ed.rowRender(line: 0, sub: 0, entry: entry, clip: 0, rowCells: entry.layout.totalCells)
+        let xs = row.runs.flatMap { $0.positions.map(\.x) }
+        var expected: [CGFloat] = [0]
+        for ch in sample {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(ch), attributes: [.font: selected]))
+            expected.append(expected.last! + CTLineGetTypographicBounds(line, nil, nil, nil))
+        }
+        let actual = CGFloat(entry.layout.totalCells) * ed.cellWidth
+        print(String(format: "  %@  %.3f pt (Core Text %.3f pt)", sample, actual, expected.last!))
+        check(abs(actual - expected.last!) < 0.05, "natural advances without a fixed ASCII gap")
+        check(xs.count == sample.count && zip(xs, expected).allSatisfy { abs($0 - $1) < 0.05 }, "glyph origins match advances")
+        let origin = ed.caretPoint(0)
+        check(expected.enumerated().allSatisfy { i, x in
+            let point = ed.caretPoint(i)
+            return abs(point.x - origin.x - x) < 0.05 && ed.offset(at: NSPoint(x: point.x, y: point.y + 1)) == i
+        }, "every caret and mouse position round-trips")
+        check(ed.layout.cellAndRow(ed.layout.entry(1), byte: 2).cell == ed.cellsPerHalf * 4, "tab aligns to four spaces")
+        let box = ed.layout.byteRange(entry, cells: ed.visualPos(of: 3).cell, ed.visualPos(of: 6).cell)
+        check(box.0 == 3..<6, "rectangular selection covers the three narrow letters")
+        ed.setSelections([Selection(anchor: 3, head: 3)])
+        let buttons = wc.statusBar.subviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews).compactMap { $0 as? NSButton }
+        check(buttons.contains { $0.title == "行 1, 桁 4" }, "status follows text columns")
+        ed.setSelections([Selection(anchor: text.utf8.count, head: text.utf8.count)])
+        snapshot(ed, "proportional", in: NSRect(x: 0, y: 0, width: 336, height: ed.rowY(4) + 6))
+        model.s.fullWidthGrid = true
+        check(ed.layout.entry(0).layout.totalCells == entry.layout.totalCells, "full-width grid leaves ASCII advances intact")
+        model.s.fullWidthGrid = false
+        let mixed = ed.layout.entry(2)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(decoding: mixed.bytes, as: UTF8.self), attributes: [.font: selected, .kern: 0, .ligature: 0]))
+        check(abs(CGFloat(mixed.layout.totalCells) * ed.cellWidth - CTLineGetTypographicBounds(line, nil, nil, nil)) < 0.2, "mixed Japanese and Latin advances")
+        let data = try? Data(contentsOf: SettingsStore.shared.settingsURL)
+        check(data.flatMap(AppSettings.decodeMerging) == model.s, "selected face and filter persist together")
+        model.s.showMonospacedFontsOnly = true
+        check(!model.fontChoices.contains(name) && model.s.fontName == selected.fontName, "filter does not change the font")
+        model.fontFamily = ""
+        check(model.s.fontName.isEmpty, "system font restored")
+        check(!ed.layout.params.proportional && ed.layout.entry(0).layout.totalCells == fixed, "fixed grid restored")
+    }
+
     static func scenarios() {
+        fontPickerChecks()
         let (doc, wc, ed) = newEditor()
         let none = NSRange(location: NSNotFound, length: 0)
         let u = Double(FontMetrics.cellsPerHalf)
@@ -104,7 +189,7 @@ enum SelfTest {
         ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1 * u, headLine: 2, headCell: 2 * u))
         check(ed.model.selections.count == 3, "box creates one range per line")
         ed.copy(nil)
-        check(NSPasteboard.general.string(forType: .string) == "b\ne\nh", "box copy")
+        check(NSPasteboard.lightWrite.string(forType: .string) == "b\ne\nh", "box copy")
         ed.insertText("XY", replacementRange: none)
         check(text == "aXYc\ndXYf\ngXYi", "box typing replaces each line")
         ed.insertText("!", replacementRange: none)
@@ -120,7 +205,7 @@ enum SelfTest {
         ed.insertText("漢字abc\nabcdef", replacementRange: none)
         ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1 * u, headLine: 1, headCell: 3 * u))
         ed.copy(nil)
-        check(NSPasteboard.general.string(forType: .string) == "漢字\nbc", "box includes partially covered wide chars")
+        check(NSPasteboard.lightWrite.string(forType: .string) == "漢字\nbc", "box includes partially covered wide chars")
         ed.cancelOperation(nil)
 
         section("Clipboard")

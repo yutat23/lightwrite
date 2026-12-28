@@ -23,6 +23,8 @@ enum AppearanceMode: String, Codable, CaseIterable {
 struct AppSettings: Codable, Equatable {
     /// Empty = system monospaced font (SF Mono).
     var fontName = ""
+    /// Filters the picker without changing the active font.
+    var showMonospacedFontsOnly = true
     var fontSize: Double = 13
     var lineSpacing: Double = 1.3
     var useLigatures = false
@@ -32,6 +34,7 @@ struct AppSettings: Codable, Equatable {
     var softTabs = false
     var wrapLines = false
     var autoIndent = true
+    var markdownOpenInPreview = false
     var showLineNumbers = true
     var highlightCurrentLine = true
     var invisibles = InvisibleSettings()

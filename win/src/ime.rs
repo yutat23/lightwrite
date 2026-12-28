@@ -42,6 +42,7 @@ pub(crate) enum CompUpdate {
 impl View {
     /// Applies a composition notification: the committed result first, then the composition.
     pub(crate) fn composition(&mut self, result: Option<Vec<u16>>, update: CompUpdate) {
+        if self.extra.read_only { return; }
         if let Some(r) = result {
             self.set_comp(None);
             if !r.is_empty() {

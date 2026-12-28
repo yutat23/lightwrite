@@ -31,12 +31,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands::Command;
 use crate::file::{LoadedDocument, MutexAcquire, COPYDATA_GREP_FOLDER, COPYDATA_OPEN_FILES};
-use crate::grep::{TestFormValues, TestResultRow};
+use crate::grep::{GrepForm, TestResultRow};
 use crate::ime::CompUpdate;
 use crate::text::CELLS_PER_HALF;
 use crate::util::{log, wide};
 use crate::view::View;
 use crate::{app, clipboard, darkmode, file, findbar, frame, grep, prefs, settings, statusbar, titlebar, view};
+
+mod markdown;
 
 struct Checks {
     failed: usize,
@@ -303,9 +305,24 @@ fn edit_checks(view: HWND, c: &mut Checks) {
 }
 
 pub fn start() -> Result<()> {
+    if std::env::var("LIGHTWRITE_SELFTEST").as_deref() == Ok("isolated") {
+        clipboard::isolate_for_test();
+    }
     let hwnd = frame::open(None)?;
     let view = frame::view_of(hwnd).ok_or_else(|| Error::new(E_FAIL, "no view"))?;
     let mut c = Checks { failed: 0, run: 0 };
+
+    // Both scenarios run without using the system clipboard.
+    if std::env::var("LIGHTWRITE_SELFTEST").as_deref() == Ok("markdown") {
+        markdown::run(hwnd, view, &mut c);
+        finish_checks(c, Some(hwnd));
+        return Ok(());
+    }
+    if std::env::var("LIGHTWRITE_SELFTEST").as_deref() == Ok("prefs") {
+        prefs_checks(hwnd, view, &mut c);
+        finish_checks(c, Some(hwnd));
+        return Ok(());
+    }
 
     view::with_view(view, |v| {
         // A new document saves with Windows line endings.
@@ -434,8 +451,13 @@ pub fn start() -> Result<()> {
     manifest_checks(&mut c);
     grep_request_checks(&mut c);
     grep_jump_checks(view, &mut c);
+    workspace_checks(&mut c);
     let final_frame = last_window_copydata_check(hwnd, &mut c);
+    finish_checks(c, final_frame);
+    Ok(())
+}
 
+fn finish_checks(c: Checks, final_frame: Option<HWND>) {
     log(&format!("selftest: {} checks, {} failed", c.run, c.failed));
     app::set_exit_code(if c.failed == 0 { 0 } else { 1 });
     if let Some(f) = final_frame {
@@ -445,7 +467,6 @@ pub fn start() -> Result<()> {
         close(f);
     }
     app::quit_if_no_windows();
-    Ok(())
 }
 
 /// Syntax highlighting, toggle comment through the language, and the display settings (4g).
@@ -461,7 +482,7 @@ fn access_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     let Some(tb) = frame::titlebar_of(frame_hwnd) else { return };
     let _ = unsafe { SetFocus(Some(view)) };
     if let Some(t) = titlebar::access_tree_of(tb) {
-        c.eq("access: menu titles", names(&t, Role::MenuItem), ["ファイル", "編集", "検索", "表示"].map(String::from).to_vec());
+        c.eq("access: menu titles", names(&t, Role::MenuItem), ["ファイル", "編集", "検索", "表示", "ヘルプ"].map(String::from).to_vec());
         c.eq("access: caption buttons", names(&t, Role::Button), ["最小化", "最大化", "閉じる"].map(String::from).to_vec());
         c.check("access: a menu bar", !names(&t, Role::MenuBar).is_empty());
         c.check("access: title bar named after the window", names(&t, Role::TitleBar).first().is_some_and(|n| n.contains("LightWrite")));
@@ -1642,6 +1663,182 @@ fn file_review_fix_checks(_frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn workspace_checks(c: &mut Checks) {
+    use crate::workspace;
+    let dir = settings::app_data_dir().unwrap();
+    let path = dir.join("workspace-test.log");
+    let original = "first\n東京\nlast\n";
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&path, original).unwrap();
+    let hwnd = frame::open(None).unwrap();
+    let view = frame::view_of(hwnd).unwrap();
+    c.check("workspace: load", file::load_view_sync(view, &path, None).is_ok());
+    view::with_view(view, |v| v.set_selections(vec![Selection::new(6, 12)]));
+    frame::command(hwnd, Command::ToggleBookmark);
+    frame::command(hwnd, Command::MarkBlue);
+    view::with_view(view, |v| {
+        c.check("workspace: selection byte count", v.status_bar_info().selection.contains("6 B"));
+        c.check("workspace: bookmark", v.extra.bookmarks.contains(&1));
+        c.check("workspace: marker", v.extra.markers.iter().any(|(term, _)| term == "東京"));
+        c.check("workspace: render marker", v.render().is_ok());
+        v.set_caret(0, false);
+    });
+    frame::command(hwnd, Command::NextBookmark);
+    c.eq("workspace: next bookmark", view::with_view(view, |v| v.head()), Some(6));
+
+    frame::command(hwnd, Command::Split);
+    let reference = frame::reference_of(hwnd);
+    c.check("workspace: split", reference.is_some_and(view::is_read_only));
+    view::with_view(view, |v| {
+        v.set_caret(0, false);
+        v.insert_text("new\n", EditKind::Other);
+        c.check("workspace: bookmark follows edit", v.extra.bookmarks.contains(&2));
+    });
+    if let Some(other) = reference {
+        view::with_view(other, |v| {
+            v.insert_text("not accepted", EditKind::Other);
+            c.eq("workspace: split mirrors text", text(v), format!("new\n{original}"));
+        });
+    }
+    frame::command(hwnd, Command::Split);
+    c.check("workspace: unsplit", frame::reference_of(hwnd).is_none());
+    frame::command(hwnd, Command::Undo);
+    frame::command(hwnd, Command::ReadOnly);
+    c.check("workspace: read only", view::is_read_only(view));
+    view::with_view(view, |v| {
+        v.insert_text("ignored", EditKind::Other);
+        v.composition(Some(units("追加")), CompUpdate::End);
+        c.check("workspace: drop blocked", !v.insert_drop("blocked", 15, 10));
+        c.eq("workspace: read only unchanged", text(v), original.to_owned());
+    });
+
+    let query = "東(.)";
+    let opt = SearchOptions { regex: true, ..Default::default() };
+    findbar::set_shared_state(query, "$1", opt, false);
+    findbar::remember();
+    findbar::set_shared_state("other", "", SearchOptions::default(), false);
+    c.check("workspace: recall history", findbar::choose_history(hwnd, 1500));
+    c.eq("workspace: history query", findbar::shared_query(), query.to_string());
+    c.check("workspace: history replace and flags", findbar::shared_state().replacement == "$1" && findbar::shared_state().options.regex);
+    c.check("workspace: replace disabled", !findbar::replace_all_for_frame(hwnd));
+    findbar::hide_for_frame(hwnd);
+    frame::command(hwnd, Command::ReadOnly);
+    for (cmd, expected) in [
+        (Command::Extract, "京\n"),
+        (Command::FilterNumbered, "2\t東京\n"),
+        (Command::Exclude, "first\nlast\n"),
+    ] {
+        let before = app::open_frames();
+        frame::command(hwnd, cmd);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while before.len() == app::open_frames().len() && Instant::now() < deadline {
+            workspace::finish_processing(hwnd, view);
+            pump_messages_once();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let new: Vec<_> = app::open_frames().into_iter().filter(|f| !before.contains(f)).collect();
+        c.eq("workspace: extraction opens new document", new.len(), 1);
+        for f in new {
+            if let Some(v) = frame::view_of(f) {
+                c.eq("workspace: extracted text", view::with_view(v, |v| text(v)), Some(expected.into()));
+                c.check("workspace: results are unsaved", view::is_dirty(v) && view::path_of(v).is_none());
+            }
+            close(f);
+        }
+    }
+    c.eq("workspace: source preserved", view::with_view(view, |v| text(v)), Some(original.into()));
+    frame::command(hwnd, Command::Follow);
+    c.check("workspace: follow is read-only", view::is_read_only(view));
+    let first = format!("{original}new log line\n");
+    let poll_for = |want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            workspace::poll(hwnd);
+            if view::with_view(view, |v| text(v) == want) == Some(true) { return true; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+    fs::write(&path, &first).unwrap();
+    c.check("workspace: follow changed log", poll_for(&first));
+    c.eq("workspace: caret at end", view::with_view(view, |v| v.head()), Some(first.len()));
+    frame::command(hwnd, Command::PauseFollow);
+    let second = format!("{first}additional log line\n");
+    fs::write(&path, &second).unwrap();
+    c.check("workspace: tail updates during pause", poll_for(&second));
+    c.eq("workspace: caret paused", view::with_view(view, |v| v.head()), Some(first.len()));
+    c.eq("workspace: unread lines", view::with_view(view, |v| v.extra.unread), Some(1));
+    frame::command(hwnd, Command::PauseFollow);
+    c.eq("workspace: follow resumed", view::with_view(view, |v| v.head()), Some(second.len()));
+    fs::write(&path, "replaced log\n").unwrap();
+    c.check("workspace: follow truncated log", poll_for("replaced log\n"));
+    frame::command(hwnd, Command::Follow);
+    c.check("workspace: follow off", !view::is_read_only(view));
+    let _ = wait_view_loaded(view, Duration::from_secs(5));
+    view::with_view(view, |v| v.set_caret(3, false));
+    workspace::remember_closed(hwnd);
+    close(hwnd);
+    c.check("workspace: remembered closed file", workspace::can_reopen());
+    let old = app::open_frames();
+    if let Some(owner) = old.first() {
+        frame::command(*owner, Command::ReopenClosed);
+    }
+    let restored = app::open_frames().into_iter().find(|f| !old.contains(f));
+    c.check("workspace: closed file reopened", restored.is_some());
+    if let Some(f) = restored {
+        if let Some(v) = frame::view_of(f) {
+            c.check("workspace: reopened loaded", wait_view_loaded(v, Duration::from_secs(5)));
+            c.eq("workspace: reopened caret", view::with_view(v, |v| v.head()), Some(3));
+            view::with_view(v, |v| v.insert_text("編集", EditKind::Other));
+            fs::write(&path, "changed externally\n").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while view::with_view(v, |v| v.extra.external) != Some(true) && Instant::now() < deadline {
+                workspace::poll(f);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            c.check("workspace: external changes detected", view::with_view(v, |v| v.extra.external) == Some(true));
+            c.eq("workspace: local edits preserved", view::with_view(v, |v| text(v)), Some("rep編集laced log\n".into()));
+            frame::command(f, Command::Undo);
+            if !view::is_dirty(v) {
+                view::with_view(v, |v| v.set_caret(3, false));
+                frame::command(f, Command::Revert);
+                c.check("workspace: reloaded", wait_view_loaded(v, Duration::from_secs(5)));
+                c.eq("workspace: reload keeps caret", view::with_view(v, |v| v.head()), Some(3));
+                c.eq("workspace: reload takes new data", view::with_view(v, |v| text(v)), Some("changed externally\n".into()));
+            }
+        }
+        close(f);
+    }
+    let session_path = dir.join("session.json");
+    let draft = lightwrite_editor::session::SessionDocument {
+        path: Some(path.clone()),
+        caret: 3,
+        first_row: 0,
+        encoding: TextEncoding::Utf8.display_name().to_owned(),
+        line_ending: LineEnding::Crlf.display_name().to_owned(),
+        bom: true,
+        draft: Some("未保存の作業\n".into()),
+    };
+    lightwrite_editor::session::save(&session_path, &[draft]).unwrap();
+    let before = app::open_frames();
+    frame::command(before[0], Command::RestoreSession);
+    let restored = app::open_frames().into_iter().find(|f| !before.contains(f));
+    c.check("workspace: restored draft", restored.is_some());
+    if let Some(f) = restored {
+        if let Some(v) = frame::view_of(f) {
+            c.check("workspace: draft cannot overwrite original", view::is_dirty(v) && view::path_of(v).is_none());
+            view::with_view(v, |v| {
+                c.eq("workspace: draft text", text(v), "未保存の作業\n".into());
+                c.eq("workspace: draft position", v.head(), 3);
+                c.check("workspace: draft metadata", v.doc.has_bom && v.doc.line_ending == LineEnding::Crlf);
+            });
+        }
+        close(f);
+    }
+    let _ = fs::remove_file(&session_path);
+    let _ = fs::remove_file(&path);
+}
+
 /// Item 8 (part 2): A `WM_COPYDATA` open request accepted right before the last window closes
 /// must NOT be lost — closing the last window defers quit and processes the request instead.
 fn last_window_copydata_check(last_frame: HWND, c: &mut Checks) -> Option<HWND> {
@@ -2434,9 +2631,55 @@ fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         frame::force_close(new_frame);
     }
 
+    // Replace: inspect actual virtual-list text, discard stale previews and apply only checked
+    // files. a.txt remains open in the editor and must be skipped even when checked.
+    let held = work.join("held.txt");
+    let _ = fs::write(&held, "目標語");
+    let mut replace_vals = search_vals.clone();
+    replace_vals.pattern = "(目標)語".to_string();
+    replace_vals.replacement = "$1文字".to_string();
+    replace_vals.regex = true;
+    grep::set_form_values(grep_hwnd, &replace_vals);
+    c.check("grep apply disabled without preview", !grep::apply_enabled(grep_hwnd));
+    c.check("grep preview starts", grep::start_preview(grep_hwnd));
+    c.check("grep preview finishes", wait_grep_done(grep_hwnd, Duration::from_secs(10)));
+    let preview = grep::displayed_rows(grep_hwnd);
+    c.check("grep preview has before", preview.iter().any(|s| s.contains("変更前") && s.contains("目標語")));
+    c.check("grep preview has after", preview.iter().any(|s| s.contains("変更後") && s.contains("目標文字")));
+    c.check("grep preview enables apply", grep::apply_enabled(grep_hwnd));
+    c.check("grep confirmation cancelled", !grep::apply_preview(grep_hwnd, |_, _| false));
+    c.check("grep preview writes nothing", fs::read_to_string(&b_path).as_deref().ok() == Some(b_content));
+    replace_vals.replacement.clear();
+    grep::set_form_values(grep_hwnd, &replace_vals);
+    c.check("grep edit invalidates preview", !grep::apply_enabled(grep_hwnd) && grep::list_item_count(grep_hwnd) == 0);
+    c.check("grep stale apply blocked", !grep::apply_preview(grep_hwnd, |_, _| true));
+    c.check("grep cancel preview starts", grep::start_preview(grep_hwnd));
+    grep::stop_search(grep_hwnd);
+    c.check("grep cancelled preview finishes", wait_grep_done(grep_hwnd, Duration::from_secs(10)));
+    c.check("grep cancelled preview blocks apply", !grep::apply_enabled(grep_hwnd));
+    c.check("grep deletion preview starts", grep::start_preview(grep_hwnd));
+    c.check("grep deletion preview finishes", wait_grep_done(grep_hwnd, Duration::from_secs(10)));
+    let preview = grep::displayed_rows(grep_hwnd);
+    if let Some(row) = preview.iter().position(|s| s.contains("held.txt")) {
+        grep::activate_row(grep_hwnd, row);
+        c.check("grep unchecked file visible", grep::displayed_rows(grep_hwnd)[row].contains('☐'));
+    } else {
+        c.check("grep preview header present", false);
+    }
+    c.check("grep apply starts", grep::apply_preview(grep_hwnd, |q, detail| {
+        q.contains("2 ファイル") && detail.contains("削除") && detail.contains(".lightwrite.bak")
+    }));
+    c.check("grep apply finishes", wait_grep_done(grep_hwnd, Duration::from_secs(10)));
+    c.check("grep open file skipped", fs::read_to_string(&a_path).as_deref().ok() == Some(a_content));
+    c.check("grep unchecked file skipped", fs::read_to_string(&held).as_deref().ok() == Some("目標語"));
+    c.eq("grep applied deletion", fs::read_to_string(&b_path).unwrap_or_default(), b_content.replace("目標語", ""));
+    c.check("grep apply reports open file", grep::displayed_rows(grep_hwnd).iter().any(|s| s.contains("a.txt")));
+    c.check("grep apply cannot repeat", !grep::apply_enabled(grep_hwnd) && !grep::apply_preview(grep_hwnd, |_, _| true));
+
     // 6. Persistence: grep.json saved on search start and restored on reopen.
     c.check("grep.json written", prefs_path.is_file());
-    let custom_vals = TestFormValues {
+    let custom_vals = GrepForm {
+        replacement: String::new(),
         pattern: "目標語".to_string(),
         folder: work.to_string_lossy().into_owned(),
         files: "*.rs".to_string(),
@@ -2483,7 +2726,8 @@ fn grep_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
         for i in 0..80 {
             let _ = fs::write(cancel_dir.join(format!("f_{i:03}.txt")), &payload);
         }
-        let cancel_vals = TestFormValues {
+        let cancel_vals = GrepForm {
+            replacement: String::new(),
             pattern: "delta".to_string(),
             folder: cancel_dir.to_string_lossy().into_owned(),
             files: "*.txt".to_string(),
@@ -2880,6 +3124,61 @@ fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     c.check("prefs monospace font list populated", mono_items.len() >= 2);
     let jp_items = prefs::combo_items(dlg, prefs::ID_JAPANESE_FONT);
     c.check("prefs japanese font list populated", jp_items.len() >= 2);
+    c.eq("font filter defaults to on", prefs::control_checked(dlg, prefs::ID_MONOSPACED_ONLY), Some(true));
+    c.check("turn off font filter", prefs::click_control(dlg, prefs::ID_MONOSPACED_ONLY));
+    let all = prefs::combo_items(dlg, prefs::ID_FONT_NAME);
+    let all_jp = prefs::combo_items(dlg, prefs::ID_JAPANESE_FONT);
+    c.check("both pickers show all families", all.len() > mono_items.len() && all[1..] == all_jp[1..]);
+    c.check("all families include filtered list", mono_items.iter().all(|name| all.contains(name)));
+    let saved = settings::settings_path().and_then(|p| fs::read(p).ok());
+    c.check("font filter saved", saved.and_then(|b| AppSettings::decode_merging(&b)).is_some_and(|s| !s.show_monospaced_fonts_only));
+    let proportional = all.iter().find(|name| name.as_str() == "Arial" && !mono_items.contains(name))
+        .or_else(|| all.iter().skip(1).find(|name| !mono_items.contains(name)));
+    if let Some(name) = proportional {
+        c.check("select proportional family", prefs::select_combo_by_text(dlg, prefs::ID_FONT_NAME, name));
+        c.check("select unfiltered fallback", prefs::select_combo_by_text(dlg, prefs::ID_JAPANESE_FONT, name));
+        view::with_view(view, |v| {
+            c.eq("editor uses chosen font", v.font_family.clone(), name.clone());
+            if name == "Arial" {
+                let original = text(v);
+                let sample = "WWWiii 0123456789";
+                set_text(v, sample);
+                c.check("proportional layout active", v.m().proportional && v.layout.params().proportional);
+                c.check("narrow i and wide W", v.widths.cells('i' as u32) < v.widths.cells('W' as u32));
+                let entry = v.entry(0);
+                let run = crate::render::RowText::new(
+                    sample.as_bytes(), v.layout.params(), &v.widths, lightwrite_core::Mark::new(0, 0), sample.len(),
+                );
+                let actual = entry.layout.total_cells() as f32 * v.m().cell;
+                let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                let measured = unsafe {
+                    app::shared().dw.CreateTextLayout(&run.units, &v.fonts.format, 1000.0, 1000.0)
+                        .and_then(|line| line.GetMetrics(&mut metrics))
+                };
+                log(&format!("Arial advance: {actual:.3} DIPs (DirectWrite {:.3})", metrics.widthIncludingTrailingWhitespace));
+                c.check("natural advances match DirectWrite", measured.is_ok() && (actual - metrics.widthIncludingTrailingWhitespace).abs() < 0.05);
+                c.check("all proportional caret and mouse positions", run.unit_cell.iter().enumerate().all(|(i, &x)| {
+                    v.visual_of(i) == (0, x as f64) && v.offset_at(0, x as f64) == i
+                }));
+                c.eq("proportional status column", v.status_bar_info().position, format!("行 1, 桁 {}", sample.len() + 1));
+                c.check("proportional row renders", v.render().is_ok());
+                set_text(v, "i\tW");
+                c.eq("proportional tab stop", v.visual_of(2), (0, (v.m().cells_per_space * v.tab_width) as f64));
+                set_text(v, &original);
+            }
+        });
+    }
+    c.check("restore font filter", prefs::click_control(dlg, prefs::ID_MONOSPACED_ONLY));
+    if let Some(name) = proportional {
+        c.eq("filter preserves primary font", settings::current().font_name, name.clone());
+        c.eq("filter preserves fallback", settings::current().japanese_font_name, name.clone());
+        c.eq("filtered selection remains visible", prefs::control_text(dlg, prefs::ID_FONT_NAME), Some(format!("{name}（使用中）")));
+    }
+    prefs::select_combo_by_index(dlg, prefs::ID_FONT_NAME, 0);
+    prefs::select_combo_by_index(dlg, prefs::ID_JAPANESE_FONT, 0);
+    view::with_view(view, |v| c.check("fixed grid restored", !v.m().proportional && v.layout.params().ascii_width == CELLS_PER_HALF));
+    c.eq("no extra primary entries", prefs::combo_items(dlg, prefs::ID_FONT_NAME), mono_items);
+    c.eq("no extra fallback entries", prefs::combo_items(dlg, prefs::ID_JAPANESE_FONT), jp_items.clone());
     if jp_items.len() >= 2 {
         let chosen_jp = jp_items[1].clone();
         c.check("prefs select japanese font", prefs::select_combo_by_index(dlg, prefs::ID_JAPANESE_FONT, 1));

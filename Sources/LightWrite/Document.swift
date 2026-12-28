@@ -4,7 +4,14 @@ import UniformTypeIdentifiers
 
 @objc(Document)
 final class Document: NSDocument {
+    // AppKit may load a file off the main thread before it appears in `documents`.
+    private static let openingLock = NSLock()
+    private static var opening: [UUID: URL] = [:]
+    private let openingID = UUID()
+    static var loadingURLs: [URL] { openingLock.withLock { Array(opening.values) } }
+
     let model = TextModel()
+    let annotations = EditorAnnotations()
     var encoding: TextEncoding = SettingsStore.shared.settings.defaultEncoding
     var hasBOM = false
     var lineEnding: LineEnding = SettingsStore.shared.settings.defaultLineEnding
@@ -13,6 +20,8 @@ final class Document: NSDocument {
     var fileSize = 0
     var languageName: String?
     private(set) var savedStateID = 0
+    private(set) var diskStamp: DiskStamp?
+    private var loading = false
 
     var editorController: EditorWindowController? { windowControllers.first as? EditorWindowController }
     var isLarge: Bool { fileSize > SettingsStore.shared.settings.largeFileThresholdMB << 20 }
@@ -27,32 +36,49 @@ final class Document: NSDocument {
 
     override func makeWindowControllers() {
         addWindowController(EditorWindowController(document: self))
+        Self.openingLock.withLock { Self.opening[openingID] = nil }
     }
+
+    deinit { Self.openingLock.withLock { Self.opening[openingID] = nil } }
 
     // MARK: Reading
 
     override func read(from url: URL, ofType typeName: String) throws {
-        try load(url: url, encoding: nil)
+        let opening = editorController == nil
+        if opening { Self.openingLock.withLock { Self.opening[openingID] = url } }
+        do { try load(url: url, encoding: nil) }
+        catch {
+            if opening { Self.openingLock.withLock { Self.opening[openingID] = nil } }
+            throw error
+        }
     }
 
     func load(url: URL, encoding forced: TextEncoding?) throws {
+        let stamp = DiskStamp(url)
         let loaded = try TextLoader.load(url: url, encoding: forced)
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? loaded.table.length
         let firstLine = loaded.table.string(in: 0..<min(loaded.table.length, loaded.table.lineEnd(0), 256))
         let language = LanguageRegistry.detect(filename: url.lastPathComponent, firstLine: firstLine)?.name
         let apply = {
-            self.encoding = loaded.encoding
-            self.hasBOM = loaded.hasBOM
-            self.lineEnding = loaded.lineEnding
-            self.mixedLineEndings = loaded.mixedLineEndings
-            self.invalidSequences = loaded.invalidSequences
-            self.fileSize = size
             self.languageName = language
-            self.model.reset(loaded.table)
-            self.savedStateID = self.model.stateID
+            self.acceptDiskContents(loaded, stamp: stamp)
             self.editorController?.documentDidLoad()
         }
         if editorController == nil || Thread.isMainThread { apply() } else { DispatchQueue.main.sync(execute: apply) }
+    }
+
+    /// A clean reload (or an append in follow mode) is not an undoable user edit.
+    func acceptDiskContents(_ loaded: LoadedText, stamp: DiskStamp?) {
+        loading = true
+        defer { loading = false }
+        encoding = loaded.encoding
+        hasBOM = loaded.hasBOM
+        lineEnding = loaded.lineEnding
+        mixedLineEndings = loaded.mixedLineEndings
+        invalidSequences = loaded.invalidSequences
+        fileSize = stamp?.size ?? loaded.table.length
+        diskStamp = stamp
+        model.reset(loaded.table)
+        savedStateID = model.stateID
     }
 
     func reopen(with enc: TextEncoding) {
@@ -81,10 +107,17 @@ final class Document: NSDocument {
 
     override func save(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType,
                        completionHandler: @escaping (Error?) -> Void) {
+        guard !model.isReadOnly || saveOperation == .saveToOperation else {
+            editorController?.statusBar.flash("読み取り専用です")
+            completionHandler(CocoaError(.userCancelled))
+            return
+        }
         let state = model.stateID
         super.save(to: url, ofType: typeName, for: saveOperation) { error in
             if error == nil && saveOperation != .saveToOperation {
                 self.savedStateID = state
+                self.diskStamp = DiskStamp(url)
+                if let owner = self.editorController { owner.diskWatch.start(owner) }
                 self.mixedLineEndings = false
                 self.updateDirtyState()
                 if self.languageName == nil {
@@ -120,7 +153,13 @@ final class Document: NSDocument {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if model.isReadOnly, item.action == #selector(save(_:)) || item.action == #selector(saveAs(_:)) { return false }
+        return super.validateUserInterfaceItem(item)
+    }
+
     func updateDirtyState() {
+        guard !loading else { return }
         updateChangeCount(model.stateID == savedStateID ? .changeCleared : .changeDone)
     }
 
@@ -130,7 +169,7 @@ final class Document: NSDocument {
     }
 
     func setEncoding(_ enc: TextEncoding) {
-        guard enc != encoding else { return }
+        guard !model.isReadOnly, enc != encoding else { return }
         let bad = unencodableCount(enc)
         if bad > 0 {
             let alert = NSAlert()
@@ -147,7 +186,7 @@ final class Document: NSDocument {
     }
 
     func setLineEnding(_ le: LineEnding) {
-        guard le != lineEnding || mixedLineEndings else { return }
+        guard !model.isReadOnly, le != lineEnding || mixedLineEndings else { return }
         lineEnding = le
         mixedLineEndings = false
         updateChangeCount(.changeDone)
@@ -155,7 +194,7 @@ final class Document: NSDocument {
     }
 
     func setBOM(_ on: Bool) {
-        guard on != hasBOM, encoding.supportsBOM else { return }
+        guard !model.isReadOnly, on != hasBOM, encoding.supportsBOM else { return }
         hasBOM = on
         updateChangeCount(.changeDone)
         editorController?.updateStatus()

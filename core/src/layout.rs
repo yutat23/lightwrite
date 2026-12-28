@@ -10,8 +10,8 @@ use crate::unicode_tables;
 /// Upper bound on tab width in characters to prevent overflow in cell arithmetic.
 pub const MAX_TAB_WIDTH: usize = 4096;
 
-/// Upper bound on half-width character width in layout cells to prevent overflow.
-pub const MAX_ASCII_WIDTH: usize = 1024;
+/// Upper bound on the space advance, including fonts with 16,384 design units per em.
+pub const MAX_ASCII_WIDTH: usize = 16384;
 
 static NEXT_WIDTH_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -165,8 +165,10 @@ pub struct LayoutParams {
     pub tab_width: usize,
     /// Wrap width in cells (clamped to >= 8), or `None` for no wrapping.
     pub wrap_columns: Option<usize>,
-    /// Cells occupied by one half-width (ASCII) character (clamped to `1..=MAX_ASCII_WIDTH`).
+    /// Width of a space. Also the width of every printable ASCII character on a fixed grid.
     pub ascii_width: usize,
+    /// Use measured advances for printable ASCII as well as non-ASCII characters.
+    pub proportional: bool,
 }
 
 impl LayoutParams {
@@ -175,13 +177,19 @@ impl LayoutParams {
             tab_width: tab_width.clamp(1, MAX_TAB_WIDTH),
             wrap_columns: wrap_columns.map(|w| w.max(8)),
             ascii_width: ascii_width.clamp(1, MAX_ASCII_WIDTH),
+            proportional: false,
         }
+    }
+
+    pub fn with_proportional(mut self, proportional: bool) -> Self {
+        self.proportional = proportional;
+        self
     }
 
     /// Returns a normalized copy with `tab_width`, `ascii_width`, and `wrap_columns` clamped.
     #[inline]
     pub fn normalized(self) -> Self {
-        Self::new(self.tab_width, self.wrap_columns, self.ascii_width)
+        Self::new(self.tab_width, self.wrap_columns, self.ascii_width).with_proportional(self.proportional)
     }
 
     #[inline]
@@ -189,6 +197,18 @@ impl LayoutParams {
         let unit = self.ascii_width.clamp(1, MAX_ASCII_WIDTH);
         let tab = self.tab_width.clamp(1, MAX_TAB_WIDTH).saturating_mul(unit);
         (unit, tab)
+    }
+}
+
+/// Keep tab stops, wrap counting, checkpoints and hit testing on exactly the same grid.
+#[inline]
+fn ascii_advance(b: u8, cell: usize, unit: usize, tab: usize, proportional: bool, mut width: impl FnMut(u32) -> usize) -> usize {
+    if b == b'\t' {
+        tab - cell % tab
+    } else if proportional && (b'!'..=b'~').contains(&b) {
+        width(b as u32)
+    } else {
+        unit
     }
 }
 
@@ -270,7 +290,7 @@ impl LineLayout {
                 let fast_step = 8usize.saturating_mul(unit);
                 while i < n {
                     // Fast path without wrapping: 8 non-tab ASCII bytes are 8 * unit cells.
-                    if i + 8 <= n && i + 8 < next_checkpoint {
+                    if !params.proportional && i + 8 <= n && i + 8 < next_checkpoint {
                         let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
                         if (word & HIGHS) == 0 && zero_bytes(word ^ tabs) == 0 {
                             cell = cell.saturating_add(fast_step);
@@ -280,7 +300,7 @@ impl LineLayout {
                     }
                     let b = bytes[i];
                     let (len, w) = if b < 0x80 {
-                        let w = if b == b'\t' { tab - (cell % tab) } else { unit };
+                        let w = ascii_advance(b, cell, unit, tab, params.proportional, &mut width);
                         (1, w)
                     } else {
                         let (v, len) = decode_utf8(bytes, i);
@@ -309,7 +329,7 @@ impl LineLayout {
                 while i < n {
                     let b = bytes[i];
                     let (v, len, w) = if b < 0x80 {
-                        let w = if b == b'\t' { tab - (cell % tab) } else { unit };
+                        let w = ascii_advance(b, cell, unit, tab, params.proportional, &mut width);
                         (b as u32, 1, w)
                     } else {
                         let (v, len) = decode_utf8(bytes, i);
@@ -390,7 +410,7 @@ impl LineLayout {
         while i < n {
             let b = bytes[i];
             let (v, len, w) = if b < 0x80 {
-                let w = if b == b'\t' { tab - (cell % tab) } else { unit };
+                let w = ascii_advance(b, cell, unit, tab, params.proportional, &mut width);
                 (b as u32, 1, w)
             } else {
                 let (v, len) = decode_utf8(bytes, i);
@@ -632,6 +652,7 @@ pub struct CellWalker<'a, F> {
     bytes: &'a [u8],
     tab: usize,
     unit: usize,
+    proportional: bool,
     width: F,
 }
 
@@ -646,12 +667,13 @@ where
             bytes,
             tab,
             unit,
+            proportional: false,
             width,
         }
     }
 
     pub fn with_params(bytes: &'a [u8], params: LayoutParams, width: F) -> Self {
-        Self::new(bytes, params.tab_width, params.ascii_width, width)
+        Self { proportional: params.proportional, ..Self::new(bytes, params.tab_width, params.ascii_width, width) }
     }
 
     /// Scalar, UTF-8 byte length, and cell width at byte `i` when starting at `cell`.
@@ -659,11 +681,7 @@ where
     pub fn step(&self, i: usize, cell: usize) -> CellStep {
         let b = self.bytes[i];
         if b < 0x80 {
-            let width = if b == b'\t' {
-                self.tab - (cell % self.tab)
-            } else {
-                self.unit
-            };
+            let width = ascii_advance(b, cell, self.unit, self.tab, self.proportional, &self.width);
             return CellStep {
                 scalar: b as u32,
                 len: 1,
@@ -745,9 +763,42 @@ pub const CELLS_PER_HALF: usize = 6;
 // Matches Swift's `adv.width > halfWidth * 1.4` threshold in cell units (6 * 1.4 = 8.4 -> > 8).
 const FULL_WIDTH_SNAP_THRESHOLD: usize = (CELLS_PER_HALF * 7) / 5;
 
+/// The fixed grid needs a single byte per scalar. Proportional advances
+/// use finer units, so allocate their wider entries only for pages in use.
+#[derive(Debug, Clone)]
+enum WidthStorage {
+    Grid(Box<[u8]>),
+    Proportional {
+        space: usize,
+        pages: Vec<Option<Box<[u32; 256]>>>,
+    },
+}
+
+impl WidthStorage {
+    #[inline]
+    fn get(&self, idx: usize) -> usize {
+        match self {
+            Self::Grid(table) => table[idx] as usize,
+            Self::Proportional { pages, .. } => {
+                pages[idx >> 8].as_ref().map_or(0, |page| page[idx & 255] as usize)
+            }
+        }
+    }
+
+    fn insert(&mut self, idx: usize, encoded: usize) {
+        match self {
+            Self::Grid(table) => table[idx] = encoded as u8,
+            Self::Proportional { pages, .. } => {
+                let page = pages[idx >> 8].get_or_insert_with(|| Box::new([0; 256]));
+                page[idx & 255] = encoded as u32;
+            }
+        }
+    }
+}
+
 /// Per-scalar cell-width cache table with batch UI measurement support.
 ///
-/// Built-in core rules (ASCII `< 0x7F` and C1 `< 0xA0` = 1 half-width, zero-width = 0,
+/// On the fixed grid, built-in core rules (ASCII `< 0x7F` and C1 `< 0xA0` = 1 half-width, zero-width = 0,
 /// surrogates = 1 half-width, and when `full_width_grid` is true, `CharWidth::is_wide` = 2
 /// half-widths) are pre-populated. All other scalars are collected via [`Self::collect_missing`]
 /// or [`MissingScalarCollector`] so the UI can measure them in a batch and register results via
@@ -758,7 +809,7 @@ pub struct CellWidthTable {
     // Monotonically increasing revision across all instances and mutations.
     revision: u64,
     // 0 = unmeasured, otherwise stored as (cells + 1).
-    table: Box<[u8]>,
+    table: WidthStorage,
     // One bit per scalar: `cells` returned an estimate for it while it was unmeasured. Registering
     // a scalar changes the revision only if layouts may already hold a different width for it.
     estimated: Box<[AtomicU64]>,
@@ -785,8 +836,30 @@ impl CellWidthTable {
         Self {
             full_width_grid,
             revision: next_width_revision(),
-            table,
+            table: WidthStorage::Grid(table),
             estimated: (0..Self::TABLE_SIZE.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// The UI supplies advances in font units. A space fixes the tab interval,
+    /// but all other printable scalars (including ASCII) are measured individually.
+    pub fn proportional(space: usize) -> Self {
+        Self {
+            full_width_grid: false,
+            revision: next_width_revision(),
+            table: WidthStorage::Proportional {
+                space: space.clamp(1, MAX_ASCII_WIDTH),
+                pages: vec![None; Self::TABLE_SIZE / 256],
+            },
+            estimated: (0..Self::TABLE_SIZE.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn space(&self) -> usize {
+        match self.table {
+            WidthStorage::Grid(_) => CELLS_PER_HALF,
+            WidthStorage::Proportional { space, .. } => space,
         }
     }
 
@@ -802,12 +875,8 @@ impl CellWidthTable {
 
     /// The width `cells` gives an unmeasured scalar.
     #[inline]
-    fn estimate(v: u32) -> usize {
-        if CharWidth::is_wide(v) {
-            CELLS_PER_HALF * 2
-        } else {
-            CELLS_PER_HALF
-        }
+    fn estimate(&self, v: u32) -> usize {
+        self.space() * if CharWidth::is_wide(v) { 2 } else { 1 }
     }
 
     fn fill_core_rules(table: &mut [u8], full_width_grid: bool) {
@@ -851,8 +920,13 @@ impl CellWidthTable {
 
     /// Clears all UI-measured entries while preserving built-in core rules.
     pub fn clear_measured(&mut self) {
-        self.table.fill(0);
-        Self::fill_core_rules(&mut self.table, self.full_width_grid);
+        match &mut self.table {
+            WidthStorage::Grid(table) => {
+                table.fill(0);
+                Self::fill_core_rules(table, self.full_width_grid);
+            }
+            WidthStorage::Proportional { pages, .. } => pages.fill(None),
+        }
         for w in self.estimated.iter_mut() {
             *w.get_mut() = 0;
         }
@@ -861,58 +935,60 @@ impl CellWidthTable {
 
     #[inline]
     fn is_core_rule(&self, v: u32) -> bool {
-        v < 0xA0
+        v <= 0x20
+            || (0x7f..0xa0).contains(&v)
+            || (v < 0x7f && matches!(self.table, WidthStorage::Grid(_)))
             || (0xD800..=0xDFFF).contains(&v)
             || CharWidth::is_zero_width(v)
             || (self.full_width_grid && CharWidth::is_wide(v))
     }
 
-    /// Returns `true` if `v` has a known width (either via core rules or UI registration).
+    /// Returns true if the width is already determined.
     #[inline]
     pub fn is_known(&self, v: u32) -> bool {
-        if v < 0x7F || v as usize >= Self::TABLE_SIZE {
-            return true;
-        }
-        self.table[v as usize] != 0
+        self.known_cells(v).is_some()
     }
 
-    /// Returns the known cell width for `v`, or `None` if `v` still needs UI measurement.
+    /// Returns the known cell width for a scalar, or None if UI measurement is needed.
     #[inline]
     pub fn known_cells(&self, v: u32) -> Option<usize> {
-        if v < 0x7F || v as usize >= Self::TABLE_SIZE {
-            return Some(CELLS_PER_HALF);
-        }
-        let cached = self.table[v as usize];
-        if cached != 0 {
-            Some((cached - 1) as usize)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the cell width of `v`, falling back to Unicode wide/narrow estimate if unmeasured.
-    #[inline]
-    pub fn cells(&self, v: u32) -> usize {
-        if v < 0x7F {
-            return CELLS_PER_HALF;
-        }
         let idx = v as usize;
         if idx >= Self::TABLE_SIZE {
-            return CELLS_PER_HALF;
+            return Some(self.space());
         }
-        let cached = self.table[idx];
-        if cached != 0 {
-            return (cached - 1) as usize;
+        let encoded = self.table.get(idx);
+        if encoded != 0 {
+            return Some(encoded - 1);
         }
-        self.mark_estimated(idx);
-        Self::estimate(v)
+        if let WidthStorage::Proportional { space, .. } = self.table {
+            if CharWidth::is_zero_width(v) {
+                return Some(0);
+            }
+            if v <= 0x20 || (0x7f..0xa0).contains(&v) || (0xD800..=0xDFFF).contains(&v) {
+                return Some(space);
+            }
+        }
+        None
+    }
+
+    /// Returns the cell width of a scalar, falling back to a wide/narrow estimate.
+    #[inline]
+    pub fn cells(&self, v: u32) -> usize {
+        if let Some(width) = self.known_cells(v) {
+            return width;
+        }
+        self.mark_estimated(v as usize);
+        self.estimate(v)
     }
 
     /// Converts a UI-measured font advance into cells according to `full_width_grid`.
     #[inline]
     pub fn cells_for_advance(&self, advance: f64, half_width: f64) -> usize {
         if !advance.is_finite() || !half_width.is_finite() || half_width <= 0.0 {
-            return CELLS_PER_HALF;
+            return self.space();
+        }
+        if let WidthStorage::Proportional { space, .. } = self.table {
+            return self.normalize_cells((advance / half_width * space as f64).round() as usize);
         }
         if self.full_width_grid {
             if advance > half_width * 1.4 {
@@ -929,11 +1005,14 @@ impl CellWidthTable {
         }
     }
 
-    /// Normalizes a measured cell count to match `EditorLayout`'s width rules:
+    /// Proportional widths keep their measured advance. On a fixed grid:
     /// - `full_width_grid = true`: snaps to `CELLS_PER_HALF` (6) or `CELLS_PER_HALF * 2` (12).
     /// - `full_width_grid = false`: clamps to `CELLS_PER_HALF / 2 ..= CELLS_PER_HALF * 2` (3..=12).
     #[inline]
     pub fn normalize_cells(&self, cells: usize) -> usize {
+        if matches!(self.table, WidthStorage::Proportional { .. }) {
+            return cells.clamp(1, u32::MAX as usize - 1);
+        }
         if self.full_width_grid {
             if cells > FULL_WIDTH_SNAP_THRESHOLD {
                 CELLS_PER_HALF * 2
@@ -953,22 +1032,21 @@ impl CellWidthTable {
             return false;
         }
         let cells = self.normalize_cells(cells);
-        let encoded = cells as u8 + 1;
-        let old = self.table[idx];
+        let encoded = cells + 1;
+        let old = self.table.get(idx);
         if old == encoded {
             return false;
         }
-        self.table[idx] = encoded;
+        self.table.insert(idx, encoded);
         if old != 0 {
             return true;
         }
-        self.was_estimated(idx) && cells != Self::estimate(v)
+        self.was_estimated(idx) && cells != self.estimate(v)
     }
 
     /// Registers the measured cell width for a single scalar, normalized via [`Self::normalize_cells`].
     ///
-    /// Core-determined scalars (`< 0xA0`, surrogates, zero-width, and `is_wide` under
-    /// `full_width_grid`) are not overwritten.
+    /// Core rules for controls, spaces, combining marks and fixed grid widths take precedence.
     #[inline]
     pub fn register(&mut self, v: u32, cells: usize) {
         if self.register_raw(v, cells) {
@@ -1012,21 +1090,20 @@ impl CellWidthTable {
         let mut last_miss = u32::MAX;
 
         while i < n {
-            if i + 8 <= n {
+            if matches!(self.table, WidthStorage::Grid(_)) && i + 8 <= n {
                 let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
                 if (word & HIGHS) == 0 {
                     i += 8;
                     continue;
                 }
             }
-            if bytes[i] < 0x80 {
+            if matches!(self.table, WidthStorage::Grid(_)) && bytes[i] < 0x80 {
                 i += 1;
                 continue;
             }
             let (v, len) = decode_utf8(bytes, i);
             i += len;
-            let idx = v as usize;
-            if idx < Self::TABLE_SIZE && self.table[idx] == 0 && v != last_miss {
+            if v != last_miss && !self.is_known(v) {
                 last_miss = v;
                 if seen.insert(v) {
                     out.push(v);
@@ -1058,21 +1135,20 @@ impl CellWidthTable {
         let mut last_miss = u32::MAX;
 
         while i < n {
-            if i + 8 <= n {
+            if matches!(self.table, WidthStorage::Grid(_)) && i + 8 <= n {
                 let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
                 if (word & HIGHS) == 0 {
                     i += 8;
                     continue;
                 }
             }
-            if bytes[i] < 0x80 {
+            if matches!(self.table, WidthStorage::Grid(_)) && bytes[i] < 0x80 {
                 i += 1;
                 continue;
             }
             let (v, len) = decode_utf8(bytes, i);
             i += len;
-            let idx = v as usize;
-            if idx < Self::TABLE_SIZE && self.table[idx] == 0 && v != last_miss {
+            if v != last_miss && !self.is_known(v) {
                 last_miss = v;
                 let set = seen.get_or_insert_with(|| out.iter().copied().collect());
                 if set.insert(v) {

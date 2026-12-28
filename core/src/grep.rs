@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[path = "grep_replace.rs"]
+mod replace;
+pub use replace::{GrepChange, GrepReplaceFile, GrepReplacePlan};
+
 use crate::encoding::Decoder;
 use crate::load::{EncodingDetector, TextEncoding};
 use crate::search::{CancelToken, Matcher, Regex, RegexError, SearchOptions};
@@ -81,7 +85,7 @@ pub struct GrepHit {
 /// How much of a match [`GrepHit::match_text`] keeps.
 pub const MAX_MATCH_TEXT: usize = 1024;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GrepSummary {
     pub files_searched: usize,
     pub files_matched: usize,

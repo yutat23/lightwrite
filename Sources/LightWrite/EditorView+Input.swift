@@ -20,6 +20,7 @@ extension EditorView: NSTextInputClient {
     // MARK: NSTextInputClient
 
     func insertText(_ string: Any, replacementRange: NSRange) {
+        guard !model.isReadOnly else { NSSound.beep(); return }
         let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
         if marked != nil {
             // A committed composition is its own undo step.
@@ -38,6 +39,7 @@ extension EditorView: NSTextInputClient {
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard !model.isReadOnly else { inputContext?.discardMarkedText(); return }
         let attr = string as? NSAttributedString
         let text = attr?.string ?? (string as? String) ?? ""
         if marked == nil {
@@ -431,6 +433,15 @@ extension EditorView: NSTextInputClient {
     }
 
     override func insertNewline(_ sender: Any?) {
+        if languageName == "Markdown", rect == nil {
+            if marked != nil { unmarkText(); return }
+            guard !model.isReadOnly else { NSSound.beep(); return }
+            do {
+                try model.applyMarkdown(settings.autoIndent ? "enterIndent" : "enter")
+                afterEdit()
+                return
+            } catch { /* Fall back to an ordinary newline for overlapping list edits. */ }
+        }
         if rect != nil { rect = nil }
         let edits = model.selections.map { s -> TextEdit in
             var indent = ""

@@ -10,6 +10,12 @@
 - Electron / WebView / クロスプラットフォーム GUI ツールキット(egui, iced 等)は使わない(IME 品質・軽さの要件)。
 - 対象: Windows 10/11(x64 と ARM64)。開発確認は Parallels 上の Windows 11 ARM64。描画品質(ClearType・高リフレッシュレート)は最終的に x64 実機の GPU でも確認する。
 
+## v0.3.0 の Markdown
+
+原文には既存の Win32 ビューを使い、Markdown を選んだフレームだけに切り替えボタンを追加した。プレビューを開くときにシステムの Rich Edit を読み込む。Rust コアの表示用データから、プレーンテキスト部分をエスケープした RTF を 1 ページずつ生成する。リンク先を RTF に埋め込まず、明示的な操作時に読み手の位置と照合する。
+
+通常の参照ペインは Markdown の分割中に隠し、原文編集に戻ったときに復帰させる。[使い方](MARKDOWN.md)と[版間の比較](MARKDOWN-PERFORMANCE.md)を参照。
+
 ## 段階
 
 | 段階 | 内容 | 完了条件 |
@@ -919,7 +925,7 @@ IME(IMM32)の処理を `win/src/ime.rs` にまとめた。
 - マニフェスト(`win/res/lightwrite.manifest`、`build.rs` がリンカーに渡す): コモンコントロール 6、モニターごとの DPI(V2)、
   長いパス、`asInvoker`。アイコンは Mac の `AppIcon.icns` から作った `win/res/lightwrite.ico`(`scripts/make-windows-icon.sh`)を、
   `build.rs` が .res に組んでリンクする(リソースコンパイラーは使わない)。ウィンドウとエクスプローラーに出る。
-- 配布: `scripts/package-windows.ps1` が `build\LightWrite-1.0-windows-arm64.zip` と `-x64.zip` を作る(実行ファイルと README.txt)。
+- 配布: `scripts/package-windows.ps1` が `build\LightWrite-<version>-windows-arm64.zip` と `-x64.zip` を作る(実行ファイルと README.txt)。
   C ランタイムは静的にリンクする(Visual C++ 再頒布可能パッケージが要らない。依存はシステムの DLL だけ)。
   VM の Rust は MSI 版(rustup なし)なので、`C:\lw\rust-1.93` に複製して x64 の rust-std(1.93.0、公式配布物、SHA-256 を確認)を足し、
   その `bin` を PATH の先頭にして両方を作る(2026-12-05)。x64 版も ARM64 の VM のエミュレーションで自動テストが全部通る。

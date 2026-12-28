@@ -48,7 +48,7 @@ use crate::mouse::{self, MouseState};
 use crate::ime::{self, complete_composition, has_comp, update_ime_windows, Comp};
 use crate::render::{DrawCtx, RowText};
 use crate::settings::{self, ThemeColors};
-use crate::text::{self, Fonts, Metrics, CELLS_PER_HALF};
+use crate::text::{self, Fonts, Metrics};
 use crate::util::{log, rect, set_state, take_state, with_state};
 
 const CLASS: PCWSTR = w!("LightWriteView");
@@ -93,6 +93,7 @@ pub struct View {
     /// The file at `path` when it was last read or written (`file::changed_on_disk`).
     pub(crate) disk_stamp: Option<crate::file::DiskStamp>,
     pub doc: DocumentState,
+    pub(crate) extra: crate::workspace::ViewState,
     pub(crate) tab_width: usize,
     pub(crate) soft_tabs: bool,
     pub(crate) colors: ThemeColors,
@@ -220,7 +221,10 @@ pub fn title_info(view: HWND) -> Option<(String, bool)> {
     with_state(view, |v: &mut View| {
         let display_path = v.path.as_ref().or(v.pending_load_path.as_ref());
         let name = display_path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        (name.unwrap_or_else(|| "名称未設定".into()), v.is_dirty())
+        let mut title = name.unwrap_or_else(|| "名称未設定".into());
+        title.push_str(v.extra.title_suffix());
+        if v.extra.paused { title.push_str(&format!(" 一時停止中（+{} 行）", v.extra.unread)); }
+        (title, v.is_dirty())
     })
 }
 
@@ -256,6 +260,10 @@ pub fn open_paths(view: HWND) -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
+pub fn is_read_only(view: HWND) -> bool {
+    with_state(view, |v: &mut View| v.extra.read_only) == Some(true)
+}
+
 pub fn is_loading(view: HWND) -> bool {
     with_state(view, |v: &mut View| v.loading) == Some(true)
 }
@@ -266,6 +274,7 @@ pub fn is_reusable_empty(view: HWND) -> bool {
         v.path.is_none()
             && v.pending_load_path.is_none()
             && !v.loading
+            && !v.extra.read_only
             && v.model.table().is_empty()
             && !v.is_dirty()
     }) == Some(true)
@@ -275,6 +284,9 @@ pub fn begin_load(view: HWND, path: PathBuf) -> Option<(u64, u64, u64, Arc<Atomi
     let ids = with_state(view, |v: &mut View| {
         v.load_req_id = v.load_req_id.wrapping_add(1);
         v.loading = true;
+        // Reloading a changed file should keep the reader's place. The request ID
+        // prevents a superseded reload from moving a later document's cursor.
+        v.extra.restore = (v.path.as_ref() == Some(&path)).then(|| (v.load_req_id, v.head(), v.scroll_row));
         v.pending_load_path = Some(path);
         v.load_base_state_id = v.model.state_id();
         v.title_changed = true;
@@ -316,14 +328,23 @@ pub fn cancel_load(view: HWND) {
 
 /// Applies a completed load to the view and returns any load warning message to flash.
 pub fn apply_loaded_doc(view: HWND, path: PathBuf, loaded: LoadedDocument) -> Option<String> {
+    let opening_markdown = loaded.language_name.as_deref() == Some("Markdown")
+        && with_state(view, |v: &mut View| v.path.as_ref() != Some(&path)) == Some(true);
     let warning = with_state(view, |v: &mut View| v.apply_loaded(path, loaded)).flatten();
     finish(view);
+    if opening_markdown {
+        if let Ok(parent) = unsafe { GetParent(view) } {
+            if frame::view_of(parent) == Some(view) {
+                crate::markdown::opened(parent);
+            }
+        }
+    }
     warning
 }
 
 pub fn save_target(view: HWND) -> Option<(Option<PathBuf>, SaveOptions)> {
     with_state(view, |v: &mut View| {
-        if v.loading {
+        if v.loading || v.extra.read_only {
             None
         } else {
             Some((v.path.clone(), v.doc.save_options()))
@@ -334,7 +355,7 @@ pub fn save_target(view: HWND) -> Option<(Option<PathBuf>, SaveOptions)> {
 
 pub fn snapshot_for_save(view: HWND) -> Option<(PieceTable, u64)> {
     with_state(view, |v: &mut View| {
-        if v.loading {
+        if v.loading || v.extra.read_only {
             None
         } else {
             Some((v.model.table().clone(), v.model.state_id()))
@@ -360,6 +381,7 @@ pub fn mark_saved(
     detected_lang: Option<String>,
 ) {
     with_state(view, |v: &mut View| {
+        v.extra.external = false;
         v.path = Some(path);
         v.doc.apply_saved(encoding, has_bom, line_ending, state_id);
         if v.doc.language_name.is_none() && detected_lang.is_some() {
@@ -408,6 +430,10 @@ pub fn follow_composition(view: HWND) {
 }
 
 pub fn command(view: HWND, cmd: Command) {
+    if matches!(cmd, Command::Cut | Command::Paste) && is_read_only(view) {
+        beep();
+        return;
+    }
     // An edit must not move the text under a composition: commit it first (with the state released).
     if has_comp(view) {
         complete_composition(view);
@@ -465,7 +491,7 @@ pub fn with_view<R>(view: HWND, f: impl FnOnce(&mut View) -> R) -> Option<R> {
 /// Work that sends messages (title, status bar, the overlay scroll bars' timer), done with the
 /// state released.
 fn finish(hwnd: HWND) {
-    let Some((title, status, bars, text_changed, access)) = with_state(hwnd, |v: &mut View| {
+    let Some((title, status, bars, text_changed, access, markdown)) = with_state(hwnd, |v: &mut View| {
         // The scroll bars moved or changed: so did what screen readers see of them.
         let access = (v.scrollbars_changed && v.access.is_active()).then(|| {
             let tree = v.access_tree();
@@ -477,6 +503,7 @@ fn finish(hwnd: HWND) {
             v.scrollbars_changed && v.note_scroll_position(),
             v.text_changed,
             access.flatten(),
+            v.doc.language_name.as_deref() == Some("Markdown"),
         );
         v.title_changed = false;
         v.status_changed = false;
@@ -492,8 +519,11 @@ fn finish(hwnd: HWND) {
             // The overlay bars show for a while after scrolling.
             SetTimer(Some(hwnd), scrollbar::TIMER_SCROLLBARS, scrollbar::TICK_MS, None);
         }
-        if title || status || text_changed {
+        if title || status || text_changed || (markdown && bars) {
             if let Ok(parent) = GetParent(hwnd) {
+                if frame::view_of(parent) == Some(hwnd) && (markdown || crate::markdown::mode(parent).is_some()) {
+                    crate::markdown::sync(parent, markdown, text_changed, status, bars);
+                }
                 if title {
                     frame::update_title(parent);
                 }
@@ -539,7 +569,7 @@ impl View {
             s.line_spacing as f32,
         )?;
         let widths = make_widths(&sh.dw, &fonts, s.full_width_grid);
-        let params = LayoutParams::new(tab_width, None, CELLS_PER_HALF);
+        let params = fonts.m.params(tab_width, None);
         let layout = EditorLayout::new(params, model.table(), &widths);
         let wrap = doc.initial_wrap_enabled(&s);
         let mut view = View {
@@ -555,6 +585,7 @@ impl View {
             path: None,
             disk_stamp: None,
             doc,
+            extra: Default::default(),
             tab_width,
             soft_tabs,
             colors: settings::active_colors(),
@@ -617,17 +648,22 @@ impl View {
         let rel = head.min(table_len) - self.model.table().line_start(caret_line);
         let e = self.entry(caret_line);
         let (caret_cell, _) = self.layout.cell_and_row(&e, rel, &self.widths);
-        format_status_bar_with_caret(
+        let mut info = format_status_bar_with_caret(
             self.model.table(),
             self.model.selections(),
             caret_line,
             caret_cell,
-            CELLS_PER_HALF,
+            self.layout.params(),
             self.rect,
             &self.doc,
             self.tab_width,
             self.soft_tabs,
-        )
+        );
+        let bytes: usize = self.model.selections().iter().map(|s| s.range().len()).sum();
+        if bytes != 0 {
+            info.selection.push_str(&format!(" · {bytes} B (UTF-8)"));
+        }
+        info
     }
 
     /// Replaces the document contents and metadata after a load completes, returning any warning.
@@ -642,6 +678,12 @@ impl View {
         self.find_matches.clear();
         self.find_generation = None;
         self.current_find_match = None;
+        let same_file = self.path.as_ref() == Some(&path);
+        self.extra.external = false;
+        if !same_file {
+            self.extra.bookmarks.clear();
+            self.extra.markers.clear();
+        }
         self.model.reset(loaded.table);
         let state_id = self.model.state_id();
         self.doc.apply_loaded_metadata(
@@ -669,6 +711,7 @@ impl View {
         self.status_changed = true;
         self.scrollbars_changed = true;
         self.text_changed = true;
+        crate::workspace::loaded(self);
         self.invalidate();
         self.doc.load_warning_message(s.large_file_threshold_mb)
     }
@@ -698,7 +741,7 @@ impl View {
         }
         let digits = self.model.table().line_count().to_string().len().max(3) as f32;
         let m = self.m();
-        (digits * m.half + m.half * 2.2).ceil()
+        ((digits + 2.2) * m.digit_width).ceil()
     }
 
     /// x of cell 0 of an unwrapped line, in DIPs (far left of the window when scrolled).
@@ -715,8 +758,9 @@ impl View {
     }
 
     pub(crate) fn params(&self) -> LayoutParams {
-        let wrap = self.wrap.then(|| ((self.text_width() / self.m().cell).floor() as usize).max(CELLS_PER_HALF * 8));
-        LayoutParams::new(self.tab_width, wrap, CELLS_PER_HALF)
+        let m = self.m();
+        let wrap = self.wrap.then(|| ((self.text_width() / m.cell).floor() as usize).max(m.cells_per_space * 8));
+        m.params(self.tab_width, wrap)
     }
 
     pub(crate) fn total_rows(&self) -> usize {
@@ -725,10 +769,13 @@ impl View {
 
     /// Lays out again after a change of parameters (window width while wrapping, fonts).
     pub(crate) fn reconfigure(&mut self, widths_changed: bool) {
-        let params = self.params();
         // Keep the text at the top in view: its row changes when lines rewrap.
         let top = self.offset_at(self.scroll_row, 0.0);
-        self.layout.configure(params, widths_changed, self.model.table(), &self.widths);
+        self.reconfigure_at(top, widths_changed);
+    }
+
+    fn reconfigure_at(&mut self, top: usize, widths_changed: bool) {
+        self.layout.configure(self.params(), widths_changed, self.model.table(), &self.widths);
         self.scroll_row = self.visual_of(top).0.min(self.max_top_row());
         self.schedule_measure();
         self.scrollbars_changed = true;
@@ -889,6 +936,7 @@ impl View {
         // A drag in progress holds offsets of the old text.
         self.mouse.cancel();
         if let Some(change) = change {
+            self.extra.adjust_bookmarks(change);
             if let Some(h) = self.highlighter.as_mut() {
                 h.apply(&change);
             }
@@ -905,6 +953,7 @@ impl View {
 
     /// Replaces every selection with `text`.
     pub fn insert_text(&mut self, text: &str, kind: EditKind) {
+        if self.extra.read_only { return; }
         self.rect = None;
         // In selection order: the carets come back in the same order (the last stays the primary).
         let edits: Vec<TextEdit> = self.model.selections().iter().map(|s| TextEdit::new(s.range(), text)).collect();
@@ -920,6 +969,10 @@ impl View {
     }
 
     pub fn command(&mut self, cmd: Command) {
+        if self.extra.read_only && matches!(cmd, Command::Undo | Command::Redo) {
+            beep();
+            return;
+        }
         match cmd {
             Command::Undo => {
                 self.rect = None;
@@ -998,12 +1051,19 @@ impl View {
         ) else {
             return;
         };
+        let top = self.offset_at(self.scroll_row, 0.0);
+        if fonts.m.proportional || self.m().proportional {
+            // Column coordinates change units. Keep the underlying text selections.
+            self.rect = None;
+            self.goal_x = None;
+            self.status_changed = true;
+        }
         self.font_size = size;
         self.font_family = settings::font_family(&s).to_string();
         self.line_spacing = s.line_spacing as f32;
         self.widths = make_widths(&sh.dw, &fonts, grid);
         self.fonts = fonts;
-        self.reconfigure(true);
+        self.reconfigure_at(top, true);
         self.scroll_to_caret();
     }
 
@@ -1186,8 +1246,8 @@ impl View {
             self.model.selections().iter().filter(|s| !s.is_empty()).map(|s| s.range()).collect();
         // Cells visible horizontally (with a margin for wide characters).
         let cellw = m.cell as f64;
-        let first_cell = ((self.scroll_x / cellw).floor() as usize).saturating_sub(CELLS_PER_HALF * 2);
-        let last_cell = ((self.scroll_x + w as f64) / cellw).ceil() as usize + CELLS_PER_HALF * 2;
+        let first_cell = ((self.scroll_x / cellw).floor() as usize).saturating_sub(m.cells_per_space * 2);
+        let last_cell = ((self.scroll_x + w as f64) / cellw).ceil() as usize + m.cells_per_space * 2;
         let max_cells = self.layout.max_cells();
         // A wider window may leave less to scroll.
         if self.scroll_x > self.max_scroll_x() {
@@ -1299,6 +1359,28 @@ impl View {
                     t.misc.SetColor(&colors.current_line);
                     rt.FillRectangle(&rect(gutter, r.y, w, r.y + lh), &t.misc);
                 }
+                // Marker searches only touch visible bytes, with enough context for a
+                // literal that overlaps the edge of a wrapped or horizontally scrolled row.
+                for (needle, tint) in &self.extra.markers {
+                    let bytes = &r.entry.bytes;
+                    let mut lo = from.byte.saturating_sub(needle.len() - 1);
+                    let mut hi = (to.byte + needle.len() - 1).min(bytes.len());
+                    while lo < from.byte && (bytes[lo] & 0xc0) == 0x80 { lo += 1; }
+                    while hi > to.byte && hi < bytes.len() && (bytes[hi] & 0xc0) == 0x80 { hi -= 1; }
+                    let Ok(text) = std::str::from_utf8(&bytes[lo..hi]) else { continue };
+                    let mut cursor = from;
+                    let mut col = crate::util::color(*tint);
+                    col.a = 0.40;
+                    t.misc.SetColor(&col);
+                    for (at, _) in text.match_indices(needle) {
+                        let a = (lo + at).max(from.byte);
+                        let b = (lo + at + needle.len()).min(to.byte);
+                        if a >= b { continue; }
+                        let left = Mark { byte: a, cell: walker.cell_at_byte(a, cursor) };
+                        cursor = Mark { byte: b, cell: walker.cell_at_byte(b, left) };
+                        rt.FillRectangle(&rect(xs(left.cell), r.y + 1., xs(cursor.cell), r.y + lh - 1.), &t.misc);
+                    }
+                }
                 // A rectangle is painted by its cells, also past the ends of short lines (Mac `drawRect`).
                 if let Some(rc) = self.rect.filter(|rc| rc.lines().contains(&r.line)) {
                     let (c0, c1) = rc.cells();
@@ -1399,6 +1481,7 @@ impl View {
                         unit_cell: &run.unit_cell,
                         origin_x: xs(run.start_cell),
                         cell: m.cell,
+                        proportional: m.proportional,
                         pixels_per_dip: self.dpi / 96.0,
                     };
                     let _ = layout.Draw(Some(&ctx as *const DrawCtx as *const c_void), &sh.renderer, ctx.origin_x, r.y);
@@ -1425,7 +1508,7 @@ impl View {
                 }
             }
             if let Some(col) = disp.page_guide {
-                let x = ((origin_x + (col * CELLS_PER_HALF) as f64 * cellw) as f32).floor();
+                let x = ((origin_x + (col * m.cells_per_space) as f64 * cellw) as f32).floor();
                 t.misc.SetColor(&colors.page_guide);
                 rt.FillRectangle(&rect(x, 0.0, x + 1.0, h), &t.misc);
             }
@@ -1459,8 +1542,12 @@ impl View {
                 t.misc.SetColor(&colors.gutter_border);
                 rt.FillRectangle(&rect(gutter - 1.0, 0.0, gutter, h), &t.misc);
                 for r in rows.iter().filter(|r| r.sub == 0) {
+                    if self.extra.bookmarks.contains(&r.line) {
+                        t.misc.SetColor(&crate::util::color(0x3182eb));
+                        rt.FillRectangle(&rect(1., r.y + 1., 5., r.y + lh - 1.), &t.misc);
+                    }
                     let num: Vec<u16> = (r.line + 1).to_string().encode_utf16().collect();
-                    let Ok(layout) = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.half * 1.1, lh) else { continue };
+                    let Ok(layout) = sh.dw.CreateTextLayout(&num, &self.fonts.gutter_format, gutter - m.digit_width * 1.1, lh) else { continue };
                     t.misc.SetColor(if active_lines.contains(&r.line) { &colors.gutter_current } else { &colors.gutter_fg });
                     rt.DrawTextLayout(Vector2 { X: 0.0, Y: r.y }, &layout, &t.misc, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
@@ -1510,7 +1597,12 @@ impl MarkExt for Mark {
 
 fn make_widths(dw: &IDWriteFactory, fonts: &Fonts, grid: bool) -> Widths {
     let (dw, format, m) = (dw.clone(), fonts.format.clone(), fonts.m);
-    Widths::new(grid, Some(Box::new(move |v| text::measure(&dw, &format, &m, grid, v))))
+    let measure = Box::new(move |v| text::measure(&dw, &format, &m, grid, v));
+    if m.proportional {
+        Widths::proportional(m.cells_per_space, grid, measure)
+    } else {
+        Widths::new(grid, Some(measure))
+    }
 }
 
 // MARK: Window procedure
@@ -1612,7 +1704,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 let vk = VIRTUAL_KEY(wparam.0 as u16);
                 // A key the IME did not take (it would be VK_PROCESSKEY) ends the composition first.
                 if vk != VK_PROCESSKEY && has_comp(hwnd) {
+                    let confirm = vk == VK_RETURN
+                        && with_state(hwnd, |v: &mut View| v.doc.language_name.as_deref() == Some("Markdown")) == Some(true);
                     complete_composition(hwnd);
+                    if confirm { return LRESULT(0); }
                 }
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;

@@ -1,19 +1,45 @@
 //! Fonts and the layout grid: the text format (with the CJK fallback found in stage 1a), metrics,
 //! and measuring a character's width in cells (as the Mac app's `CellWidthTable.measure`).
 
+use lightwrite_core::{CharWidth, LayoutParams, MAX_ASCII_WIDTH};
 use windows::core::*;
 use windows::Win32::Graphics::DirectWrite::*;
 
-/// A cell is 1/6 of a half-width character, as on the Mac.
-pub const CELLS_PER_HALF: usize = 6;
+pub use lightwrite_core::CELLS_PER_HALF;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
-    /// Advance of one half-width character (DIPs).
+    /// Space advance for tabs, padding and the ruler (DIPs).
     pub half: f32,
-    /// Width of one cell (DIPs).
+    /// One sixth of a fixed column or one font design unit (DIPs).
     pub cell: f32,
+    pub proportional: bool,
+    pub cells_per_space: usize,
+    pub digit_width: f32,
     pub line_height: f32,
+}
+
+impl Metrics {
+    pub fn params(self, tab_width: usize, wrap: Option<usize>) -> LayoutParams {
+        LayoutParams::new(tab_width, wrap, self.cells_per_space).with_proportional(self.proportional)
+    }
+}
+
+fn design_units(format: &IDWriteTextFormat, family: &str) -> Option<usize> {
+    unsafe {
+        let collection = format.GetFontCollection().ok()?;
+        let (mut index, mut exists) = (0, BOOL(0));
+        collection.FindFamilyName(&HSTRING::from(family), &mut index, &mut exists).ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        let font = collection.GetFontFamily(index).ok()?.GetFirstMatchingFont(
+            format.GetFontWeight(), format.GetFontStretch(), format.GetFontStyle(),
+        ).ok()?;
+        let mut metrics = DWRITE_FONT_METRICS::default();
+        font.GetMetrics(&mut metrics);
+        (metrics.designUnitsPerEm > 0).then_some(metrics.designUnitsPerEm as usize)
+    }
 }
 
 pub struct Fonts {
@@ -87,7 +113,34 @@ impl Fonts {
             let line_height = (lm[0].height * line_spacing.max(1.0)).round();
             let baseline = (lm[0].baseline + (line_height - lm[0].height) / 2.0).round();
             format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, baseline)?;
-            let half = cm[0].width.max(1.0);
+            // Check actual advances. Some coding fonts lack the fixed-pitch flag.
+            let reference = cm[0].width.max(1.0);
+            let mut digit_width = reference;
+            let mut half = reference;
+            let mut cell = half / CELLS_PER_HALF as f32;
+            let mut cells_per_space = CELLS_PER_HALF;
+            let mut proportional = false;
+            if !family.eq_ignore_ascii_case("Consolas") {
+                let ascii: Vec<u16> = (0x20..=0x7E).collect();
+                let sample = dw.CreateTextLayout(&ascii, &format, 10000.0, 1000.0)?;
+                let mut clusters = [DWRITE_CLUSTER_METRICS::default(); 95];
+                sample.GetClusterMetrics(Some(&mut clusters), &mut n)?;
+                let mut offset = 0;
+                for cluster in &clusters[..n as usize] {
+                    if cluster.length == 1 {
+                        proportional |= (cluster.width - reference).abs() > 0.001;
+                        if (0x30..=0x39).contains(&ascii[offset]) {
+                            digit_width = digit_width.max(cluster.width);
+                        }
+                    }
+                    offset += cluster.length as usize;
+                }
+                if proportional {
+                    cell = size / design_units(&format, family).unwrap_or(4096) as f32;
+                    cells_per_space = ((clusters[0].width.max(1.0) / cell).round() as usize).clamp(1, MAX_ASCII_WIDTH);
+                    half = cells_per_space as f32 * cell;
+                }
+            }
             let gutter_format = make()?;
             gutter_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             gutter_format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_height, baseline)?;
@@ -112,15 +165,19 @@ impl Fonts {
                 w!("ja-jp"),
             )?;
             ruler_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            Ok(Fonts { format, gutter_format, symbol_format, ruler_format, cjk_families, m: Metrics { half, cell: half / CELLS_PER_HALF as f32, line_height } })
+            let m = Metrics { half, cell, proportional, cells_per_space, digit_width, line_height };
+            Ok(Fonts { format, gutter_format, symbol_format, ruler_format, cjk_families, m })
         }
     }
 }
 
 /// Width in cells of a scalar the core rules do not settle, from the font (with fallback).
-/// With `grid` every character snaps to one or two half-width columns.
+/// With a proportional font, the optional grid only aligns wide characters.
 pub fn measure(dw: &IDWriteFactory, format: &IDWriteTextFormat, m: &Metrics, grid: bool, v: u32) -> usize {
-    let half = CELLS_PER_HALF;
+    let half = m.cells_per_space;
+    if m.proportional && grid && CharWidth::is_wide(v) {
+        return ((2.0 * m.digit_width / m.cell).round() as usize).max(1);
+    }
     let Some(c) = char::from_u32(v) else { return half };
     let mut buf = [0u16; 2];
     let units = c.encode_utf16(&mut buf);
@@ -132,7 +189,9 @@ pub fn measure(dw: &IDWriteFactory, format: &IDWriteTextFormat, m: &Metrics, gri
         }
         tm.widthIncludingTrailingWhitespace
     };
-    if grid {
+    if m.proportional {
+        ((width / m.cell).round() as usize).max(1)
+    } else if grid {
         if width > m.half * 1.4 { half * 2 } else { half }
     } else {
         // Natural advance, clamped to 1..2 half-width characters.

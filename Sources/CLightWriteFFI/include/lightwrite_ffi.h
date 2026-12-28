@@ -61,14 +61,20 @@ typedef struct LWLanguage LWLanguage;
 // Wrapped rows and checkpoints of one line.
 typedef struct LWLineLayout LWLineLayout;
 
+typedef struct LWMarkdown LWMarkdown;
+
 // Matching state for one thread (opaque). Free with `lw_matcher_free`.
 typedef struct LWMatcher LWMatcher;
 
 // Document text plus selections and undo history (opaque). Free with `lw_model_free`.
 typedef struct LWModel LWModel;
 
+typedef struct LWPreparedUpdate LWPreparedUpdate;
+
 // A compiled pattern (opaque, shareable). Free with `lw_regex_free`.
 typedef struct LWRegex LWRegex;
+
+typedef struct LWReplacePlan LWReplacePlan;
 
 // Row counts per line and a Fenwick tree over them. Use from one thread at a time. While
 // `lw_rows_apply_change` or `lw_rows_measure` runs, other calls on the index (from its width
@@ -80,6 +86,8 @@ typedef struct LWSnapshot LWSnapshot;
 
 // An immutable text (opaque). Free with `lw_table_free`.
 typedef struct LWTable LWTable;
+
+typedef struct LWUpdate LWUpdate;
 
 // Per-scalar cell widths (Rust `CellWidthTable`). Use from one thread at a time. While a call
 // measures through it, other calls on the table are refused and freeing it waits for that call.
@@ -201,8 +209,10 @@ typedef struct LWLayoutParams {
   size_t tab_width;
   // Wrap width in cells; 0 for no wrapping.
   size_t wrap_columns;
-  // Cells taken by one half-width (ASCII) character.
+  // Width of one space (also the unit for tab stops).
   size_t ascii_width;
+  // Measure printable ASCII individually.
+  bool proportional;
 } LWLayoutParams;
 
 typedef struct LWLineLayoutInfo {
@@ -224,6 +234,12 @@ typedef struct LWCellStep {
   size_t width;
 } LWCellStep;
 
+// A selection: byte offsets of the fixed end and the moving end.
+typedef struct LWSelection {
+  size_t anchor;
+  size_t head;
+} LWSelection;
+
 // Counters and history flags of a model.
 typedef struct LWModelState {
   // Increments on every text change.
@@ -233,12 +249,6 @@ typedef struct LWModelState {
   bool can_undo;
   bool can_redo;
 } LWModelState;
-
-// A selection: byte offsets of the fixed end and the moving end.
-typedef struct LWSelection {
-  size_t anchor;
-  size_t head;
-} LWSelection;
 
 // One edit of a batch: replace bytes `start..end` with `text_len` bytes at `text_offset` of the batch's text buffer.
 typedef struct LWEdit {
@@ -426,6 +436,9 @@ size_t lw_unencodable_count(const struct LWTable *table, uint8_t encoding);
 
 struct LWWidths *lw_widths_new(bool full_width_grid);
 
+// Creates a proportional width cache. Use the same space width as in LWLayoutParams.
+struct LWWidths *lw_widths_new_proportional(size_t space);
+
 // Inside a measure callback of a call using `w`, the table is freed when that call ends.
 //
 // # Safety
@@ -612,6 +625,63 @@ size_t lw_walk_row(const uint8_t *bytes,
                    struct LWCellStep *out,
                    size_t capacity);
 
+size_t lw_markdown_auto_limit(void);
+
+size_t lw_markdown_max_bytes(void);
+
+// # Safety
+// The table and cancellation token must be live, and out writable. Free once with lw_markdown_free.
+LWStatus lw_markdown_parse(const struct LWTable *table,
+                           const struct LWCancel *cancel,
+                           struct LWMarkdown **out);
+
+// # Safety
+// The document must be live. The callback receives borrowed JSON.
+LWStatus lw_markdown_page(const struct LWMarkdown *doc,
+                          size_t index,
+                          void *ctx,
+                          LWBytesCallback cb);
+
+// # Safety
+// The document must be live.
+size_t lw_markdown_page_index(const struct LWMarkdown *doc, size_t source);
+
+// # Safety
+// The document must be live.
+size_t lw_markdown_heading_count(const struct LWMarkdown *doc);
+
+// # Safety
+// The document must be live. The callback receives borrowed JSON.
+LWStatus lw_markdown_outline(const struct LWMarkdown *doc,
+                             size_t first,
+                             size_t step,
+                             size_t limit,
+                             void *ctx,
+                             LWBytesCallback cb);
+
+// # Safety
+// The document and UTF-8 query must be live. The callback receives borrowed JSON.
+LWStatus lw_markdown_find(const struct LWMarkdown *doc,
+                          struct LWStr query,
+                          size_t source,
+                          size_t offset,
+                          bool backwards,
+                          void *ctx,
+                          LWBytesCallback cb);
+
+// # Safety
+// Free once after all uses of the document. NULL is allowed.
+void lw_markdown_free(struct LWMarkdown *doc);
+
+// # Safety
+// Table, selection array and UTF-8 command must be live. The callback receives borrowed JSON.
+LWStatus lw_markdown_format(const struct LWTable *table,
+                            const struct LWSelection *items,
+                            size_t count,
+                            struct LWStr command,
+                            void *ctx,
+                            LWBytesCallback cb);
+
 // A model over a copy of `table` (shares its pieces), with one caret at 0 and no history.
 //
 // # Safety
@@ -720,6 +790,41 @@ LWStatus lw_model_undo(struct LWModel *m, struct LWChange *out, bool *changed);
 // # Safety
 // `m` must be a live model; `out` and `changed` writable.
 LWStatus lw_model_redo(struct LWModel *m, struct LWChange *out, bool *changed);
+
+// # Safety
+// All strings must be readable UTF-8, the callback must not retain the bytes.
+LWStatus lw_transform(struct LWStr name,
+                      struct LWStr input,
+                      struct LWStr pattern,
+                      struct LWStr replacement,
+                      struct LWSearchOptions opts,
+                      void *ctx,
+                      LWBytesCallback cb);
+
+// # Safety
+// Search and cancel must be live, out writable, replacement readable UTF-8.
+// The callback receives borrowed JSON and must not reenter this search.
+LWStatus lw_grep_preview(const struct LWGrep *search,
+                         struct LWStr replacement,
+                         const struct LWCancel *cancel,
+                         struct LWReplacePlan **out,
+                         void *ctx,
+                         LWBytesCallback cb);
+
+// # Safety
+// Plan and cancel must be live. Indices and the JSON array of open paths are borrowed
+// for this call. The callback must not retain the result or access the plan.
+LWStatus lw_grep_apply(const struct LWReplacePlan *plan,
+                       const size_t *indices,
+                       size_t len,
+                       struct LWStr paths,
+                       const struct LWCancel *cancel,
+                       void *ctx,
+                       LWBytesCallback cb);
+
+// # Safety
+// Free once after all uses of the plan. NULL is allowed.
+void lw_grep_plan_free(struct LWReplacePlan *plan);
 
 // An index of `line_count` lines, each one row until measured.
 struct LWRowIndex *lw_rows_new(size_t line_count);
@@ -1203,6 +1308,26 @@ size_t lw_nav_previous_word(const struct LWTable *t, size_t offset);
 // # Safety
 // `t` must be a live table; `start` and `end` must be writable (or NULL).
 void lw_nav_word_range(const struct LWTable *t, size_t offset, size_t *start, size_t *end);
+
+// # Safety
+// out must be writable and the returned handle freed with lw_update_free.
+LWStatus lw_update_check(struct LWUpdate **out);
+
+// # Safety
+// update must be live; the returned bytes are borrowed until the handle is freed.
+struct LWStr lw_update_version(const struct LWUpdate *update);
+
+// # Safety
+// update must be live, out writable; pass the result once to lw_update_finish.
+LWStatus lw_update_prepare(const struct LWUpdate *update, struct LWPreparedUpdate **out);
+
+// # Safety
+// Consumes the live handle, whether or not installation succeeds.
+LWStatus lw_update_finish(struct LWPreparedUpdate *prepared, bool install);
+
+// # Safety
+// Free once, after the last use. NULL is allowed.
+void lw_update_free(struct LWUpdate *update);
 
 #ifdef __cplusplus
 }  // extern "C"

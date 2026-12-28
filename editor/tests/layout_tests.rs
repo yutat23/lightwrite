@@ -22,6 +22,36 @@ fn text() -> String {
 }
 
 #[test]
+fn proportional_font_switch_remeasures_wrap_and_ime() {
+    let m = model("iiii\nWW");
+    let table = m.table();
+    let fixed = Widths::new(false, None);
+    let mut layout = EditorLayout::new(wrap(4), table, &fixed);
+    assert_eq!(layout.total_rows(table), 2);
+    let widths = Widths::proportional(280, true, Box::new(|v| match char::from_u32(v) {
+        Some('W') => 834,
+        Some('i') => 264,
+        Some('あ') => 1000,
+        _ => panic!("unexpected scalar"),
+    }));
+    assert!(widths.full_width_grid());
+    let p = LayoutParams::new(4, Some(1120), 280).with_proportional(true);
+    layout.configure(p, true, table, &widths);
+    assert_eq!(layout.total_rows(table), 3);
+    let overlay = Overlay { line: 0, at: 2, bytes: "あ".as_bytes().to_vec() };
+    layout.set_overlay(Some(overlay), table, &widths);
+    let line = layout.entry(0, table, &widths);
+    assert_eq!(line.layout.total_cells(), 2056);
+    assert_eq!(layout.cell_and_row(&line, 5, &widths), (1528, 2));
+    assert_eq!(layout.byte_at(&line, 2, 1528.0, &widths), 5);
+    assert_eq!(layout.total_rows(table), 5);
+    layout.set_overlay(None, table, &widths);
+    layout.configure(wrap(4), true, table, &fixed);
+    assert_eq!(layout.total_rows(table), 2);
+    assert_eq!(layout.entry(0, table, &fixed).layout.total_cells(), 4 * HALF);
+}
+
+#[test]
 fn unwrapped_rows_are_lines() {
     let m = model(&text());
     let w = Widths::new(false, None);

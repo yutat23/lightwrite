@@ -2,7 +2,7 @@
 //!
 //! Widths come from an `LWWidthSource`: a width table, asked first, and a measure callback for
 //! scalars the table does not know (the result is registered in the table, so each scalar is
-//! measured once). Without a table every non-ASCII scalar goes to the callback (tests).
+//! measured once). Proportional layouts also measure printable ASCII.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -17,13 +17,16 @@ pub struct LWLayoutParams {
     pub tab_width: usize,
     /// Wrap width in cells; 0 for no wrapping.
     pub wrap_columns: usize,
-    /// Cells taken by one half-width (ASCII) character.
+    /// Width of one space (also the unit for tab stops).
     pub ascii_width: usize,
+    /// Measure printable ASCII individually.
+    pub proportional: bool,
 }
 
 impl From<LWLayoutParams> for LayoutParams {
     fn from(p: LWLayoutParams) -> Self {
         LayoutParams::new(p.tab_width, (p.wrap_columns > 0).then_some(p.wrap_columns), p.ascii_width)
+            .with_proportional(p.proportional)
     }
 }
 
@@ -148,6 +151,15 @@ pub(crate) fn params(p: *const LWLayoutParams) -> Option<LayoutParams> {
 #[no_mangle]
 pub extern "C" fn lw_widths_new(full_width_grid: bool) -> *mut LWWidths {
     guard_value(std::ptr::null_mut(), || into_handle(LWWidths { table: CellWidthTable::new(full_width_grid), in_use: InUse::default() }))
+}
+
+/// Creates a proportional width cache. Use the same space width as in LWLayoutParams.
+#[no_mangle]
+pub extern "C" fn lw_widths_new_proportional(space: usize) -> *mut LWWidths {
+    guard_value(std::ptr::null_mut(), || into_handle(LWWidths {
+        table: CellWidthTable::proportional(space),
+        in_use: InUse::default(),
+    }))
 }
 
 /// Inside a measure callback of a call using `w`, the table is freed when that call ends.
@@ -575,12 +587,37 @@ mod tests {
     }
 
     #[test]
+    fn proportional_ascii_is_measured_once_per_scalar_across_calls() {
+        unsafe extern "C" fn advance(ctx: *mut c_void, v: u32) -> usize {
+            unsafe { *(ctx as *mut usize) += 1 };
+            if v == 'i' as u32 { 264 } else { 834 }
+        }
+        unsafe {
+            let widths = lw_widths_new_proportional(280);
+            let mut calls = 0usize;
+            let src = LWWidthSource { widths, ctx: &mut calls as *mut usize as *mut c_void, measure: Some(advance) };
+            let p = LWLayoutParams { tab_width: 4, wrap_columns: 0, ascii_width: 280, proportional: true };
+            let text = b"WWWiiiWW\t i";
+            let layout = lw_line_layout_new(text.as_ptr(), text.len(), &p, &src);
+            assert!(!layout.is_null());
+            assert_eq!(lw_line_layout_info(layout).total_cells, 5600 + 280 + 264);
+            let mut steps = [LWCellStep::default(); 11];
+            let n = lw_walk_row(text.as_ptr(), text.len(), &p, &src, LWMark::default(), text.len(), steps.as_mut_ptr(), 11);
+            assert_eq!(n, text.len());
+            assert_eq!((steps[0].width, steps[3].width, steps[8].width), (834, 264, 638));
+            assert_eq!(calls, 2);
+            lw_line_layout_free(layout);
+            lw_widths_free(widths);
+        }
+    }
+
+    #[test]
     fn layout_measures_each_unknown_scalar_once() {
         unsafe {
             let w = lw_widths_new(false);
             let mut calls = 0usize;
             let src = LWWidthSource { widths: w, ctx: &mut calls as *mut usize as *mut c_void, measure: Some(half_or_full) };
-            let p = LWLayoutParams { tab_width: 4, wrap_columns: 8 * 6, ascii_width: 6 };
+            let p = LWLayoutParams { tab_width: 4, wrap_columns: 8 * 6, ascii_width: 6, proportional: false };
             let line = "ab\u{3042}\u{3042}\u{3044}cdefgh\tx".as_bytes();
             let rev = lw_widths_revision(w);
             let l = lw_line_layout_new(line.as_ptr(), line.len(), &p, &src);

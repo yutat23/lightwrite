@@ -146,7 +146,8 @@ extension EditorView {
     // MARK: Drag and drop
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : .copy
+        let files = sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        return files || !model.isReadOnly ? .copy : []
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -157,7 +158,7 @@ extension EditorView {
             }
             return true
         }
-        if let s = pb.string(forType: .string) {
+        if !model.isReadOnly, let s = pb.string(forType: .string) {
             let off = offset(at: convert(sender.draggingLocation, from: nil))
             model.apply([TextEdit(off..<off, s)], kind: .other) { r in [Selection(r[0])] }
             afterEdit()

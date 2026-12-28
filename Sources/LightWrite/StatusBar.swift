@@ -93,8 +93,13 @@ final class StatusBar: NSView {
         let t = editor.model.table
         let sels = editor.model.selections
         if let s = sels.last {
-            let v = editor.visualPos(of: s.head)
-            position.title = "行 \(v.line + 1), 桁 \(v.cell / editor.cellsPerHalf + 1)"
+            let line = t.line(at: s.head)
+            // A proportional advance can span a fraction of a space or several.
+            // Use the same text columns as Go To Line in that case.
+            let column = editor.metrics.proportional
+                ? t.utf16Offset(at: s.head) - t.utf16Offset(at: t.lineStart(line))
+                : editor.visualPos(of: s.head).cell / editor.cellsPerHalf
+            position.title = "行 \(line + 1), 桁 \(column + 1)"
         }
         if let r = editor.rect {
             selection.stringValue = "矩形 \(r.lines.count) 行 × \((r.cells.1 - r.cells.0 + editor.cellsPerHalf - 1) / editor.cellsPerHalf) 桁"
@@ -104,6 +109,7 @@ final class StatusBar: NSView {
             let chars = s.range.count > 4 << 20 ? -1 : t.string(in: s.range).count
             let lines = t.line(at: s.range.upperBound) - t.line(at: s.range.lowerBound) + 1
             selection.stringValue = chars < 0 ? "\(lines) 行選択" : "\(chars) 文字選択" + (lines > 1 ? "（\(lines) 行）" : "")
+            selection.stringValue += " ・ \(s.range.count) B (UTF-8)"
         } else {
             selection.stringValue = "\(t.lineCount) 行"
         }
@@ -197,11 +203,12 @@ final class StatusBar: NSView {
             item.representedObject = e.rawValue
             item.target = self
             item.state = doc.encoding == e ? .on : .off
+            item.isEnabled = !doc.model.isReadOnly
         }
         let bom = menu.addItem(withTitle: "BOM を付ける", action: #selector(toggleBOM), keyEquivalent: "")
         bom.target = self
         bom.state = doc.hasBOM ? .on : .off
-        bom.isEnabled = doc.encoding.supportsBOM
+        bom.isEnabled = !doc.model.isReadOnly && doc.encoding.supportsBOM
         menu.autoenablesItems = false
         menu.addItem(.separator())
         let reopen = menu.addItem(withTitle: "文字コードを指定して開き直す", action: nil, keyEquivalent: "")
@@ -223,6 +230,7 @@ final class StatusBar: NSView {
     @objc private func lineEndingMenu(_ sender: NSButton) {
         guard let doc = windowController?.doc else { return }
         let menu = NSMenu()
+        menu.autoenablesItems = false
         for l in LineEnding.allCases {
             let title: String
             switch l {
@@ -234,6 +242,7 @@ final class StatusBar: NSView {
             item.representedObject = l.rawValue
             item.target = self
             item.state = doc.lineEnding == l ? .on : .off
+            item.isEnabled = !doc.model.isReadOnly
         }
         popUp(menu, from: sender)
     }

@@ -201,6 +201,7 @@ fn start() -> Result<i32> {
                     }
                 }
             }
+            crate::update::start();
         }
 
         let accel = commands::build_accelerators()?;
@@ -249,6 +250,7 @@ fn translate_accelerator(accel: HACCEL, msg: &MSG) -> bool {
             return false;
         }
         let focus = GetFocus();
+        if crate::markdown::key(top, msg) { return true; }
         if !focus.is_invalid() && !view::is_view(focus) {
             // A text box such as the find field: let it have its own editing keys.
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;

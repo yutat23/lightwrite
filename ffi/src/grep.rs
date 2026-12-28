@@ -69,7 +69,7 @@ pub struct LWGrepSummary {
 
 /// A prepared folder search.
 pub struct LWGrep {
-    search: GrepSearch,
+    pub(crate) search: GrepSearch,
     /// Set while `lw_grep_run` runs, to refuse a second run (from a callback or another thread).
     running: AtomicBool,
 }

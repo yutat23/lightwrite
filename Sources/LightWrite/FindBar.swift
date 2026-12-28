@@ -224,10 +224,10 @@ final class FindController {
         bar.selectionCheck.state = state.inSelection ? .on : .off
     }
 
-    func show(replace: Bool) {
+    func show(replace: Bool, useSelection: Bool = true) {
         guard let bar, let editor else { return }
         if state.query.isEmpty { state.readFindPasteboard() }
-        if let s = editor.model.selections.last, !s.isEmpty, !editor.model.table.string(in: s.range).contains("\n"), s.range.count < 1000 {
+        if useSelection, let s = editor.model.selections.last, !s.isEmpty, s.range.count < 1000, !editor.model.table.string(in: s.range).contains("\n") {
             state.query = editor.model.table.string(in: s.range)
             if state.options.regex { state.query = NSRegularExpression.escapedPattern(for: state.query) }
         }
@@ -387,6 +387,7 @@ final class FindController {
     }
 
     func findNext(backwards: Bool) {
+        FindHistory.shared.remember()
         guard let editor else { return }
         if bar?.isHidden ?? true, query.isEmpty { state.readFindPasteboard() }
         guard let regex = currentRegex() else { NSSound.beep(); return }
@@ -416,6 +417,8 @@ final class FindController {
     }
 
     func replaceOne() {
+        FindHistory.shared.remember()
+        guard editor?.model.isReadOnly != true else { bar?.countLabel.stringValue = "読み取り専用"; return }
         guard let editor, let regex = currentRegex(), let snap = currentSnapshot() else { return }
         let sel = editor.model.selections.last ?? Selection(0)
         let m = regex.makeMatcher()
@@ -431,6 +434,8 @@ final class FindController {
     }
 
     func replaceAll() {
+        FindHistory.shared.remember()
+        guard editor?.model.isReadOnly != true else { bar?.countLabel.stringValue = "読み取り専用"; return }
         guard let editor, let bar, let regex = currentRegex() else { NSSound.beep(); return }
         replaceToken?.cancel()
         let t = CancelToken()
@@ -458,6 +463,7 @@ final class FindController {
                     bar.countLabel.stringValue = "見つかりません"
                     NSSound.beep()
                 case .success(let r?):
+                    guard !editor.model.isReadOnly else { bar.countLabel.stringValue = "読み取り専用"; return }
                     guard editor.model.generation == gen else {
                         bar.countLabel.stringValue = "編集されたため中止しました"
                         return
@@ -471,5 +477,49 @@ final class FindController {
                 }
             }
         }
+    }
+}
+
+/// Process-local history. Explicit searches only; typing a query does not save partial text.
+final class FindHistory: NSObject, NSMenuDelegate {
+    static let shared = FindHistory()
+    private struct Entry: Equatable {
+        let query, replacement: String
+        let options: SearchOptions
+    }
+    private var entries: [Entry] = []
+
+    func remember() {
+        let s = SharedFindState.shared
+        guard !s.query.isEmpty, s.query.utf8.count + s.replacement.utf8.count <= 8192 else { return }
+        let entry = Entry(query: s.query, replacement: s.replacement, options: s.options)
+        entries.removeAll { $0 == entry }
+        entries.insert(entry, at: 0)
+        if entries.count > 20 { entries.removeLast() }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        if entries.isEmpty { menu.addItem(withTitle: "履歴はありません", action: nil, keyEquivalent: ""); return }
+        for (i, entry) in entries.enumerated() {
+            let label = (entry.options.regex ? ".*  " : "") + entry.query + (entry.replacement.isEmpty ? "" : " → " + entry.replacement)
+            let item = menu.addItem(withTitle: String(label.prefix(80)), action: #selector(choose(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "履歴を消去", action: #selector(clear), keyEquivalent: "").target = self
+    }
+
+    @objc private func clear() { entries.removeAll() }
+
+    @objc private func choose(_ item: NSMenuItem) {
+        guard entries.indices.contains(item.tag), let wc = NSApp.mainWindow?.windowController as? EditorWindowController else { return }
+        let entry = entries[item.tag]
+        let state = SharedFindState.shared
+        state.query = entry.query
+        state.replacement = entry.replacement
+        state.options = entry.options
+        wc.findBar.controller?.show(replace: !entry.replacement.isEmpty, useSelection: false)
     }
 }

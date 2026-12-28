@@ -51,7 +51,7 @@ public enum CharWidth {
     }
 }
 
-/// Function giving the cell width of a scalar (0, 1 or 2). Tabs are handled by the layout.
+/// Width of a scalar in layout units. Tabs are handled by the layout.
 public typealias CellWidthFunction = (UInt32) -> Int
 
 public struct LayoutParams: Equatable {
@@ -59,17 +59,19 @@ public struct LayoutParams: Equatable {
     public var tabWidth: Int
     /// Wrap width in cells, or nil for no wrapping.
     public var wrapColumns: Int?
-    /// Cells occupied by one half-width (ASCII) character. Cells are the layout's width unit.
+    /// Width of a space, in layout units.
     public var asciiWidth: Int
+    public var proportional: Bool
 
-    public init(tabWidth: Int = 4, wrapColumns: Int? = nil, asciiWidth: Int = 1) {
+    public init(tabWidth: Int = 4, wrapColumns: Int? = nil, asciiWidth: Int = 1, proportional: Bool = false) {
         self.tabWidth = max(1, tabWidth)
         self.asciiWidth = max(1, asciiWidth)
+        self.proportional = proportional
         self.wrapColumns = wrapColumns.map { max(8, $0) }
     }
 
     var c: LWLayoutParams {
-        LWLayoutParams(tab_width: tabWidth, wrap_columns: wrapColumns ?? 0, ascii_width: asciiWidth)
+        LWLayoutParams(tab_width: tabWidth, wrap_columns: wrapColumns ?? 0, ascii_width: asciiWidth, proportional: proportional)
     }
 }
 
@@ -92,6 +94,13 @@ public final class WidthTable {
         self.measure = measure.map(MeasureBox.init)
     }
 
+    /// Measure printable characters in font units, keeping the given tab reference width.
+    public init(spaceWidth: Int, measure: @escaping (UInt32) -> Int) {
+        guard let raw = lw_widths_new_proportional(max(1, spaceWidth)) else { fatalError("Rust core: cannot create a width table") }
+        self.raw = raw
+        self.measure = MeasureBox(measure)
+    }
+
     deinit { lw_widths_free(raw) }
 
     /// Changes when a width that layouts may have used changes.
@@ -105,7 +114,7 @@ public final class WidthTable {
     }
 }
 
-/// Where a layout gets widths of non-ASCII scalars: a width table, or a plain function.
+/// A width table or a function providing advances for measured scalars.
 public enum WidthProvider {
     case table(WidthTable)
     case function(CellWidthFunction)

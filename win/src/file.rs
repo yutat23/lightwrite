@@ -97,13 +97,14 @@ struct LoadResult {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DiskStamp {
     modified: Option<std::time::SystemTime>,
-    len: u64,
+    pub(crate) len: u64,
+    pub(crate) identity: Option<(u64, [u8; 16])>,
 }
 
 /// The file at `path` now (`None`: it is not there, or cannot be read).
-fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+pub(crate) fn disk_stamp(path: &Path) -> Option<DiskStamp> {
     let m = fs::metadata(path).ok()?;
-    Some(DiskStamp { modified: m.modified().ok(), len: m.len() })
+    Some(DiskStamp { modified: m.modified().ok(), len: m.len(), identity: file_id(path) })
 }
 
 /// Whether the window's file changed on disk since the window read or wrote it. A file that is
@@ -797,7 +798,7 @@ pub fn open_path_in_app(preferred_frame: Option<HWND>, path: PathBuf) -> Result<
     frame::open(Some(path))
 }
 
-fn run_open_dialog(owner: HWND) -> Result<Vec<PathBuf>> {
+pub(crate) fn run_open_dialog(owner: HWND) -> Result<Vec<PathBuf>> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let opts = dialog.GetOptions()?;

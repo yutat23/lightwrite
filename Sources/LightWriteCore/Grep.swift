@@ -51,7 +51,7 @@ public struct GrepHit: Sendable {
     public var matches: [Range<Int>]
 }
 
-public struct GrepSummary: Sendable {
+public struct GrepSummary: Decodable, Sendable {
     public var filesSearched = 0
     public var filesMatched = 0
     public var hits = 0
@@ -64,7 +64,7 @@ public struct GrepSummary: Sendable {
 /// A prepared folder search, held by the Rust core.
 public final class GrepSearch: @unchecked Sendable {
     public let options: GrepOptions
-    private let raw: OpaquePointer
+    let raw: OpaquePointer
 
     public init(options: GrepOptions, pattern: String) throws {
         self.options = options
