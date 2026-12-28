@@ -17,6 +17,7 @@ use lightwrite_core::model::{EditKind, Selection, TextChange, TextEdit, TextMode
 use lightwrite_core::nav::TextNavigation;
 use lightwrite_core::save::SaveOptions;
 use lightwrite_core::syntax::{SyntaxHighlighter, TokenType};
+use lightwrite_core::pairs::{self, BracketPair};
 use lightwrite_core::PieceTable;
 use lightwrite_editor::document::{format_status_bar_with_caret, DocumentState, StatusBarInfo};
 use lightwrite_editor::layout::{EditorLayout, LineEntry, Widths};
@@ -134,6 +135,8 @@ pub struct View {
     pub(crate) find_matches: Vec<std::ops::Range<usize>>,
     pub(crate) find_generation: Option<u64>,
     pub(crate) current_find_match: Option<std::ops::Range<usize>>,
+    /// The pair of brackets at the caret, for the text (generation) and caret it was looked up for.
+    pub(crate) brackets: Option<(u64, usize, Option<BracketPair>)>,
     pub(crate) high_surrogate: Option<u16>,
     pub(crate) mouse: MouseState,
     pub(crate) measuring: bool,
@@ -618,6 +621,7 @@ impl View {
             find_matches: Vec::new(),
             find_generation: None,
             current_find_match: None,
+            brackets: None,
             high_surrogate: None,
             mouse: MouseState::default(),
             measuring: false,
@@ -853,6 +857,33 @@ impl View {
         let (lo, hi) = (table.line_start(first), table.line_end(last));
         let heads: Vec<usize> = self.model.selections().iter().map(|s| s.head).filter(|&h| h >= lo && h <= hi).collect();
         heads.into_iter().map(|h| self.visual_of(h)).collect()
+    }
+
+    /// Where the brackets paired at the caret are drawn: visual row, x and width (cells) of each.
+    fn bracket_marks(&mut self, first: usize, last: usize) -> Vec<(usize, f64, f64)> {
+        let [s] = self.model.selections() else { return Vec::new() };
+        if !s.is_empty() || self.rect.is_some() || self.comp.is_some() || !settings::current().highlight_brackets {
+            return Vec::new();
+        }
+        let (generation, head) = (self.model.generation(), s.head);
+        if self.brackets.as_ref().is_none_or(|b| (b.0, b.1) != (generation, head)) {
+            // Looked up on every move of the caret: not too far.
+            self.brackets = Some((generation, head, pairs::matching(self.model.table(), head, 256 << 10)));
+        }
+        let Some((_, _, Some(pair))) = self.brackets.clone() else { return Vec::new() };
+        let table = self.model.table();
+        let (lo, hi) = (table.line_start(first), table.line_end(last));
+        let visible: Vec<_> = [pair.open, pair.close].into_iter().filter(|r| r.start >= lo && r.start <= hi).collect();
+        let half = self.m().cells_per_space as f64;
+        visible
+            .into_iter()
+            .map(|r| {
+                let (row, x) = self.visual_of(r.start);
+                let (end_row, end) = self.visual_of(r.end);
+                // At the end of a wrapped row the next offset is on the row below.
+                (row, x, if end_row == row { end - x } else { r.len().min(2) as f64 * half })
+            })
+            .collect()
     }
 
     pub(crate) fn head(&self) -> usize {
@@ -1285,6 +1316,12 @@ impl View {
         }
         let (first_line, last_line) = (rows.first().map_or(0, |r| r.line), rows.last().map_or(0, |r| r.line));
         let carets = self.visible_carets(first_line, last_line);
+        let brackets = self.bracket_marks(first_line, last_line);
+        let word = if settings::current().highlight_same_word && self.rect.is_none() && self.comp.is_none() {
+            lightwrite_editor::commands::selected_word(self.model.table(), self.model.selections())
+        } else {
+            None
+        };
         let drop_caret = self.drop_caret.map(|o| self.visual_of(o.min(self.model.table().len())));
         let disp = self.display;
         // Tokens of each visible line (once per line, not per wrapped row).
@@ -1294,6 +1331,12 @@ impl View {
                 if token_lines.last().is_none_or(|(l, _)| *l != r.line) {
                     token_lines.push((r.line, Rc::clone(&r.entry)));
                 }
+            }
+        }
+        // After an edit only a few line states are missing: get them now, so this frame is final.
+        if let Some(h) = self.highlighter.as_mut() {
+            if h.valid_lines() <= last_line && h.valid_lines() + 2000 > last_line {
+                h.advance(self.model.table(), last_line, std::time::Duration::from_millis(2));
             }
         }
         let refs: Vec<(usize, &[u8])> = token_lines.iter().map(|(l, e)| (*l, e.bytes.as_slice())).collect();
@@ -1376,6 +1419,30 @@ impl View {
                         let a = (lo + at).max(from.byte);
                         let b = (lo + at + needle.len()).min(to.byte);
                         if a >= b { continue; }
+                        let left = Mark { byte: a, cell: walker.cell_at_byte(a, cursor) };
+                        cursor = Mark { byte: b, cell: walker.cell_at_byte(b, left) };
+                        rt.FillRectangle(&rect(xs(left.cell), r.y + 1., xs(cursor.cell), r.y + lh - 1.), &t.misc);
+                    }
+                }
+                // The other places of the selected word.
+                if let Some(word) = &word {
+                    let table = self.model.table();
+                    let line_start = table.line_start(r.line);
+                    let mut cursor = from;
+                    let mut col = colors.fg;
+                    col.a = 0.14;
+                    t.misc.SetColor(&col);
+                    let lo = from.byte.saturating_sub(word.len() - 1);
+                    let hi = (to.byte + word.len() - 1).min(r.entry.bytes.len());
+                    for (at, found) in r.entry.bytes[lo..hi].windows(word.len()).enumerate() {
+                        if found != word.as_bytes() {
+                            continue;
+                        }
+                        let (a, b) = (lo + at, lo + at + word.len());
+                        let whole = line_start + a..line_start + b;
+                        if a < from.byte || b > to.byte || TextNavigation::word_range(table, whole.start) != whole {
+                            continue;
+                        }
                         let left = Mark { byte: a, cell: walker.cell_at_byte(a, cursor) };
                         cursor = Mark { byte: b, cell: walker.cell_at_byte(b, left) };
                         rt.FillRectangle(&rect(xs(left.cell), r.y + 1., xs(cursor.cell), r.y + lh - 1.), &t.misc);
@@ -1511,6 +1578,19 @@ impl View {
                 let x = ((origin_x + (col * m.cells_per_space) as f64 * cellw) as f32).floor();
                 t.misc.SetColor(&colors.page_guide);
                 rt.FillRectangle(&rect(x, 0.0, x + 1.0, h), &t.misc);
+            }
+            // The bracket at the caret and its partner.
+            for &(row, x, width) in &brackets {
+                let y = top_inset + (row as f64 - self.scroll_row as f64) as f32 * lh - self.scroll_sub;
+                let left = (origin_x + x * cellw) as f32;
+                let mut col = colors.fg;
+                col.a = 0.16;
+                t.misc.SetColor(&col);
+                let r = rect(left, y + 1.0, left + (width * cellw) as f32, y + lh - 1.0);
+                rt.FillRectangle(&r, &t.misc);
+                col.a = 0.45;
+                t.misc.SetColor(&col);
+                rt.DrawRectangle(&r, &t.misc, 1.0, None);
             }
             // Carets (every cursor on the screen), while focused and in the blink's "on" phase.
             if self.focused && self.caret_on && self.rect.is_none() {

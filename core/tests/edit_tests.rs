@@ -823,3 +823,74 @@ fn invalid_edit_batches_leave_the_model_unchanged() {
     model.apply(&[TextEdit::new(1..2, "A"), TextEdit::new(2..2, "B"), TextEdit::new(2..4, "C")], EditKind::Other);
     assert_eq!(model.table().string(), "xABC😀def");
 }
+
+/// Batches large enough for the one-pass path, against a plain byte vector: many short edits on
+/// neighboring lines, scattered ones, deletions across pieces, and ordinary edits in between.
+#[test]
+fn bulk_edits_match_reference() {
+    let mut rng = SplitMix64::new(0xB01D);
+    let texts = ["", "\t", "// ", "日本", "\n", "x\ny", "😀", "置き換え後の長めの文字列 with ASCII"];
+    for round in 0..12 {
+        let line = ["短い行 short\n", "a\n", "\n", "かなり長い行 lorem ipsum dolor sit amet consectetur\n"][round % 4];
+        let mut expected = line.repeat(200 + 700 * (round % 5)).into_bytes();
+        let mut model = TextModel::new(PieceTable::from_string(std::str::from_utf8(&expected).unwrap()));
+        let mut states = vec![(model.state_id(), expected.clone())];
+        for step in 0..14 {
+            let count = if step % 4 == 3 { 1 + (rng.next() % 5) as usize } else { 32 + (rng.next() % 600) as usize };
+            // Dense batches stay near one place; sparse ones spread over the whole text.
+            let spread = if step % 3 == 0 { 40 } else { 2 * expected.len() / count + 1 };
+            let mut at = char_boundary(&expected, (rng.next() as usize) % (expected.len() / 3 + 1));
+            let mut edits = Vec::new();
+            for _ in 0..count {
+                let start = char_boundary(&expected, at + (rng.next() as usize) % spread);
+                let end = if rng.next().is_multiple_of(3) { char_boundary(&expected, start + (rng.next() % 60) as usize) } else { start };
+                edits.push(TextEdit::new(start..end, texts[(rng.next() as usize) % texts.len()]));
+                at = end;
+            }
+            let mut next = Vec::new();
+            let mut done = 0;
+            for e in &edits {
+                next.extend_from_slice(&expected[done..e.range.start]);
+                next.extend_from_slice(e.text.as_bytes());
+                done = e.range.end;
+            }
+            next.extend_from_slice(&expected[done..]);
+            // The order in which edits are given must not matter for distinct positions.
+            if edits.windows(2).all(|w| w[0].range.start < w[1].range.start) {
+                edits.reverse();
+            }
+            let old_lines = ref_line_starts(&expected).len();
+            let result = model.apply(&edits, EditKind::Other);
+            expected = next;
+            verify_table(model.table(), &expected, &format!("bulk round {round} step {step}"));
+            if let Some(c) = result.change {
+                assert_eq!(c.line_delta(), ref_line_starts(&expected).len() as isize - old_lines as isize);
+                states.push((model.state_id(), expected.clone()));
+            }
+        }
+        while let Some((id, text)) = states.pop() {
+            assert_eq!(model.state_id(), id);
+            verify_table(model.table(), &text, "undo of bulk edits");
+            assert_eq!(model.undo().is_some(), !states.is_empty());
+        }
+    }
+}
+
+#[test]
+fn bulk_edits_keep_tables_compact_and_typing_after_them() {
+    let lines = 20_000;
+    let mut model = TextModel::new(PieceTable::from_string(&"some text on a line\n".repeat(lines)));
+    let edits: Vec<_> = (0..lines).map(|l| model.table().line_start(l)).map(|s| TextEdit::new(s..s, "\t")).collect();
+    model.apply(&edits, EditKind::Other);
+    assert!(model.table().piece_count() < 10, "{} pieces", model.table().piece_count());
+    // Every edit inserted the same stored text; typing right after one of them must extend only that place.
+    let mut few = TextModel::new(PieceTable::from_string(&format!("{}\n", "long line ".repeat(100)).repeat(40)));
+    let edits: Vec<_> = (0..40).map(|l| few.table().line_start(l)).map(|s| TextEdit::new(s..s, "#")).collect();
+    few.apply(&edits, EditKind::Other);
+    let at = few.table().line_start(7) + 1;
+    few.apply(&[TextEdit::new(at..at, "Z")], EditKind::Typing);
+    for l in 0..40 {
+        let head = few.table().bytes_in(few.table().line_start(l)..few.table().line_start(l) + 2);
+        assert_eq!(head, if l == 7 { b"#Z" } else { b"#l" }, "line {l}");
+    }
+}

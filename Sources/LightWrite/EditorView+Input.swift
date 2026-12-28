@@ -32,6 +32,8 @@ extension EditorView: NSTextInputClient {
             let r = modelRange(utf16: replacementRange)
             model.apply([TextEdit(r, text)], kind: .typing)
             afterEdit()
+        } else if settings.autoPairs && rect == nil && !text.isEmpty && model.typePairs(text) {
+            afterEdit()
         } else {
             replaceSelections(with: text, kind: .typing)
         }
@@ -108,6 +110,14 @@ extension EditorView: NSTextInputClient {
         let loc = max(0, min(range.location, total))
         let end = min(total, loc + min(range.length, 20_000))
         actualRange?.pointee = NSRange(location: loc, length: end - loc)
+        return NSAttributedString(string: text(utf16: NSRange(location: loc, length: end - loc)), attributes: [.font: metrics.font])
+    }
+
+    /// Text of a range in the document with the marked text in it.
+    func text(utf16 range: NSRange) -> String {
+        let total = model.table.utf16Length + (marked.map { ($0.text as NSString).length } ?? 0)
+        let loc = max(0, min(range.location, total))
+        let end = min(total, loc + range.length)
         var s = ""
         if let m = marked {
             let ms = model.table.utf16Offset(at: m.start)
@@ -120,7 +130,7 @@ extension EditorView: NSTextInputClient {
         } else {
             s = modelString(utf16: loc..<end)
         }
-        return NSAttributedString(string: s, attributes: [.font: metrics.font])
+        return s
     }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
@@ -386,6 +396,7 @@ extension EditorView: NSTextInputClient {
 
     override func deleteBackward(_ sender: Any?) {
         if rect != nil { rectDelete(backward: true); return }
+        if settings.autoPairs && model.typePairs("") { afterEdit(); return }
         deleteRanges(model.selections.map { s in
             if !s.isEmpty { return s.range }
             if softTabs, let r = softTabDeletion(s.head) { return r }

@@ -4,6 +4,10 @@ import Foundation
 public enum TokenType: String, Codable, CaseIterable, Sendable {
     case plain, keyword, type, constant, string, comment, number, function, attribute, tag, heading,
          emphasis, link, `operator`, variable, preprocessor, regexp
+
+    private static let indices = Dictionary(uniqueKeysWithValues: allCases.enumerated().map { ($1, UInt8($0)) })
+    /// Position in `allCases`.
+    public var index: UInt8 { TokenType.indices[self]! }
 }
 
 /// A delimited span: comments, strings, headings… An empty `end` means "until end of line".
@@ -102,7 +106,9 @@ public final class SyntaxHighlighter {
 
     public var validLines: Int { lw_highlighter_valid_lines(raw) }
 
-    public func apply(_ change: TextChange) { lw_highlighter_invalidate(raw, cSize(change.firstLine)) }
+    public func apply(_ change: TextChange) {
+        lw_highlighter_apply(raw, LWChange(first_line: cSize(change.firstLine), old_last_line: cSize(change.oldLastLine), new_last_line: cSize(change.newLastLine)))
+    }
 
     public func reset() { lw_highlighter_reset(raw) }
 

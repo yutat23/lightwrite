@@ -7,6 +7,14 @@ extension NSPasteboard {
         ? NSPasteboard.general : NSPasteboard.withUniqueName()
 }
 
+extension String {
+    /// The document model holds LF only.
+    var normalizedNewlines: String {
+        guard utf8.contains(13) else { return self }
+        return replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+}
+
 extension NSPasteboard.PasteboardType {
     static let lightwriteRect = NSPasteboard.PasteboardType("com.lightwrite.rectangular")
     static let lightwriteLine = NSPasteboard.PasteboardType("com.lightwrite.fullline")
@@ -23,6 +31,8 @@ extension EditorView: NSMenuItemValidation {
             case #selector(undo(_:)), #selector(redo(_:)), #selector(cut(_:)), #selector(paste(_:)), #selector(delete(_:)),
                  #selector(shiftLeft(_:)), #selector(shiftRight(_:)), #selector(toggleComment(_:)),
                  #selector(duplicateLine(_:)), #selector(deleteLine(_:)), #selector(moveLineUp(_:)), #selector(moveLineDown(_:)),
+                 #selector(joinLines(_:)), #selector(sortLinesDescending(_:)), #selector(reverseLines(_:)),
+                 #selector(tabsToSpaces(_:)), #selector(spacesToTabs(_:)),
                  #selector(sortLines(_:)), #selector(removeDuplicateLines(_:)), #selector(trimTrailingWhitespace(_:)),
                  #selector(uppercaseWord(_:)), #selector(lowercaseWord(_:)), #selector(capitalizeWord(_:)),
                  #selector(toHalfWidth(_:)), #selector(toFullWidth(_:)): return false
@@ -97,8 +107,7 @@ extension EditorView: NSMenuItemValidation {
     @objc func paste(_ sender: Any?) {
         guard !model.isReadOnly else { return }
         let pb = NSPasteboard.lightWrite
-        guard var text = pb.string(forType: .string) else { return }
-        text = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard let text = pb.string(forType: .string)?.normalizedNewlines else { return }
         let types = pb.types ?? []
         if types.contains(.lightwriteRect) || types.contains(.columnSelect) {
             rectPaste(text)
@@ -111,13 +120,9 @@ extension EditorView: NSMenuItemValidation {
         let sels = model.selections
         if types.contains(.lightwriteLine) && sels.allSatisfy(\.isEmpty) {
             // Whole-line paste goes above the caret line.
-            let starts = Set(sels.map { lineStart(table.line(at: $0.head)) })
-            let edits = starts.sorted().map { TextEdit($0..<$0, text) }
-            let n = text.utf8.count
-            let newSels = sels.map { s -> Selection in
-                let shift = starts.filter { $0 <= s.head }.count * n
-                return Selection(s.head + shift)
-            }
+            let edits = Set(sels.map { lineStart(table.line(at: $0.head)) }).sorted().map { TextEdit($0..<$0, text) }
+            let map = OffsetMap(edits)
+            let newSels = sels.map { map.map($0, afterInsertions: true) }
             model.apply(edits, kind: .other) { _ in newSels }
             afterEdit()
             return
@@ -156,26 +161,12 @@ extension EditorView: NSMenuItemValidation {
         return out
     }
 
-    func mapOffset(_ off: Int, through edits: [TextEdit]) -> Int {
-        var delta = 0
-        for e in edits.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
-            let n = e.text.utf8.count
-            if off >= e.range.upperBound && !(e.range.isEmpty && off == e.range.lowerBound) {
-                delta += n - e.range.count
-            } else if off > e.range.lowerBound {
-                return e.range.lowerBound + delta + min(off - e.range.lowerBound, n)
-            } else {
-                break
-            }
-        }
-        return off + delta
-    }
-
     /// Applies edits and maps the current selections through them.
     func applyMapping(_ edits: [TextEdit]) {
         guard !edits.isEmpty else { return }
         let sels = model.selections
-        let mapped = sels.map { Selection(anchor: mapOffset($0.anchor, through: edits), head: mapOffset($0.head, through: edits)) }
+        let map = OffsetMap(edits)
+        let mapped = sels.map { map.map($0) }
         model.apply(edits, kind: .other) { _ in mapped }
         afterEdit()
     }
@@ -200,12 +191,9 @@ extension EditorView: NSMenuItemValidation {
             let a = lineStart(b.lowerBound), end = table.lineEnd(b.upperBound)
             edits.append(TextEdit(a..<a, table.string(in: a..<end) + "\n"))
         }
-        let sels = model.selections
-        let mapped = sels.map { s -> Selection in
-            var shift = 0
-            for (i, b) in blocks.enumerated() where lineStart(b.lowerBound) <= s.range.lowerBound {
-                shift += edits[i].text.utf8.count
-            }
+        let map = OffsetMap(edits)
+        let mapped = model.selections.map { s -> Selection in
+            let shift = map.map(s.range.lowerBound, afterInsertions: true) - s.range.lowerBound
             return Selection(anchor: s.anchor + shift, head: s.head + shift)
         }
         model.apply(edits, kind: .other) { _ in mapped }
@@ -222,7 +210,7 @@ extension EditorView: NSMenuItemValidation {
         if up && blocks[0].lowerBound == 0 { NSSound.beep(); return }
         if !up && blocks.last!.upperBound >= table.lineFeeds { NSSound.beep(); return }
         var edits: [TextEdit] = []
-        var shifts: [(ClosedRange<Int>, Int)] = []
+        var shifts: [(end: Int, shift: Int)] = []  // by block, in order
         for b in blocks {
             let a = lineStart(b.lowerBound), end = table.lineEnd(b.upperBound)
             let text = table.string(in: a..<end)
@@ -230,16 +218,16 @@ extension EditorView: NSMenuItemValidation {
                 let pa = lineStart(b.lowerBound - 1)
                 let prev = table.string(in: pa..<(a - 1))
                 edits.append(TextEdit(pa..<end, text + "\n" + prev))
-                shifts.append((a...end, -(prev.utf8.count + 1)))
+                shifts.append((end, -(prev.utf8.count + 1)))
             } else {
                 let ne = table.lineEnd(b.upperBound + 1)
                 let next = table.string(in: (end + 1)..<ne)
                 edits.append(TextEdit(a..<ne, next + "\n" + text))
-                shifts.append((a...end, next.utf8.count + 1))
+                shifts.append((end, next.utf8.count + 1))
             }
         }
         let mapped = model.selections.map { s -> Selection in
-            let shift = shifts.first { $0.0.contains(s.range.lowerBound) }?.1 ?? 0
+            let shift = shifts[shifts.partitionPoint { $0.end < s.range.lowerBound }].shift
             return Selection(anchor: s.anchor + shift, head: s.head + shift)
         }
         model.apply(edits, kind: .other) { _ in mapped }
@@ -256,17 +244,11 @@ extension EditorView: NSMenuItemValidation {
             }
         }
         let sels = model.selections
-        let mapped = sels.map { s -> Selection in
-            // Keep selections anchored to their text; carets at line start move with the indent.
-            Selection(anchor: mapOffset(s.anchor, through: edits) + (isInsertPoint(s.anchor, edits) ? unit.utf8.count : 0),
-                      head: mapOffset(s.head, through: edits) + (isInsertPoint(s.head, edits) ? unit.utf8.count : 0))
-        }
+        // Keep selections anchored to their text; carets at line start move with the indent.
+        let map = OffsetMap(edits)
+        let mapped = sels.map { map.map($0, afterInsertions: true) }
         model.apply(edits, kind: .other) { _ in mapped }
         afterEdit()
-    }
-
-    private func isInsertPoint(_ off: Int, _ edits: [TextEdit]) -> Bool {
-        edits.contains { $0.range.isEmpty && $0.range.lowerBound == off }
     }
 
     @objc func shiftLeft(_ sender: Any?) {
@@ -336,6 +318,31 @@ extension EditorView: NSMenuItemValidation {
     }
 
     @objc func sortLines(_ sender: Any?) { transformLines { $0.sorted { $0.localizedStandardCompare($1) == .orderedAscending } } }
+    @objc func sortLinesDescending(_ sender: Any?) {
+        transformLines { $0.sorted { $0.localizedStandardCompare($1) == .orderedDescending } }
+    }
+    @objc func reverseLines(_ sender: Any?) { transformLines { $0.reversed() } }
+
+    @objc func joinLines(_ sender: Any?) {
+        rect = nil
+        if model.joinLines() { afterEdit() } else { NSSound.beep() }
+    }
+
+    @objc func tabsToSpaces(_ sender: Any?) { reindent(tabs: false) }
+    @objc func spacesToTabs(_ sender: Any?) { reindent(tabs: true) }
+
+    /// Gives each line an indent of the same width in tabs (and spaces for the rest) or in spaces only.
+    private func reindent(tabs: Bool) {
+        let tab = layout.params.tabWidth
+        transformLines { $0.map { line in
+            let indent = line.utf8.prefix { $0 == 32 || $0 == 9 }
+            let width = indent.reduce(0) { w, b in b == 9 ? (w / tab + 1) * tab : w + 1 }
+            let new = tabs ? String(repeating: "\t", count: width / tab) + String(repeating: " ", count: width % tab)
+                : String(repeating: " ", count: width)
+            return new + line[indent.endIndex...]
+        } }
+    }
+
     @objc func removeDuplicateLines(_ sender: Any?) {
         transformLines { lines in
             var seen = Set<String>()
@@ -380,15 +387,72 @@ extension EditorView: NSMenuItemValidation {
         let snap = TextSnapshot(table)
         let m = regex.makeMatcher()
         var from = primary.range.upperBound
-        for _ in 0..<2 {
+        let selected = Set(model.selections.map(\.range))
+        for _ in 0...selected.count {
             guard let r = TextSearch.findNext(m, in: snap, from: from, wrap: true) else { return }
-            if !model.selections.contains(where: { $0.range == r }) {
+            if !selected.contains(r) {
                 setSelections(model.selections + [Selection(r)])
                 return
             }
             from = r.upperBound
         }
         NSSound.beep()
+    }
+
+    /// More places than this are not all selected.
+    private var maxOccurrences: Int { 100_000 }
+
+    /// Selects every place of the selected text, or of the word at the caret.
+    @objc func selectAllOccurrences(_ sender: Any?) {
+        rect = nil
+        guard var primary = model.selections.last?.range else { return }
+        if primary.isEmpty { primary = TextNavigation.wordRange(table, at: primary.lowerBound) }
+        guard !primary.isEmpty, let regex = try? Regex(table.string(in: primary), options: SearchOptions(caseSensitive: true)) else {
+            NSSound.beep()
+            return
+        }
+        let found = TextSearch.findAll(regex, in: TextSnapshot(table), limit: maxOccurrences)
+        guard found.total <= maxOccurrences else {
+            NSSound.beep()
+            (delegate as? EditorWindowController)?.statusBar.flash("一致が \(found.total) 件あります。\(maxOccurrences) 件まで選択できます")
+            return
+        }
+        // The one selected before stays the primary selection; the view stays where it is.
+        var ranges = found.ranges
+        let at = ranges.partitionPoint { $0.upperBound <= primary.lowerBound }
+        if at < ranges.count { ranges.append(ranges.remove(at: at)) }
+        setSelections(ranges.map { Selection($0) }, scroll: false)
+    }
+
+    /// How far the commands look for a bracket's partner.
+    private var bracketLimit: Int { 64 << 20 }
+
+    /// Moves each caret at a bracket to its partner; others go to the end of the pair around them.
+    @objc func goToBracket(_ sender: Any?) {
+        var found = false
+        let sels = model.selections.map { s -> Selection in
+            let to: Int?
+            if let p = BracketPair.matching(table, at: s.head, limit: bracketLimit) {
+                to = s.head < p.close.lowerBound ? p.close.lowerBound : p.open.lowerBound
+            } else {
+                to = BracketPair.enclosing(table, s.head..<s.head, limit: bracketLimit)?.close.lowerBound
+            }
+            if to != nil { found = true }
+            return to.map { Selection($0) } ?? s
+        }
+        if found { setSelections(sels) } else { NSSound.beep() }
+    }
+
+    /// Selects the text between the brackets around each selection, or with the brackets if that is selected.
+    @objc func selectInBrackets(_ sender: Any?) {
+        var found = false
+        let sels = model.selections.map { s -> Selection in
+            guard let p = BracketPair.enclosing(table, s.range, limit: bracketLimit) else { return s }
+            found = true
+            let inner = p.open.upperBound..<p.close.lowerBound
+            return Selection(inner == s.range ? p.open.lowerBound..<p.close.upperBound : inner)
+        }
+        if found { setSelections(sels, scroll: false) } else { NSSound.beep() }
     }
 
     // MARK: Rectangular selection

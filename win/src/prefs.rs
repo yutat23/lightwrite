@@ -44,7 +44,7 @@ const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 30;
 const TIMER_RELOAD_RETRY: usize = 1;
 
 const CLIENT_W_DIP: i32 = 612;
-const CLIENT_H_DIP: i32 = 444;
+const CLIENT_H_DIP: i32 = 496;
 const NAV_W_DIP: i32 = 136;
 const NAV_ITEM_H_DIP: i32 = 34;
 
@@ -89,12 +89,17 @@ pub const ID_INV_FULLWIDTH: u16 = 147;
 pub const ID_INV_NEWLINES: u16 = 148;
 pub const ID_INV_EOF: u16 = 149;
 pub const ID_ALWAYS_SCROLL_BARS: u16 = 150;
+pub const ID_AUTO_PAIRS: u16 = 151;
+pub const ID_BRACKETS: u16 = 152;
+pub const ID_SAME_WORD: u16 = 153;
 // Tab 2: ファイル
 pub const ID_DEFAULT_ENCODING: u16 = 160;
 pub const ID_DEFAULT_EOL: u16 = 161;
 pub const ID_SHOW_STATUS_BAR: u16 = 162;
 pub const ID_LARGE_FILE_EDIT: u16 = 163;
 pub const ID_LARGE_FILE_UD: u16 = 164;
+pub const ID_TRIM_ON_SAVE: u16 = 165;
+pub const ID_FINAL_NEWLINE: u16 = 166;
 // Tab 3: 詳細
 pub const ID_OPEN_SETTINGS_JSON: u16 = 180;
 pub const ID_OPEN_THEMES_DIR: u16 = 181;
@@ -226,6 +231,7 @@ struct Controls {
     tab_width_ud: HWND,
     soft_tabs: HWND,
     auto_indent: HWND,
+    auto_pairs: HWND,
     grp_display: HWND,
     wrap_lines: HWND,
     line_numbers: HWND,
@@ -235,6 +241,8 @@ struct Controls {
     caret_blink: HWND,
     scroll_past_end: HWND,
     always_scroll_bars: HWND,
+    brackets: HWND,
+    same_word: HWND,
     page_guide: HWND,
     page_guide_edit: HWND,
     page_guide_ud: HWND,
@@ -254,7 +262,10 @@ struct Controls {
     lbl_eol: HWND,
     default_eol: HWND,
     grp_window: HWND,
+    grp_saving: HWND,
     show_status_bar: HWND,
+    trim_on_save: HWND,
+    final_newline: HWND,
     grp_large_file: HWND,
     lbl_large_file: HWND,
     large_file_edit: HWND,
@@ -278,7 +289,7 @@ struct Controls {
 }
 
 impl Controls {
-    fn headings(&self) -> [HWND; 12] {
+    fn headings(&self) -> [HWND; 13] {
         [
             self.grp_theme,
             self.grp_font,
@@ -287,6 +298,7 @@ impl Controls {
             self.grp_invisibles,
             self.grp_new_doc,
             self.grp_window,
+            self.grp_saving,
             self.grp_large_file,
             self.grp_json,
             self.grp_themes_adv,
@@ -339,6 +351,7 @@ impl Controls {
             self.tab_width_edit,
             self.soft_tabs,
             self.auto_indent,
+            self.auto_pairs,
             self.wrap_lines,
             self.line_numbers,
             self.ruler,
@@ -347,6 +360,8 @@ impl Controls {
             self.caret_blink,
             self.scroll_past_end,
             self.always_scroll_bars,
+            self.brackets,
+            self.same_word,
             self.page_guide,
             self.page_guide_edit,
             self.lbl_page_guide_unit,
@@ -362,6 +377,8 @@ impl Controls {
             self.lbl_eol,
             self.default_eol,
             self.show_status_bar,
+            self.trim_on_save,
+            self.final_newline,
             self.lbl_large_file,
             self.large_file_edit,
             self.lbl_large_file_unit,
@@ -379,7 +396,7 @@ impl Controls {
     }
 
     /// Every control with the theme it takes in dark mode (`darkmode::apply_control`).
-    fn themed_parts(&self) -> [(HWND, darkmode::Part); 45] {
+    fn themed_parts(&self) -> [(HWND, darkmode::Part); 50] {
         use darkmode::Part::{Button, ComboBox, Edit, Scrolling, Spin};
         [
             (self.nav, Scrolling),
@@ -398,6 +415,7 @@ impl Controls {
             (self.tab_width_ud, Spin),
             (self.soft_tabs, Button),
             (self.auto_indent, Button),
+            (self.auto_pairs, Button),
             (self.wrap_lines, Button),
             (self.line_numbers, Button),
             (self.ruler, Button),
@@ -406,6 +424,8 @@ impl Controls {
             (self.caret_blink, Button),
             (self.scroll_past_end, Button),
             (self.always_scroll_bars, Button),
+            (self.brackets, Button),
+            (self.same_word, Button),
             (self.page_guide, Button),
             (self.page_guide_edit, Edit),
             (self.page_guide_ud, Spin),
@@ -418,6 +438,8 @@ impl Controls {
             (self.default_encoding, ComboBox),
             (self.default_eol, ComboBox),
             (self.show_status_bar, Button),
+            (self.trim_on_save, Button),
+            (self.final_newline, Button),
             (self.large_file_edit, Edit),
             (self.large_file_ud, Spin),
             (self.btn_open_json, Button),
@@ -462,6 +484,7 @@ impl Controls {
             ID_TAB_WIDTH_UD => self.tab_width_ud,
             ID_SOFT_TABS => self.soft_tabs,
             ID_AUTO_INDENT => self.auto_indent,
+            ID_AUTO_PAIRS => self.auto_pairs,
             ID_WRAP_LINES => self.wrap_lines,
             ID_LINE_NUMBERS => self.line_numbers,
             ID_RULER => self.ruler,
@@ -471,6 +494,8 @@ impl Controls {
             ID_PAGE_GUIDE_UD => self.page_guide_ud,
             ID_SCROLL_PAST_END => self.scroll_past_end,
             ID_ALWAYS_SCROLL_BARS => self.always_scroll_bars,
+            ID_BRACKETS => self.brackets,
+            ID_SAME_WORD => self.same_word,
             ID_MINIMAP => self.minimap,
             ID_CARET_BLINK => self.caret_blink,
             ID_CARET_WIDTH => self.caret_width,
@@ -482,6 +507,8 @@ impl Controls {
             ID_DEFAULT_ENCODING => self.default_encoding,
             ID_DEFAULT_EOL => self.default_eol,
             ID_SHOW_STATUS_BAR => self.show_status_bar,
+            ID_TRIM_ON_SAVE => self.trim_on_save,
+            ID_FINAL_NEWLINE => self.final_newline,
             ID_LARGE_FILE_EDIT => self.large_file_edit,
             ID_LARGE_FILE_UD => self.large_file_ud,
             ID_OPEN_SETTINGS_JSON => self.btn_open_json,
@@ -1369,6 +1396,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
         let tab_width_ud = updown(p1, ID_TAB_WIDTH_UD)?;
         let soft_tabs = check(p1, "タブの代わりにスペースを入力", ID_SOFT_TABS)?;
         let auto_indent = check(p1, "自動インデント", ID_AUTO_INDENT)?;
+        let auto_pairs = check(p1, "括弧と引用符を対で入力", ID_AUTO_PAIRS)?;
 
         let grp_display = group(p1, "表示")?;
         let wrap_lines = check(p1, "右端で折り返す", ID_WRAP_LINES)?;
@@ -1379,6 +1407,8 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
         let caret_blink = check(p1, "カーソルを点滅", ID_CARET_BLINK)?;
         let scroll_past_end = check(p1, "最終行より下までスクロール", ID_SCROLL_PAST_END)?;
         let always_scroll_bars = check(p1, "スクロールバーを常に表示", ID_ALWAYS_SCROLL_BARS)?;
+        let brackets = check(p1, "対応する括弧を強調", ID_BRACKETS)?;
+        let same_word = check(p1, "選択した単語と同じ語を強調", ID_SAME_WORD)?;
         let page_guide = check(p1, "ページガイドを表示", ID_PAGE_GUIDE)?;
         let page_guide_edit = num_edit(p1, ID_PAGE_GUIDE_EDIT)?;
         let page_guide_ud = updown(p1, ID_PAGE_GUIDE_UD)?;
@@ -1403,6 +1433,9 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
 
         let grp_window = group(p2, "ウィンドウ")?;
         let show_status_bar = check(p2, "ステータスバーを表示", ID_SHOW_STATUS_BAR)?;
+        let grp_saving = group(p2, "保存時")?;
+        let trim_on_save = check(p2, "行末の空白を削除（Markdown 以外）", ID_TRIM_ON_SAVE)?;
+        let final_newline = check(p2, "最終行の終わりに改行を付ける", ID_FINAL_NEWLINE)?;
 
         let grp_large_file = group(p2, "大きなファイル")?;
         let lbl_large_file = label(p2, "大きなファイルの基準:")?;
@@ -1470,6 +1503,7 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
             tab_width_ud,
             soft_tabs,
             auto_indent,
+            auto_pairs,
             grp_display,
             wrap_lines,
             line_numbers,
@@ -1479,6 +1513,8 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
             caret_blink,
             scroll_past_end,
             always_scroll_bars,
+            brackets,
+            same_word,
             page_guide,
             page_guide_edit,
             page_guide_ud,
@@ -1497,7 +1533,10 @@ unsafe fn create_children(parent: HWND, instance: HINSTANCE, dpi: u32) -> Result
             lbl_eol,
             default_eol,
             grp_window,
+            grp_saving,
             show_status_bar,
+            trim_on_save,
+            final_newline,
             grp_large_file,
             lbl_large_file,
             large_file_edit,
@@ -1715,30 +1754,33 @@ fn layout_children(hwnd: HWND) {
         mv(c.tab_width_ud, fx + sc(56), sc(46), ud_w, rh);
         mv(c.soft_tabs, lx, sc(80), half_w + sc(24), ch_h);
         mv(c.auto_indent, col2_x + sc(24), sc(80), half_w - sc(24), ch_h);
+        mv(c.auto_pairs, lx, sc(106), cw_in, ch_h);
 
-        mv(c.grp_display, lx, sc(118), cw_in, hh);
-        mv(c.wrap_lines, lx, sc(148), half_w, ch_h);
-        mv(c.line_numbers, col2_x, sc(148), half_w, ch_h);
-        mv(c.ruler, lx, sc(174), half_w, ch_h);
-        mv(c.current_line, col2_x, sc(174), half_w, ch_h);
-        mv(c.minimap, lx, sc(200), half_w, ch_h);
-        mv(c.caret_blink, col2_x, sc(200), half_w, ch_h);
-        mv(c.scroll_past_end, lx, sc(226), half_w, ch_h);
-        mv(c.always_scroll_bars, col2_x, sc(226), half_w, ch_h);
-        mv(c.page_guide, lx, sc(256), sc(166), ch_h);
-        mv(c.page_guide_edit, lx + sc(172), sc(254), sc(60), rh);
-        mv(c.page_guide_ud, lx + sc(232), sc(254), ud_w, rh);
-        mv(c.lbl_page_guide_unit, lx + sc(256), sc(254), sc(110), rh);
-        mv(c.lbl_caret_width, lx, sc(288), lw, rh);
-        mv(c.caret_width, fx, sc(288), sc(140), cb_h);
+        mv(c.grp_display, lx, sc(144), cw_in, hh);
+        mv(c.wrap_lines, lx, sc(174), half_w, ch_h);
+        mv(c.line_numbers, col2_x, sc(174), half_w, ch_h);
+        mv(c.ruler, lx, sc(200), half_w, ch_h);
+        mv(c.current_line, col2_x, sc(200), half_w, ch_h);
+        mv(c.minimap, lx, sc(226), half_w, ch_h);
+        mv(c.caret_blink, col2_x, sc(226), half_w, ch_h);
+        mv(c.scroll_past_end, lx, sc(252), half_w, ch_h);
+        mv(c.always_scroll_bars, col2_x, sc(252), half_w, ch_h);
+        mv(c.brackets, lx, sc(278), half_w, ch_h);
+        mv(c.same_word, col2_x, sc(278), half_w, ch_h);
+        mv(c.page_guide, lx, sc(308), sc(166), ch_h);
+        mv(c.page_guide_edit, lx + sc(172), sc(306), sc(60), rh);
+        mv(c.page_guide_ud, lx + sc(232), sc(306), ud_w, rh);
+        mv(c.lbl_page_guide_unit, lx + sc(256), sc(306), sc(110), rh);
+        mv(c.lbl_caret_width, lx, sc(340), lw, rh);
+        mv(c.caret_width, fx, sc(340), sc(140), cb_h);
 
         let third_w = cw_in / 3;
-        mv(c.grp_invisibles, lx, sc(330), cw_in, hh);
-        mv(c.inv_tabs, lx, sc(360), third_w, ch_h);
-        mv(c.inv_spaces, lx + third_w, sc(360), third_w, ch_h);
-        mv(c.inv_fullwidth, lx + third_w * 2, sc(360), third_w, ch_h);
-        mv(c.inv_newlines, lx, sc(386), third_w, ch_h);
-        mv(c.inv_eof, lx + third_w, sc(386), third_w, ch_h);
+        mv(c.grp_invisibles, lx, sc(382), cw_in, hh);
+        mv(c.inv_tabs, lx, sc(412), third_w, ch_h);
+        mv(c.inv_spaces, lx + third_w, sc(412), third_w, ch_h);
+        mv(c.inv_fullwidth, lx + third_w * 2, sc(412), third_w, ch_h);
+        mv(c.inv_newlines, lx, sc(438), third_w, ch_h);
+        mv(c.inv_eof, lx + third_w, sc(438), third_w, ch_h);
 
         // --- Page 2: ファイル ---
         mv(c.grp_new_doc, lx, sc(16), cw_in, hh);
@@ -1756,6 +1798,10 @@ fn layout_children(hwnd: HWND) {
         mv(c.large_file_ud, lx + sc(228), sc(220), ud_w, rh);
         mv(c.lbl_large_file_unit, lx + sc(252), sc(220), sc(110), rh);
         mv(c.lbl_large_file_note, lx, sc(252), cw_in, sc(44));
+
+        mv(c.grp_saving, lx, sc(308), cw_in, hh);
+        mv(c.trim_on_save, lx, sc(338), cw_in, ch_h);
+        mv(c.final_newline, lx, sc(364), cw_in, ch_h);
 
         // --- Page 3: 詳細 ---
         let bh = sc(28);
@@ -1865,6 +1911,7 @@ fn sync_from_settings(hwnd: HWND) {
     set_updown_pos(c.tab_width_ud, (s.tab_width as i32).clamp(1, 16));
     set_checked(c.soft_tabs, s.soft_tabs);
     set_checked(c.auto_indent, s.auto_indent);
+    set_checked(c.auto_pairs, s.auto_pairs);
 
     set_checked(c.wrap_lines, s.wrap_lines);
     set_checked(c.line_numbers, s.show_line_numbers);
@@ -1874,6 +1921,8 @@ fn sync_from_settings(hwnd: HWND) {
     set_checked(c.caret_blink, s.caret_blink);
     set_checked(c.scroll_past_end, s.scroll_past_end);
     set_checked(c.always_scroll_bars, s.always_show_scroll_bars);
+    set_checked(c.brackets, s.highlight_brackets);
+    set_checked(c.same_word, s.highlight_same_word);
     set_checked(c.page_guide, s.show_page_guide);
     set_updown_pos(c.page_guide_ud, (s.page_guide_column as i32).clamp(20, 400));
     unsafe {
@@ -1911,6 +1960,8 @@ fn sync_from_settings(hwnd: HWND) {
     combo_select(c.default_eol, eol_idx);
 
     set_checked(c.show_status_bar, s.show_status_bar);
+    set_checked(c.trim_on_save, s.trim_on_save);
+    set_checked(c.final_newline, s.final_newline_on_save);
     set_updown_pos(
         c.large_file_ud,
         (s.large_file_threshold_mb as i32).clamp(1, 2048),
@@ -2034,6 +2085,10 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
                 let on = is_checked(c.auto_indent);
                 settings::update(|s| s.auto_indent = on);
             }
+            ID_AUTO_PAIRS => {
+                let on = is_checked(c.auto_pairs);
+                settings::update(|s| s.auto_pairs = on);
+            }
             ID_WRAP_LINES => {
                 let on = is_checked(c.wrap_lines);
                 settings::update(|s| s.wrap_lines = on);
@@ -2066,6 +2121,14 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
                 let on = is_checked(c.always_scroll_bars);
                 settings::update(|s| s.always_show_scroll_bars = on);
             }
+            ID_BRACKETS => {
+                let on = is_checked(c.brackets);
+                settings::update(|s| s.highlight_brackets = on);
+            }
+            ID_SAME_WORD => {
+                let on = is_checked(c.same_word);
+                settings::update(|s| s.highlight_same_word = on);
+            }
             ID_MINIMAP => {
                 let on = is_checked(c.minimap);
                 settings::update(|s| s.show_minimap = on);
@@ -2097,6 +2160,14 @@ fn handle_command(hwnd: HWND, id: u16, code: u16) {
             ID_SHOW_STATUS_BAR => {
                 let on = is_checked(c.show_status_bar);
                 settings::update(|s| s.show_status_bar = on);
+            }
+            ID_TRIM_ON_SAVE => {
+                let on = is_checked(c.trim_on_save);
+                settings::update(|s| s.trim_on_save = on);
+            }
+            ID_FINAL_NEWLINE => {
+                let on = is_checked(c.final_newline);
+                settings::update(|s| s.final_newline_on_save = on);
             }
             ID_OPEN_SETTINGS_JSON => {
                 if let Ok(path) = settings::ensure_settings_file() {

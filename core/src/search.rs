@@ -280,6 +280,14 @@ impl Matcher {
     /// First match starting at or after `from` and no later than `start_limit`. `subject` is the
     /// whole text, so anchors and lookbehind see the real context.
     pub fn find_at(&mut self, subject: &[u8], from: usize, start_limit: Option<usize>, not_empty_at_start: bool) -> Option<Match> {
+        let mut found = Match { groups: Vec::new() };
+        let count = self.run(subject, from, start_limit, not_empty_at_start)?;
+        self.read_groups(count, &mut found);
+        Some(found)
+    }
+
+    /// Runs one search. The number of groups PCRE2 reports; the match itself stays in the match data.
+    fn run(&mut self, subject: &[u8], from: usize, start_limit: Option<usize>, not_empty_at_start: bool) -> Option<usize> {
         self.last_error = None;
         if from > subject.len() {
             self.last_error = Some(error_message(sys::PCRE2_ERROR_BADOFFSET));
@@ -299,16 +307,20 @@ impl Matcher {
             }
             return None;
         }
-        let n = self.regex.capture_count + 1;
+        Some(rc as usize)
+    }
+
+    /// Offsets of the last match: start and end of each group.
+    fn offsets(&self) -> &[usize] {
         // SAFETY: the ovector of match data created from this pattern has room for every group.
-        let ov = unsafe { std::slice::from_raw_parts(sys::pcre2_get_ovector_pointer_8(self.match_data), 2 * n) };
-        let groups = (0..n)
-            .map(|i| {
-                let (a, b) = (ov[2 * i], ov[2 * i + 1]);
-                (a != sys::PCRE2_UNSET && (i == 0 || i < rc as usize)).then_some(a..b)
-            })
-            .collect();
-        Some(Match { groups })
+        unsafe { std::slice::from_raw_parts(sys::pcre2_get_ovector_pointer_8(self.match_data), 2 * (self.regex.capture_count + 1)) }
+    }
+
+    fn read_groups(&self, count: usize, out: &mut Match) {
+        out.groups.clear();
+        out.groups.extend(self.offsets().chunks_exact(2).enumerate().map(|(i, ab)| {
+            (ab[0] != sys::PCRE2_UNSET && (i == 0 || i < count)).then_some(ab[0]..ab[1])
+        }));
     }
 
     /// Matches `range` (exact start and end byte offsets) against `subject`, preserving full
@@ -327,7 +339,20 @@ impl Matcher {
 
     /// Calls `body` for each match starting in `range` until it returns false, handling empty
     /// matches. Searches in 4 MiB windows so `should_stop` is checked regularly.
-    pub fn for_each_match(&mut self, subject: &[u8], range: Range<usize>, mut should_stop: impl FnMut() -> bool, mut body: impl FnMut(&Match) -> bool) {
+    pub fn for_each_match(&mut self, subject: &[u8], range: Range<usize>, should_stop: impl FnMut() -> bool, mut body: impl FnMut(&Match) -> bool) {
+        let mut found = Match { groups: Vec::new() };
+        self.walk(subject, range, should_stop, |m, count, _| {
+            m.read_groups(count, &mut found);
+            body(&found)
+        });
+    }
+
+    /// Like [`Self::for_each_match`] for callers that need no capture groups.
+    pub fn for_each_range(&mut self, subject: &[u8], range: Range<usize>, should_stop: impl FnMut() -> bool, mut body: impl FnMut(Range<usize>) -> bool) {
+        self.walk(subject, range, should_stop, |_, _, r| body(r));
+    }
+
+    fn walk(&mut self, subject: &[u8], range: Range<usize>, mut should_stop: impl FnMut() -> bool, mut body: impl FnMut(&Self, usize, Range<usize>) -> bool) {
         const WINDOW: usize = 4 << 20;
         let mut pos = range.start;
         let mut not_empty = false;
@@ -336,7 +361,7 @@ impl Matcher {
                 return;
             }
             let limit = range.end.min(pos + WINDOW);
-            let Some(m) = self.find_at(subject, pos, Some(limit), not_empty) else {
+            let Some(count) = self.run(subject, pos, Some(limit), not_empty) else {
                 if self.last_error.is_some() || limit >= range.end {
                     return;
                 }
@@ -347,10 +372,10 @@ impl Matcher {
                 not_empty = false;
                 continue;
             };
-            if !body(&m) {
+            let r = self.offsets()[0]..self.offsets()[1];
+            if !body(self, count, r.clone()) {
                 return;
             }
-            let r = m.range();
             not_empty = r.is_empty();
             pos = r.end;
         }
@@ -651,8 +676,7 @@ fn last_match(m: &mut Matcher, s: &TextSnapshot, range: Range<usize>, cancel: Op
             lo -= 1;
         }
         let mut last = None;
-        m.for_each_match(text, lo..hi - 1, || cancel.is_some_and(CancelToken::is_cancelled), |found| {
-            let r = found.range();
+        m.for_each_range(text, lo..hi - 1, || cancel.is_some_and(CancelToken::is_cancelled), |r| {
             if r.start < hi {
                 last = Some(r.clone());
             }
@@ -677,8 +701,7 @@ pub fn find_all(regex: &Arc<Regex>, s: &TextSnapshot, range: Option<Range<usize>
     let mut m = regex.matcher();
     let r = range.unwrap_or(0..s.len());
     let mut out = FindAllResult::default();
-    m.for_each_match(s.as_bytes(), r.clone(), || cancel.is_some_and(CancelToken::is_cancelled), |found| {
-        let fr = found.range();
+    m.for_each_range(s.as_bytes(), r.clone(), || cancel.is_some_and(CancelToken::is_cancelled), |fr| {
         if fr.end > r.end {
             return false;
         }

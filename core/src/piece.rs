@@ -390,13 +390,94 @@ impl Leaf {
     }
 }
 
+/// Collects pieces into leaves, joining long runs of short pieces into one buffer.
+#[derive(Default)]
+struct PieceJoiner {
+    leaves: Vec<Arc<Leaf>>,
+    pieces: Vec<Piece>,
+    run: Vec<Piece>,
+    run_bytes: usize,
+}
+
+impl PieceJoiner {
+    /// A piece shorter than this costs more as a piece than as a copy.
+    const SHORT: usize = 512;
+    /// Shorter runs stay as pieces (editing with a few carets copies nothing).
+    const MIN_RUN: usize = 32;
+    const MAX_RUN_BYTES: usize = 1 << 20;
+
+    fn push(&mut self, piece: Piece) {
+        if piece.length < Self::SHORT {
+            self.run_bytes += piece.length;
+            self.run.push(piece);
+            if self.run_bytes >= Self::MAX_RUN_BYTES {
+                self.end_run();
+            }
+        } else {
+            self.end_run();
+            self.pieces.push(piece);
+        }
+        if self.pieces.len() >= PieceTable::MAX_LEAF {
+            self.end_leaves();
+        }
+    }
+
+    fn push_leaf(&mut self, leaf: &Arc<Leaf>) {
+        self.end_run();
+        self.end_leaves();
+        self.leaves.push(Arc::clone(leaf));
+    }
+
+    fn end_run(&mut self) {
+        if self.run.len() < Self::MIN_RUN {
+            self.pieces.append(&mut self.run);
+        } else {
+            let mut bytes = Vec::with_capacity(self.run_bytes);
+            let (mut line_feeds, mut utf16) = (0, 0);
+            for p in self.run.drain(..) {
+                bytes.extend_from_slice(p.as_bytes());
+                line_feeds += p.line_feeds;
+                utf16 += p.utf16;
+            }
+            let n = bytes.len();
+            let buffer = PieceBuffer::Original(Arc::new(ByteBuffer::from_vec(bytes)));
+            self.pieces.push(Piece::with_counts(buffer, 0, n, line_feeds, utf16));
+        }
+        self.run_bytes = 0;
+    }
+
+    fn end_leaves(&mut self) {
+        // Half-full leaves leave room for the edits that follow.
+        for chunk in self.pieces.chunks(PieceTable::MAX_LEAF / 2) {
+            self.leaves.push(Arc::new(Leaf::new(chunk.to_vec())));
+        }
+        self.pieces.clear();
+    }
+
+    fn finish(mut self) -> Vec<Arc<Leaf>> {
+        self.end_run();
+        self.end_leaves();
+        self.leaves
+    }
+}
+
+/// Totals of the text up to some point.
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    bytes: usize,
+    line_feeds: usize,
+    utf16: usize,
+}
+
 /// Text represented as a two-level chunked sequence of [`Piece`]s.
 ///
 /// Cloning is O(leaves) via `Arc<Leaf>` sharing, and mutations copy-on-write only
-/// the modified leaves via `Arc::make_mut`.
+/// the modified leaves via `Arc::make_mut`. Lookups find their leaf by binary search in `ends`.
 #[derive(Clone)]
 pub struct PieceTable {
     leaves: Vec<Arc<Leaf>>,
+    /// Totals through the end of each leaf.
+    ends: Vec<Totals>,
     length: usize,
     line_feeds: usize,
     utf16_length: usize,
@@ -452,6 +533,7 @@ impl PieceTable {
     pub fn new() -> Self {
         Self {
             leaves: Vec::new(),
+            ends: Vec::new(),
             length: 0,
             line_feeds: 0,
             utf16_length: 0,
@@ -469,11 +551,12 @@ impl PieceTable {
         let piece = Piece::with_counts(PieceBuffer::Original(buffer), 0, length, line_feeds, utf16);
         let mut t = Self {
             leaves: vec![Arc::new(Leaf::new(vec![piece]))],
+            ends: Vec::new(),
             length: 0,
             line_feeds: 0,
             utf16_length: 0,
         };
-        t.recount();
+        t.recount(0);
         t
     }
 
@@ -489,11 +572,12 @@ impl PieceTable {
         let piece = Piece::new(PieceBuffer::Original(buffer), range.start, range.len());
         let mut t = Self {
             leaves: vec![Arc::new(Leaf::new(vec![piece]))],
+            ends: Vec::new(),
             length: 0,
             line_feeds: 0,
             utf16_length: 0,
         };
-        t.recount();
+        t.recount(0);
         t
     }
 
@@ -549,15 +633,26 @@ impl PieceTable {
         }
     }
 
-    fn recount(&mut self) {
-        self.length = 0;
-        self.line_feeds = 0;
-        self.utf16_length = 0;
-        for l in &self.leaves {
-            self.length += l.bytes;
-            self.line_feeds += l.line_feeds;
-            self.utf16_length += l.utf16;
+    /// Brings the totals up to date after `leaves[from..]` changed.
+    fn recount(&mut self, from: usize) {
+        let from = from.min(self.ends.len()).min(self.leaves.len());
+        self.ends.truncate(from);
+        let mut t = self.before(from);
+        for l in &self.leaves[from..] {
+            t.bytes += l.bytes;
+            t.line_feeds += l.line_feeds;
+            t.utf16 += l.utf16;
+            self.ends.push(t);
         }
+        self.length = t.bytes;
+        self.line_feeds = t.line_feeds;
+        self.utf16_length = t.utf16;
+    }
+
+    /// Totals of the text before `leaf`.
+    #[inline]
+    fn before(&self, leaf: usize) -> Totals {
+        if leaf == 0 { Totals::default() } else { self.ends[leaf - 1] }
     }
 
     // --- Location ---
@@ -567,21 +662,18 @@ impl PieceTable {
     /// For `offset == self.length`, returns `(last_leaf, last_leaf.pieces.len(), 0)`.
     fn locate(&self, offset: usize) -> (usize, usize, usize) {
         debug_assert!(!self.leaves.is_empty());
-        let mut pos = 0usize;
-        for (li, leaf) in self.leaves.iter().enumerate() {
-            if offset < pos + leaf.bytes {
-                let mut p = pos;
-                for (pi, piece) in leaf.pieces.iter().enumerate() {
-                    if offset < p + piece.length {
-                        return (li, pi, offset - p);
-                    }
-                    p += piece.length;
-                }
-            }
-            pos += leaf.bytes;
+        let li = self.ends.partition_point(|t| t.bytes <= offset);
+        if li == self.leaves.len() {
+            return (li - 1, self.leaves[li - 1].pieces.len(), 0);
         }
-        let last = self.leaves.len() - 1;
-        (last, self.leaves[last].pieces.len(), 0)
+        let mut p = self.before(li).bytes;
+        for (pi, piece) in self.leaves[li].pieces.iter().enumerate() {
+            if offset < p + piece.length {
+                return (li, pi, offset - p);
+            }
+            p += piece.length;
+        }
+        unreachable!("the leaf totals cover its pieces")
     }
 
     // --- Editing ---
@@ -596,7 +688,7 @@ impl PieceTable {
         if self.leaves.is_empty() {
             let piece = store.store(bytes);
             self.leaves.push(Arc::new(Leaf::new(vec![piece])));
-            self.recount();
+            self.recount(0);
             return;
         }
         let (li, pi, inner) = self.locate(offset);
@@ -626,9 +718,7 @@ impl PieceTable {
                         leaf.bytes += n;
                         leaf.line_feeds += piece.line_feeds;
                         leaf.utf16 += piece.utf16;
-                        self.length += n;
-                        self.line_feeds += piece.line_feeds;
-                        self.utf16_length += piece.utf16;
+                        self.recount(pli);
                         return;
                     }
                     Arc::make_mut(&mut self.leaves[li]).pieces.insert(pi, piece);
@@ -656,7 +746,7 @@ impl PieceTable {
         }
         Arc::make_mut(&mut self.leaves[li]).recount();
         self.split_if_needed(li);
-        self.recount();
+        self.recount(li);
     }
 
     /// Inserts UTF-8 string `text` at byte `offset`.
@@ -673,7 +763,7 @@ impl PieceTable {
         if self.leaves.is_empty() {
             self.leaves.push(Arc::new(Leaf::new(pieces)));
             self.split_if_needed(0);
-            self.recount();
+            self.recount(0);
             return;
         }
         let (li, pi, inner) = self.locate(offset);
@@ -701,7 +791,7 @@ impl PieceTable {
         }
         Arc::make_mut(&mut self.leaves[li]).recount();
         self.split_if_needed(li);
-        self.recount();
+        self.recount(li);
     }
 
     fn split_if_needed(&mut self, li: usize) {
@@ -728,15 +818,20 @@ impl PieceTable {
         if range.is_empty() {
             return;
         }
-        let mut pos = 0usize;
-        let mut li = 0usize;
+        let first = self.ends.partition_point(|t| t.bytes <= range.start);
+        let mut li = first;
+        let mut pos = self.before(first).bytes;
+        // Leaves the range covers completely go in one step.
+        let mut gone = first;
+        while gone < self.leaves.len() && self.before(gone).bytes >= range.start && self.ends[gone].bytes <= range.end {
+            gone += 1;
+        }
+        if gone > first {
+            pos = self.ends[gone - 1].bytes;
+            self.leaves.drain(first..gone);
+        }
         while li < self.leaves.len() && pos < range.end {
             let leaf_len = self.leaves[li].bytes;
-            if pos + leaf_len <= range.start {
-                pos += leaf_len;
-                li += 1;
-                continue;
-            }
             let mut kept = Vec::with_capacity(self.leaves[li].pieces.len() + 1);
             let mut p = pos;
             for piece in &self.leaves[li].pieces {
@@ -769,8 +864,8 @@ impl PieceTable {
                 li += 1;
             }
         }
-        self.merge_small_leaves();
-        self.recount();
+        self.merge_small_leaves(first.saturating_sub(1), li + 1);
+        self.recount(first.saturating_sub(1));
     }
 
     /// Replaces `range` with `text`.
@@ -780,12 +875,11 @@ impl PieceTable {
         self.insert(text, start, store);
     }
 
-    fn merge_small_leaves(&mut self) {
-        if self.leaves.len() <= 1 {
-            return;
-        }
-        let mut i = 0usize;
-        while i + 1 < self.leaves.len() {
+    /// Merges neighbors among `leaves[from..=to]` that fit in half a leaf.
+    fn merge_small_leaves(&mut self, from: usize, to: usize) {
+        let mut i = from;
+        let mut last = to.min(self.leaves.len().saturating_sub(1));
+        while i < last {
             let total = self.leaves[i].pieces.len() + self.leaves[i + 1].pieces.len();
             if total <= Self::MAX_LEAF / 2 {
                 let mut pieces = Vec::with_capacity(total);
@@ -793,10 +887,74 @@ impl PieceTable {
                 pieces.extend_from_slice(&self.leaves[i + 1].pieces);
                 self.leaves[i] = Arc::new(Leaf::new(pieces));
                 self.leaves.remove(i + 1);
+                last -= 1;
             } else {
                 i += 1;
             }
         }
+    }
+
+    /// Replaces many ranges in one pass: O(pieces + edits), where separate edits would each update
+    /// the totals of every leaf after them. `edits` are ascending and do not overlap.
+    ///
+    /// Runs of short pieces (an edit on every line) are joined into one buffer, so that the table
+    /// stays quick to read and to edit afterwards. Leaves without edits stay shared.
+    pub(crate) fn replace_many(&mut self, edits: &[(Range<usize>, &str)], store: &mut AddStore) {
+        let (Some(first), Some(last)) = (edits.first(), edits.last()) else { return };
+        assert!(last.0.end <= self.length, "edit out of bounds {}", self.length);
+        if self.leaves.is_empty() {
+            *self = Self::from_string(&edits.iter().map(|e| e.1).collect::<String>());
+            return;
+        }
+        // Leaves before the first edit and after the last one are kept as they are.
+        let lo = self.ends.partition_point(|t| t.bytes < first.0.start);
+        let hi = self.ends.partition_point(|t| t.bytes < last.0.end).max(lo);
+        let mut out = PieceJoiner::default();
+        let mut inserted: Option<(&str, Piece)> = None;
+        let mut insert = |text, out: &mut PieceJoiner| {
+            // The same text again (an indent, a comment sign) needs no storage of its own.
+            let piece = match &inserted {
+                _ if str::is_empty(text) => return,
+                Some((t, piece)) if *t == text => piece.clone(),
+                _ => store.store(text.as_bytes()),
+            };
+            out.push(piece.clone());
+            inserted = Some((text, piece));
+        };
+        let mut pos = self.before(lo).bytes;
+        let mut edits = edits.iter().peekable();
+        // End of the last deleted range.
+        let mut deleted = 0;
+        for leaf in &self.leaves[lo..=hi] {
+            if deleted <= pos && edits.peek().is_none_or(|e| e.0.start >= pos + leaf.bytes) {
+                out.push_leaf(leaf);
+                pos += leaf.bytes;
+                continue;
+            }
+            for piece in &leaf.pieces {
+                let end = pos + piece.length;
+                let mut at = pos.max(deleted);
+                while let Some((range, text)) = edits.next_if(|e| e.0.start < end) {
+                    if range.start > at {
+                        out.push(piece.slice(at - pos, range.start - at));
+                    }
+                    insert(text, &mut out);
+                    at = range.end;
+                    deleted = range.end;
+                }
+                if at < end {
+                    out.push(piece.slice(at - pos, end - at));
+                }
+                pos = end;
+            }
+        }
+        // What is left goes to the very end.
+        for (_, text) in edits {
+            insert(text, &mut out);
+        }
+        self.leaves.splice(lo..=hi, out.finish());
+        self.merge_small_leaves(lo.saturating_sub(1), lo + 1);
+        self.recount(lo.saturating_sub(1));
     }
 
     /// Returns sliced pieces covering `range`.
@@ -806,12 +964,9 @@ impl PieceTable {
         if range.is_empty() {
             return out;
         }
-        let mut pos = 0usize;
-        for leaf in &self.leaves {
-            if pos + leaf.bytes <= range.start {
-                pos += leaf.bytes;
-                continue;
-            }
+        let first = self.ends.partition_point(|t| t.bytes <= range.start);
+        let mut pos = self.before(first).bytes;
+        for leaf in &self.leaves[first..] {
             if pos >= range.end {
                 break;
             }
@@ -845,12 +1000,9 @@ impl PieceTable {
         if range.is_empty() {
             return;
         }
-        let mut pos = 0usize;
-        for leaf in &self.leaves {
-            if pos + leaf.bytes <= range.start {
-                pos += leaf.bytes;
-                continue;
-            }
+        let first = self.ends.partition_point(|t| t.bytes <= range.start);
+        let mut pos = self.before(first).bytes;
+        for leaf in &self.leaves[first..] {
             if pos >= range.end {
                 return;
             }
@@ -918,25 +1070,20 @@ impl PieceTable {
         if n >= self.line_feeds {
             return None;
         }
-        let mut remaining = n;
-        let mut pos = 0usize;
-        for leaf in &self.leaves {
-            if remaining >= leaf.line_feeds {
-                remaining -= leaf.line_feeds;
-                pos += leaf.bytes;
+        let li = self.ends.partition_point(|t| t.line_feeds <= n);
+        let before = self.before(li);
+        let mut remaining = n - before.line_feeds;
+        let mut pos = before.bytes;
+        for piece in &self.leaves.get(li)?.pieces {
+            if remaining >= piece.line_feeds {
+                remaining -= piece.line_feeds;
+                pos += piece.length;
                 continue;
             }
-            for piece in &leaf.pieces {
-                if remaining >= piece.line_feeds {
-                    remaining -= piece.line_feeds;
-                    pos += piece.length;
-                    continue;
-                }
-                let abs = piece
-                    .buffer
-                    .position_of_line_feed_in(remaining, piece.range())?;
-                return Some(pos + abs - piece.start);
-            }
+            let abs = piece
+                .buffer
+                .position_of_line_feed_in(remaining, piece.range())?;
+            return Some(pos + abs - piece.start);
         }
         None
     }
@@ -962,7 +1109,18 @@ impl PieceTable {
 
     /// Byte range of 0-based `line` (excluding the trailing LF).
     pub fn line_range(&self, line: usize) -> Range<usize> {
-        self.line_start(line)..self.line_end(line)
+        let start = self.line_start(line);
+        // Most lines end close by, which is quicker to scan than to look up.
+        const NEAR: usize = 1024;
+        let near = (start + NEAR).min(self.length);
+        let (mut pos, mut end) = (start, None);
+        self.for_each_span(start..near, |span| {
+            end = memchr::memchr(b'\n', span).map(|i| pos + i);
+            pos += span.len();
+            end.is_none()
+        });
+        let end = end.unwrap_or_else(|| if near == self.length { near } else { self.line_end(line) });
+        start..end
     }
 
     /// Copies the raw UTF-8 bytes of 0-based `line` (excluding the trailing LF).
@@ -972,25 +1130,19 @@ impl PieceTable {
 
     /// 0-based line index containing `offset`.
     pub fn line_at(&self, offset: usize) -> usize {
-        let mut lines = 0usize;
-        let mut pos = 0usize;
-        for leaf in &self.leaves {
-            if offset >= pos + leaf.bytes {
-                lines += leaf.line_feeds;
-                pos += leaf.bytes;
+        let li = self.ends.partition_point(|t| t.bytes <= offset);
+        let Some(leaf) = self.leaves.get(li) else { return self.line_feeds };
+        let Totals { bytes: mut pos, line_feeds: mut lines, .. } = self.before(li);
+        for piece in &leaf.pieces {
+            if offset >= pos + piece.length {
+                lines += piece.line_feeds;
+                pos += piece.length;
                 continue;
             }
-            for piece in &leaf.pieces {
-                if offset >= pos + piece.length {
-                    lines += piece.line_feeds;
-                    pos += piece.length;
-                    continue;
-                }
-                return lines
-                    + piece
-                        .buffer
-                        .line_feeds_in(piece.start..(piece.start + offset - pos));
-            }
+            return lines
+                + piece
+                    .buffer
+                    .line_feeds_in(piece.start..(piece.start + offset - pos));
         }
         self.line_feeds
     }
@@ -999,25 +1151,19 @@ impl PieceTable {
 
     /// UTF-16 code-unit offset corresponding to byte `offset`.
     pub fn utf16_offset_at(&self, offset: usize) -> usize {
-        let mut units = 0usize;
-        let mut pos = 0usize;
-        for leaf in &self.leaves {
-            if offset >= pos + leaf.bytes {
-                units += leaf.utf16;
-                pos += leaf.bytes;
+        let li = self.ends.partition_point(|t| t.bytes <= offset);
+        let Some(leaf) = self.leaves.get(li) else { return self.utf16_length };
+        let Totals { bytes: mut pos, utf16: mut units, .. } = self.before(li);
+        for piece in &leaf.pieces {
+            if offset >= pos + piece.length {
+                units += piece.utf16;
+                pos += piece.length;
                 continue;
             }
-            for piece in &leaf.pieces {
-                if offset >= pos + piece.length {
-                    units += piece.utf16;
-                    pos += piece.length;
-                    continue;
-                }
-                return units
-                    + piece
-                        .buffer
-                        .utf16_count_in(piece.start..(piece.start + offset - pos));
-            }
+            return units
+                + piece
+                    .buffer
+                    .utf16_count_in(piece.start..(piece.start + offset - pos));
         }
         self.utf16_length
     }
@@ -1027,25 +1173,21 @@ impl PieceTable {
         if units == 0 {
             return 0;
         }
-        let mut remaining = units;
-        let mut pos = 0usize;
-        for leaf in &self.leaves {
-            if remaining >= leaf.utf16 {
-                remaining -= leaf.utf16;
-                pos += leaf.bytes;
+        let li = self.ends.partition_point(|t| t.utf16 <= units);
+        let Some(leaf) = self.leaves.get(li) else { return self.length };
+        let before = self.before(li);
+        let mut remaining = units - before.utf16;
+        let mut pos = before.bytes;
+        for piece in &leaf.pieces {
+            if remaining >= piece.utf16 {
+                remaining -= piece.utf16;
+                pos += piece.length;
                 continue;
             }
-            for piece in &leaf.pieces {
-                if remaining >= piece.utf16 {
-                    remaining -= piece.utf16;
-                    pos += piece.length;
-                    continue;
-                }
-                let abs = piece
-                    .buffer
-                    .position_after_utf16_in(remaining, piece.range());
-                return pos + abs - piece.start;
-            }
+            let abs = piece
+                .buffer
+                .position_after_utf16_in(remaining, piece.range());
+            return pos + abs - piece.start;
         }
         self.length
     }

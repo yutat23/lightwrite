@@ -126,6 +126,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let item = menu.items.first(where: { $0.action == #selector(NSWindow.toggleFullScreen(_:)) }) {
+            let full = NSApp.keyWindow?.styleMask.contains(.fullScreen) == true
+            item.title = full ? "フルスクリーンを解除" : "フルスクリーンにする"
+            return
+        }
         if menu === languageMenu {
             menu.removeAllItems()
             menu.addItem(withTitle: "プレーンテキスト", action: #selector(EditorWindowController.selectLanguage(_:)), keyEquivalent: "")
@@ -205,6 +210,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         file.addItem(item("Finder で表示", #selector(Document.showInFinder(_:))))
         file.addItem(item("ファイルのパスをコピー", #selector(EditorWindowController.copyFilePath(_:))))
         file.addItem(.separator())
+        file.addItem(item("ページ設定…", #selector(NSDocument.runPageLayout(_:)), "p", [.command, .shift]))
+        file.addItem(item("プリント…", #selector(NSDocument.printDocument(_:)), "p"))
+        file.addItem(.separator())
         file.addItem(item("セッションを保存…", #selector(saveSession(_:)), target: self))
         file.addItem(item("セッションを復元", #selector(restoreSession(_:)), target: self))
         addSubmenu(main, file)
@@ -224,6 +232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         select.addItem(item("行を選択", #selector(NSResponder.selectLine(_:)), "l", [.command, .shift]))
         select.addItem(item("単語を選択", #selector(NSResponder.selectWord(_:))))
         select.addItem(item("次の一致を選択に追加", #selector(EditorView.selectNextOccurrence(_:)), "d"))
+        select.addItem(item("すべての一致を選択", #selector(EditorView.selectAllOccurrences(_:)), "g", [.command, .control]))
+        select.addItem(item("括弧の中を選択", #selector(EditorView.selectInBrackets(_:)), "m", [.command, .shift]))
         select.addItem(.separator())
         let rectHelp = item("矩形選択: ⌥ ドラッグ / ⌥⇧↑↓", nil)
         rectHelp.isEnabled = false
@@ -239,7 +249,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lines.addItem(item("行を上へ移動", #selector(EditorView.moveLineUp(_:)), String(UnicodeScalar(NSUpArrowFunctionKey)!), [.option]))
         lines.addItem(item("行を下へ移動", #selector(EditorView.moveLineDown(_:)), String(UnicodeScalar(NSDownArrowFunctionKey)!), [.option]))
         lines.addItem(.separator())
+        lines.addItem(item("行を結合", #selector(EditorView.joinLines(_:)), "j", [.command, .shift]))
         lines.addItem(item("行をソート", #selector(EditorView.sortLines(_:))))
+        lines.addItem(item("行をソート（降順）", #selector(EditorView.sortLinesDescending(_:))))
+        lines.addItem(item("行の順序を反転", #selector(EditorView.reverseLines(_:))))
         lines.addItem(item("重複行を削除", #selector(EditorView.removeDuplicateLines(_:))))
         lines.addItem(item("行末の空白を削除", #selector(EditorView.trimTrailingWhitespace(_:))))
         addSubmenu(edit, lines)
@@ -250,6 +263,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         convert.addItem(.separator())
         convert.addItem(item("全角 → 半角", #selector(EditorView.toHalfWidth(_:))))
         convert.addItem(item("半角 → 全角", #selector(EditorView.toFullWidth(_:))))
+        convert.addItem(.separator())
+        convert.addItem(item("インデントのタブ → 空白", #selector(EditorView.tabsToSpaces(_:))))
+        convert.addItem(item("インデントの空白 → タブ", #selector(EditorView.spacesToTabs(_:))))
         addSubmenu(edit, convert)
         edit.addItem(.separator())
         edit.addItem(item("絵文字と記号", #selector(NSApplication.orderFrontCharacterPalette(_:)), " ", [.command, .control]))
@@ -267,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         find.addItem(item("Grep（複数ファイル検索）…", #selector(showGrep(_:)), "f", [.command, .shift], target: self))
         find.addItem(.separator())
         find.addItem(item("指定行へ移動…", #selector(EditorWindowController.goToLine(_:)), "l"))
+        find.addItem(item("対応する括弧へ移動", #selector(EditorView.goToBracket(_:)), "b", [.command, .control]))
         addSubmenu(main, find)
 
         // View
@@ -301,6 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.addItem(.separator())
         let tb = item("ツールバーをカスタマイズ…", #selector(NSWindow.runToolbarCustomizationPalette(_:)))
         view.addItem(tb)
+        view.delegate = self
         view.addItem(item("フルスクリーンにする", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
         addSubmenu(main, view)
         addToolMenus(edit: edit, find: find, view: view, app: app)

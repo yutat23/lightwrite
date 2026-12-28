@@ -223,6 +223,29 @@ fn edit_checks(view: HWND, c: &mut Checks) {
         c.eq("type at every cursor", text(v), "X X ab".to_string());
         c.check("escape drops extra cursors", v.escape() && v.model.selections().len() == 1);
 
+        // Every match at once; brackets; line order and joining.
+        set_text(v, "ab (ab) ab");
+        v.set_caret(5, false);
+        v.command(Command::AllMatches);
+        c.eq("all matches, the one at the caret last", sel(v), vec![(0, 2), (8, 10), (4, 6)]);
+        v.type_text("X");
+        c.eq("type at every match", text(v), "X (X) X".to_string());
+        v.set_caret(2, false);
+        c.check("brackets at the caret are marked", v.render().is_ok() && v.brackets.as_ref().is_some_and(|b| b.2.is_some()));
+        v.command(Command::GoToBracket);
+        c.eq("go to bracket", v.head(), 4);
+        v.command(Command::SelectInBrackets);
+        c.eq("select in brackets", sel(v), vec![(3, 4)]);
+        c.check("render with the selected word marked", v.render().is_ok());
+        set_text(v, "a1\n  a10\na2");
+        v.set_caret(0, false);
+        v.command(Command::JoinLines);
+        c.eq("join lines", text(v), "a1 a10\na2".to_string());
+        v.command(Command::ReverseLines);
+        c.eq("reverse lines", text(v), "a2\na1 a10".to_string());
+        v.command(Command::SortLinesDescending);
+        c.eq("sort lines descending", text(v), "a2\na1 a10".to_string());
+
         // Rectangle: Alt+Shift+arrows, typing in each row, rectangular copy.
         set_text(v, "abcd\nefgh\nijkl");
         v.set_caret(1, false);
@@ -609,6 +632,26 @@ fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             c.eq("backdrop: the system's minimize button", nc_hit(w - s(92) - s(23), s(12)), HTMINBUTTON);
             c.eq("backdrop: caption", nc_hit(w / 2, y), HTCAPTION);
             c.eq("backdrop: menu title", titlebar::hit_test(tb, POINT { x: s(40) + s(12), y }), HTCLIENT);
+            // Maximized, the system draws its buttons but does not hit-test them: they must still work.
+            let _ = ShowWindow(frame_hwnd, SW_MAXIMIZE);
+            pump_messages_once();
+            let (mw, _, mo) = layout(c, "backdrop maximized");
+            let max_hit = |x: i32, y: i32| {
+                let lp = (((mo.y + y) as u16 as isize) << 16) | ((mo.x + x) as u16 as isize);
+                SendMessageW(frame_hwnd, WM_NCHITTEST, None, Some(LPARAM(lp))).0 as u32
+            };
+            c.eq("backdrop maximized: close button", max_hit(mw - s(23), s(12)), HTCLOSE);
+            c.eq("backdrop maximized: close button in the corner", max_hit(mw - 1, 0), HTCLOSE);
+            c.eq("backdrop maximized: restore button", max_hit(mw - s(46) - s(23), s(12)), HTMAXBUTTON);
+            c.eq("backdrop maximized: minimize button", max_hit(mw - s(92) - s(23), s(12)), HTMINBUTTON);
+            c.eq("backdrop maximized: caption", max_hit(mw / 2, y), HTCAPTION);
+            let at = POINT { x: mw - s(46) - s(23), y: s(12) };
+            let screen = LPARAM(lparam_of(POINT { x: mo.x + at.x, y: mo.y + at.y }));
+            let _ = SendMessageW(frame_hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTMAXBUTTON as usize)), Some(screen));
+            let _ = SendMessageW(frame_hwnd, WM_LBUTTONUP, None, Some(LPARAM(lparam_of(at))));
+            pump_messages_once();
+            c.check("backdrop maximized: the restore button restores", !IsZoomed(frame_hwnd).as_bool());
+            let _ = ShowWindow(frame_hwnd, SW_RESTORE);
             c.check("backdrop: off on request", !frame::backdrop(frame_hwnd, Some(false)));
         }
         // The title bar's own buttons (without the backdrop) from here on.
@@ -3217,6 +3260,39 @@ fn prefs_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
     view::with_view(view, |v| c.check("view soft tabs updated", v.soft_tabs));
     c.check("prefs toggle auto indent", prefs::click_control(dlg, prefs::ID_AUTO_INDENT));
     c.check("prefs auto indent toggled off", !settings::current().auto_indent);
+
+    // Pairs while typing, and tidying before a save; both are off at first.
+    view::with_view(view, |v| {
+        set_text(v, "");
+        v.type_text("(");
+        c.eq("no pairs by default", text(v), "(".to_string());
+        set_text(v, "a  ");
+        v.tidy_for_save();
+        c.eq("no tidying by default", text(v), "a  ".to_string());
+    });
+    for (id, name) in [(prefs::ID_AUTO_PAIRS, "pairs"), (prefs::ID_TRIM_ON_SAVE, "trim"), (prefs::ID_FINAL_NEWLINE, "final newline")] {
+        c.check(&format!("prefs toggle {name}"), prefs::click_control(dlg, id));
+    }
+    view::with_view(view, |v| {
+        set_text(v, "");
+        v.type_text("(");
+        c.eq("types a pair", (text(v), v.head()), ("()".to_string(), 1));
+        v.type_text(")");
+        c.eq("steps over the closing bracket", (text(v), v.head()), ("()".to_string(), 2));
+        v.set_caret(1, false);
+        v.key(VK_BACK, false, false);
+        c.eq("backspace removes the pair", text(v), String::new());
+        set_text(v, "a  ");
+        v.tidy_for_save();
+        c.eq("tidies for saving", text(v), "a\n".to_string());
+    });
+    for (id, name) in [(prefs::ID_AUTO_PAIRS, "pairs"), (prefs::ID_TRIM_ON_SAVE, "trim"), (prefs::ID_FINAL_NEWLINE, "final newline")] {
+        c.check(&format!("prefs toggle {name} back"), prefs::click_control(dlg, id));
+    }
+    for (id, name) in [(prefs::ID_BRACKETS, "bracket marks"), (prefs::ID_SAME_WORD, "same word marks")] {
+        c.check(&format!("prefs toggle {name}"), prefs::click_control(dlg, id));
+    }
+    c.check("prefs marks off", !settings::current().highlight_brackets && !settings::current().highlight_same_word);
 
     c.check("prefs toggle wrap lines", prefs::click_control(dlg, prefs::ID_WRAP_LINES));
     c.check("prefs wrap lines saved", settings::current().wrap_lines);

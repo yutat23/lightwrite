@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use lightwrite_core::layout::{CellWidthTable, LayoutParams, CELLS_PER_HALF};
 use lightwrite_core::syntax::LanguageRegistry;
-use lightwrite_core::{EditKind, PieceTable, Selection, TextModel};
+use lightwrite_core::{EditKind, OffsetMap, PieceTable, Selection, TextEdit, TextModel};
 use lightwrite_editor::commands::{
     self, add_next_occurrence, cancel_multi_cursor, copy_selections, cut, delete_backward,
     delete_forward, delete_line, duplicate_line, insert_newline, insert_tab, move_line_down,
@@ -11,6 +11,9 @@ use lightwrite_editor::commands::{
     plan_replace_selections, plan_toggle_comment_for_language, remove_duplicate_lines, select_all,
     select_line, select_next_occurrence, select_word, shift_left, shift_right, smart_line_start,
     soft_tab_deletion, sort_lines, toggle_comment, trim_trailing_whitespace, ClipboardKind,
+    go_to_bracket, plan_join_lines, plan_reverse_lines, plan_sort_lines_descending, plan_spaces_to_tabs,
+    plan_tabs_to_spaces, plan_tidy, select_all_occurrences, select_in_brackets, selected_word,
+    Occurrences, MAX_OCCURRENCES,
 };
 use lightwrite_editor::transform::{
     capitalize, natural_cmp, to_fullwidth, to_halfwidth, to_lowercase, to_uppercase,
@@ -450,4 +453,106 @@ fn soft_tab_deletion_and_deletion_helpers() {
         Some(vec![Selection::caret(5)])
     );
     assert_eq!(cancel_multi_cursor(&[Selection::caret(1)]), None);
+}
+
+fn text(m: &TextModel) -> String {
+    m.table().string_in(0..m.table().len())
+}
+
+#[test]
+fn brackets_and_occurrences() {
+    let c = Selection::caret;
+    let m = model_with("f(a, [b]) f x");
+    let t = m.table();
+    assert_eq!(go_to_bracket(t, &[c(1)]), Some(vec![c(8)]));
+    assert_eq!(go_to_bracket(t, &[c(8)]), Some(vec![c(1)]));
+    assert_eq!(go_to_bracket(t, &[c(3)]), Some(vec![c(8)]), "to the end of the pair around it");
+    assert_eq!(go_to_bracket(t, &[c(11)]), None);
+    assert_eq!(go_to_bracket(model_with("()").table(), &[c(1)]), Some(vec![c(0)]), "between an empty pair");
+    let inner = select_in_brackets(t, &[c(6)]).unwrap();
+    assert_eq!(inner, [Selection::new(6, 7)]);
+    let whole = select_in_brackets(t, &inner).unwrap();
+    assert_eq!(whole, [Selection::new(5, 8)]);
+    assert_eq!(select_in_brackets(t, &whole).unwrap(), [Selection::new(2, 8)]);
+    assert_eq!(select_in_brackets(t, &[c(12)]), None);
+
+    // Every place, the one selected before last; a caret takes the word around it.
+    let all = |sels: &[Selection]| select_all_occurrences(t, sels);
+    let expected = vec![Selection::new(10, 11), Selection::new(0, 1)];
+    assert_eq!(all(&[c(0)]), Some(Occurrences::Selections(expected.clone())));
+    assert_eq!(all(&[Selection::new(1, 0)]), Some(Occurrences::Selections(expected)));
+    assert_eq!(all(&[Selection::new(10, 11)]), Some(Occurrences::Selections(vec![Selection::new(0, 1), Selection::new(10, 11)])));
+    let many = model_with(&"a ".repeat(MAX_OCCURRENCES + 1));
+    assert_eq!(select_all_occurrences(many.table(), &[c(0)]), Some(Occurrences::TooMany(MAX_OCCURRENCES + 1)));
+
+    assert_eq!(selected_word(t, &[Selection::new(0, 1)]).as_deref(), Some("f"));
+    assert_eq!(selected_word(t, &[Selection::new(0, 2)]), None);
+    assert_eq!(selected_word(t, &[Selection::new(1, 2)]), None, "a symbol");
+    assert_eq!(selected_word(t, &[c(0)]), None);
+}
+
+#[test]
+fn line_order_and_indent() {
+    let mut m = model_with("a10\na2\nB1");
+    let sels = m.selections().to_vec();
+    plan_sort_lines_descending(m.table(), &sels).apply(&mut m);
+    assert_eq!(text(&m), "B1\na10\na2");
+    plan_reverse_lines(m.table(), &sels).apply(&mut m);
+    assert_eq!(text(&m), "a2\na10\nB1");
+    let mut m = model_with("\ta\tb\n  \tc\n      d\n\t\n");
+    plan_tabs_to_spaces(m.table(), &sels, 4).apply(&mut m);
+    assert_eq!(text(&m), "    a\tb\n    c\n      d\n    \n");
+    plan_spaces_to_tabs(m.table(), &sels, 4).apply(&mut m);
+    assert_eq!(text(&m), "\ta\tb\n\tc\n\t  d\n\t\n");
+    plan_join_lines(m.table(), &[Selection::caret(0)]).unwrap().apply(&mut m);
+    assert_eq!(text(&m), "\ta\tb c\n\t  d\n\t\n");
+    // Markdown keeps the blanks that break its lines.
+    assert!(plan_tidy(m.table(), &sels, true, true, Some("Markdown")).is_none());
+    plan_tidy(m.table(), &sels, true, true, None).unwrap().apply(&mut m);
+    assert_eq!(text(&m), "\ta\tb c\n\t  d\n\n");
+}
+
+/// Mapping one offset at a time through all edits, as before `OffsetMap`.
+fn slow_map(off: usize, edits: &[TextEdit]) -> usize {
+    let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+    sorted.sort_by_key(|e| (e.range.start, e.range.end));
+    let mut delta: isize = 0;
+    for e in sorted {
+        if off >= e.range.end && !(e.range.is_empty() && off == e.range.start) {
+            delta += e.text.len() as isize - e.range.len() as isize;
+        } else if off > e.range.start {
+            return ((e.range.start as isize + delta) as usize) + (off - e.range.start).min(e.text.len());
+        } else {
+            break;
+        }
+    }
+    (off as isize + delta) as usize
+}
+
+#[test]
+fn offset_map_matches_the_simple_walk() {
+    let mut seed = 7u64;
+    let mut random = move |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..500 {
+        let mut edits = Vec::new();
+        let mut at = random(4);
+        for _ in 0..random(8) {
+            let end = at + random(4);
+            edits.push(TextEdit::new(at..end, "x".repeat(random(4))));
+            at = end + 1 + random(4);
+        }
+        // Any order.
+        for i in (1..edits.len()).rev() {
+            edits.swap(i, random(i + 1));
+        }
+        let map = OffsetMap::new(&edits);
+        for off in 0..at + 3 {
+            assert_eq!(map.map(off), slow_map(off, &edits), "{off} {edits:?}");
+            let inserted = edits.iter().find(|e| e.range == (off..off)).map_or(0, |e| e.text.len());
+            assert_eq!(map.map_after(off), map.map(off) + inserted);
+        }
+    }
 }

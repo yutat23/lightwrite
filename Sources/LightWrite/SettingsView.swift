@@ -170,12 +170,15 @@ private struct EditorPane: View {
                 Stepper("タブ幅: \(model.s.tabWidth)", value: $model.s.tabWidth, in: 1...16)
                 Toggle("タブの代わりにスペースを入力", isOn: $model.s.softTabs)
                 Toggle("自動インデント", isOn: $model.s.autoIndent)
+                Toggle("括弧と引用符を対で入力", isOn: $model.s.autoPairs)
             }
             Section("表示") {
                 Toggle("右端で折り返す", isOn: $model.s.wrapLines)
                 Toggle("行番号を表示", isOn: $model.s.showLineNumbers)
                 Toggle("ルーラを表示", isOn: $model.s.showRuler)
                 Toggle("カーソル行を強調", isOn: $model.s.highlightCurrentLine)
+                Toggle("対応する括弧を強調", isOn: $model.s.highlightBrackets)
+                Toggle("選択した単語と同じ語を強調", isOn: $model.s.highlightSameWord)
                 HStack {
                     Toggle("ページガイドを表示", isOn: $model.s.showPageGuide)
                     Spacer()
@@ -214,6 +217,10 @@ private struct FilesPane: View {
                 Picker("改行コード", selection: $model.s.defaultLineEnding) {
                     ForEach(LineEnding.allCases, id: \.self) { Text($0.displayName).tag($0) }
                 }
+            }
+            Section("保存時") {
+                Toggle("行末の空白を削除（Markdown 以外）", isOn: $model.s.trimOnSave)
+                Toggle("最終行の終わりに改行を付ける", isOn: $model.s.finalNewlineOnSave)
             }
             Section("ウインドウ") {
                 Toggle("書類をタブで開く", isOn: $model.s.openInTabs)

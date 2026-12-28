@@ -12,16 +12,29 @@ final class MinimapView: NSView {
     private let charWidth: CGFloat = 1.2
     private let maxChars = 160
 
-    /// Cached blocks per line: (start cell, cells, token color index; 255 = plain text).
-    private var cache: [Int: [(Int32, Int32, UInt8)]] = [:]
+    /// Runs of one color in a line: (start cell, cells, token color index; 255 = plain text).
+    private typealias Blocks = [(Int32, Int32, UInt8)]
+    /// Cached blocks per line, with the syntax state they were colored from.
+    private var cache: [Int: (state: UInt8?, blocks: Blocks)] = [:]
     private var dragOffset: CGFloat?
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
-    func invalidate(from line: Int) {
-        cache = cache.filter { $0.key < line }
+    /// Keeps the lines outside an edit, under their new numbers.
+    func adjust(_ change: TextChange) {
         needsDisplay = true
+        if change.lineDelta == 0 {
+            let changed = change.firstLine...change.newLastLine
+            for line in changed.count < cache.count ? Array(changed) : cache.keys.filter(changed.contains) { cache[line] = nil }
+            return
+        }
+        var kept: [Int: (state: UInt8?, blocks: Blocks)] = [:]
+        kept.reserveCapacity(cache.count)
+        for (line, e) in cache {
+            if line < change.firstLine { kept[line] = e } else if line > change.oldLastLine { kept[line + change.lineDelta] = e }
+        }
+        cache = kept
     }
 
     func invalidateAll() {
@@ -98,18 +111,20 @@ final class MinimapView: NSView {
     }
 
     /// Runs of non-blank characters in a line, in half-width character columns.
-    private func blocks(_ line: Int) -> [(Int32, Int32, UInt8)] {
-        if let b = cache[line] { return b }
+    private func blocks(_ line: Int) -> Blocks {
         guard let ed = editor else { return [] }
+        let state = ed.highlighter?.state(atLine: line)
+        // Without a known state the old colors stay until it is computed.
+        if let e = cache[line], state == nil || e.state == state { return e.blocks }
         let t = ed.model.table
         let r = t.lineRange(line)
         let bytes = t.bytes(in: r.lowerBound..<min(r.upperBound, r.lowerBound + maxChars * 3))
         var tokens: [Token] = []
-        if let hl = ed.highlighter, hl.state(atLine: line) != nil {
+        if let hl = ed.highlighter, state != nil {
             tokens = bytes.withUnsafeBufferPointer { hl.tokens($0, line: line) }
         }
         let tab = ed.layout.params.tabWidth
-        var out: [(Int32, Int32, UInt8)] = []
+        var out: Blocks = []
         var col = 0
         var runStart = -1
         var runColor: UInt8 = 255
@@ -122,7 +137,7 @@ final class MinimapView: NSView {
                 while tk < tokens.count && tokens[tk].range.upperBound <= i { tk += 1 }
                 var color: UInt8 = 255
                 if tk < tokens.count && tokens[tk].range.lowerBound <= i {
-                    color = UInt8(TokenType.allCases.firstIndex(of: tokens[tk].type) ?? 0)
+                    color = tokens[tk].type.index
                 }
                 let w = v == 9 ? tab - col % tab : (CharWidth.isWide(v) ? 2 : (CharWidth.isZeroWidth(v) ? 0 : 1))
                 let blank = v == 32 || v == 9 || v == 0x3000
@@ -139,10 +154,9 @@ final class MinimapView: NSView {
         }
         if runStart >= 0 { out.append((Int32(runStart), Int32(col - runStart), runColor)) }
         // Lines whose highlight state is not computed yet are redrawn later with colors.
-        let final = ed.highlighter == nil || ed.highlighter?.state(atLine: line) != nil
-        if !final { return out }
+        if ed.highlighter != nil && state == nil { return out }
         if cache.count > 20_000 { cache.removeAll() }
-        cache[line] = out
+        cache[line] = (state, out)
         return out
     }
 

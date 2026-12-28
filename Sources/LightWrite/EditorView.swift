@@ -87,7 +87,17 @@ final class EditorView: NSView {
     }
     private(set) var settings = SettingsStore.shared.settings
     var theme: Theme = SettingsStore.shared.theme(dark: false) {
-        didSet { rowCache.removeAll(); needsDisplay = true }
+        didSet {
+            rowCache.removeAll()
+            symbolCache.removeAll()
+            tokenPalette = EditorView.palette(theme)
+            needsDisplay = true
+        }
+    }
+    /// Colors of `TokenType.allCases`.
+    private(set) lazy var tokenPalette = EditorView.palette(theme)
+    private static func palette(_ theme: Theme) -> [CGColor] {
+        TokenType.allCases.map { (theme.tokenColor($0) ?? theme.color(theme.foreground)).cgColor }
     }
     var languageName: String?
     var softTabs = false
@@ -105,12 +115,18 @@ final class EditorView: NSView {
     var findGeneration = -1
     var currentFindMatch: Range<Int>?
 
+    /// The pair of brackets at the caret, for the text and caret it was looked up for.
+    var bracketCache: (generation: Int, caret: Int, pair: BracketPair?)?
+    /// Finds the selected word elsewhere, for the text it was made from.
+    var wordMatcher: (word: String, matcher: Matcher)?
+
     // Caret blink
     var caretOn = true
     private var blinkTimer: Timer?
 
     // Rendering
     var rowCache: [RowKey: RowRender] = [:]
+    var symbolCache: [String: CTLine] = [:]
     var highlightPending = false
     let topInset: CGFloat = 4
     let textInset: CGFloat = 8
@@ -131,7 +147,7 @@ final class EditorView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
-        layout.onRowsChanged = { [weak self] in self?.rowsChangedAsync() }
+        layout.onMeasure = { [weak self] in self?.measureRows($0) }
         registerForDraggedTypes([.fileURL, .string])
         updateGutterWidth()
     }
@@ -173,6 +189,7 @@ final class EditorView: NSView {
         }
         layout.configure(metrics: metrics, widths: widths, params: currentParams(using: metrics))
         rowCache.removeAll()
+        symbolCache.removeAll()
         updateGutterWidth()
         updateDocumentSize()
         restartBlink()
@@ -373,10 +390,14 @@ final class EditorView: NSView {
         needsDisplay = true
     }
 
-    private func rowsChangedAsync() {
-        let anchor = topVisibleLine()
+    /// Lines measured above the view move the text: keeps its top row where it was, to the pixel.
+    private func measureRows(_ measure: () -> Void) {
+        let topRow = visibleRows().lowerBound
+        let top = layout.position(ofRow: topRow)
+        measure()
         updateDocumentSize()
-        scrollToLine(anchor.line, subOffset: anchor.sub)
+        let moved = layout.firstRow(ofLine: top.line) + top.sub - topRow
+        if moved != 0 { scroll(to: NSPoint(x: scrollOrigin.x, y: scrollOrigin.y + CGFloat(moved) * lineHeight)) }
         needsDisplay = true
     }
 
@@ -385,11 +406,13 @@ final class EditorView: NSView {
     func textDidChange(_ change: TextChange) {
         layout.apply(change)
         highlighter?.apply(change)
-        rowCache = rowCache.filter { $0.key.line < change.firstLine }
+        adjustRowCache(change)
         updateGutterWidth()
         updateDocumentSize()
         restartBlink()
         needsDisplay = true
+        postAccessibility(.valueChanged)
+        postAccessibility(.selectedTextChanged)
         delegate?.editorDidChangeText(self, change: change)
         delegate?.editorDidChangeSelection(self)
     }
@@ -397,6 +420,7 @@ final class EditorView: NSView {
     func selectionDidChange() {
         restartBlink()
         needsDisplay = true
+        postAccessibility(.selectedTextChanged)
         delegate?.editorDidChangeSelection(self)
     }
 
@@ -448,11 +472,12 @@ final class EditorView: NSView {
     }
 
     func invalidateCarets() {
-        for s in model.selections {
+        let carets = visibleSelections(visibleRows())
+        if carets.count > 50 { needsDisplay = true; return }
+        for s in carets {
             let p = caretPoint(s.head)
             setNeedsDisplay(NSRect(x: p.x - 2, y: p.y, width: 6, height: lineHeight))
         }
-        if model.selections.count > 50 { needsDisplay = true }
     }
 
     override func viewDidMoveToWindow() {

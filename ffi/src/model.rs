@@ -60,7 +60,7 @@ fn change(c: TextChange) -> LWChange {
     LWChange { first_line: c.first_line, old_last_line: c.old_last_line, new_last_line: c.new_last_line }
 }
 
-fn selections_from(s: &[LWSelection]) -> Vec<Selection> {
+pub(crate) fn selections_from(s: &[LWSelection]) -> Vec<Selection> {
     s.iter().map(|s| Selection::new(s.anchor, s.head)).collect()
 }
 

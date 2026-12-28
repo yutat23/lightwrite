@@ -1204,6 +1204,7 @@ fn save_interactive(
     if !disk_agreed() {
         return false;
     }
+    view::with_view(view_hwnd, |v| v.tidy_for_save());
     match save_view_to_path(view_hwnd, path, options) {
         Ok(()) => {
             record_recent(path);

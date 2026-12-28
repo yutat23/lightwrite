@@ -405,7 +405,8 @@ pub(crate) fn command(hwnd: HWND, cmd: Command) {
             | Command::DuplicateLine | Command::DeleteLine | Command::MoveLineUp | Command::MoveLineDown
             | Command::SortLines | Command::RemoveDuplicateLines | Command::TrimTrailingWhitespace
             | Command::Uppercase | Command::Lowercase | Command::Capitalize | Command::ToHalfWidth
-            | Command::ToFullWidth => {
+            | Command::ToFullWidth | Command::JoinLines | Command::SortLinesDescending | Command::ReverseLines
+            | Command::TabsToSpaces | Command::SpacesToTabs => {
                 return flash_status(hwnd, "右側は参照用です。左側で編集してください");
             }
             _ => {}
@@ -585,6 +586,10 @@ fn mica(hwnd: HWND) -> bool {
     with_state(hwnd, |f: &mut Frame| f.mica_top.is_some()) == Some(true)
 }
 
+fn owns_buttons(hwnd: HWND) -> bool {
+    titlebar_of(hwnd).is_some_and(titlebar::owns_buttons)
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         // Over the backdrop the caption buttons are the system's: DWM hit-tests them and shows
@@ -646,7 +651,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_NCMOUSEMOVE => {
                 let hit = wparam.0 as u32;
                 nc_hover(hwnd, hit);
-                if is_caption_button(hit) && !mica(hwnd) {
+                if is_caption_button(hit) && owns_buttons(hwnd) {
                     // The system would draw its own caption buttons there.
                     return LRESULT(0);
                 }
@@ -658,20 +663,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            // The title bar's own buttons (the system's over the backdrop take the default).
-            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if is_caption_button(wparam.0 as u32) && !mica(hwnd) => {
+            // The title bar's own buttons (the system's over the backdrop take the default, unless
+            // maximized: see `titlebar::owns_buttons`).
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if is_caption_button(wparam.0 as u32) && owns_buttons(hwnd) => {
                 if let Some(tb) = titlebar_of(hwnd) {
                     titlebar::nc_button_down(tb, wparam.0 as u32);
                 }
                 LRESULT(0)
             }
-            WM_NCLBUTTONUP if is_caption_button(wparam.0 as u32) && !mica(hwnd) => {
+            WM_NCLBUTTONUP if is_caption_button(wparam.0 as u32) && owns_buttons(hwnd) => {
                 if let Some(tb) = titlebar_of(hwnd) {
                     titlebar::nc_button_up(tb, wparam.0 as u32);
                 }
                 LRESULT(0)
             }
-            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if is_caption_button(wparam.0 as u32) && !mica(hwnd) => {
+            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if is_caption_button(wparam.0 as u32) && owns_buttons(hwnd) => {
                 LRESULT(0)
             }
             // A caption button is held: the frame has the mouse (see `titlebar::nc_button_down`).
@@ -713,6 +719,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_SIZE => {
                 layout_children(hwnd);
+                // Maximizing or restoring can hand the buttons to or from the system: no hover is left.
+                if let Some(tb) = titlebar_of(hwnd) {
+                    titlebar::nc_mouse_leave(tb);
+                }
                 LRESULT(0)
             }
             WM_SETFOCUS => {

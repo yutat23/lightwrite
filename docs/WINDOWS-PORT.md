@@ -1165,6 +1165,8 @@ Gemini 4 Neon、GPT-6.2-Sol、GPT-6.2-Astra に選択肢を評価してもらい
   - 枠を広げると、Windows がその中に自分の最小化・最大化・閉じるボタンを描く(自前のボタンの下に重なって見えた)。
     Microsoft の文書どおり、Mica の間はボタンを Windows のものにした: フレームはまず `DwmDefWindowProc` に聞き、
     ボタンの当たり判定・ホバー・押下・スナップレイアウト・ツールチップは Windows がする。タイトルバーはボタンを描かない。
+    ただし最大化中は `DwmDefWindowProc` がボタンの当たり判定を返さない(描画はされる)ので、その間だけタイトルバーが
+    `DWMWA_CAPTION_BUTTON_BOUNDS` の位置で当たり判定・押下・ホバーを受け持つ(`titlebar::owns_buttons`)。
   - Windows 10、22H2 より前、ハイコントラスト、DWM が断ったときは、これまでどおりテーマの色で自前のボタンを描く。
     ハイコントラストの切り替えで行き来する。非アクティブのときは Windows が背景素材を単色にし、文字は薄くする。
 - AccessKit(`win/src/access.rs`、accesskit 0.25 / accesskit_windows 0.35。`windows` 0.62 は本体と同じ版を共有する):

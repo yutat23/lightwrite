@@ -11,10 +11,11 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use lightwrite_core::layout::{CellWalker, LayoutParams, Mark};
-use lightwrite_core::search::{find_next, Regex, SearchOptions};
+use lightwrite_core::search::{find_all, find_next, Regex, SearchOptions};
 use lightwrite_core::syntax::LanguageDefinition;
+use lightwrite_core::{lines, pairs};
 use lightwrite_core::{
-    ApplyResult, EditKind, PieceTable, Selection, TextEdit, TextModel, TextNavigation,
+    ApplyResult, EditKind, OffsetMap, PieceTable, PlannedEdits, Selection, TextEdit, CharClass, TextModel, TextNavigation,
     TextSnapshot,
 };
 
@@ -43,6 +44,10 @@ impl EditPlan {
 
     pub fn is_empty(&self) -> bool {
         self.edits.is_empty()
+    }
+
+    fn from_core(plan: PlannedEdits, kind: EditKind) -> Self {
+        Self { edits: plan.edits, kind, selections: plan.selections }
     }
 
     /// Applies this plan atomically to `model`. Does nothing if `edits` is empty.
@@ -175,23 +180,10 @@ pub fn line_blocks(table: &PieceTable, selections: &[Selection]) -> Vec<RangeInc
     out
 }
 
-/// Maps byte offset `off` from pre-edit coordinates to post-edit coordinates through `edits`
-/// (matching Swift `EditorView.mapOffset(_:through:)`).
+/// Maps byte offset `off` from pre-edit coordinates to post-edit coordinates through `edits`. For
+/// many offsets, build one [`OffsetMap`].
 pub fn map_offset(off: usize, edits: &[TextEdit]) -> usize {
-    let mut sorted: Vec<&TextEdit> = edits.iter().collect();
-    sorted.sort_by_key(|e| e.range.start);
-    let mut delta: isize = 0;
-    for e in sorted {
-        let n = e.text.len();
-        if off >= e.range.end && !(e.range.is_empty() && off == e.range.start) {
-            delta += n as isize - e.range.len() as isize;
-        } else if off > e.range.start {
-            return ((e.range.start as isize + delta) as usize) + (off - e.range.start).min(n);
-        } else {
-            break;
-        }
-    }
-    (off as isize + delta) as usize
+    OffsetMap::new(edits).map(off)
 }
 
 /// Builds an [`EditPlan`] that maps `selections` through `edits` (matching Swift `applyMapping`).
@@ -199,9 +191,10 @@ pub fn plan_mapping(selections: &[Selection], edits: Vec<TextEdit>) -> EditPlan 
     if edits.is_empty() {
         return EditPlan::empty(EditKind::Other, selections.to_vec());
     }
+    let map = OffsetMap::new(&edits);
     let mapped = selections
         .iter()
-        .map(|s| Selection::new(map_offset(s.anchor, &edits), map_offset(s.head, &edits)))
+        .map(|s| Selection::new(map.map(s.anchor), map.map(s.head)))
         .collect();
     EditPlan {
         edits,
@@ -295,14 +288,8 @@ pub fn plan_paste(
             .iter()
             .map(|&st| TextEdit::new(st..st, text.clone()))
             .collect();
-        let n = text.len();
-        let new_sels = selections
-            .iter()
-            .map(|s| {
-                let shift = starts.iter().filter(|&&st| st <= s.head).count() * n;
-                Selection::caret(s.head + shift)
-            })
-            .collect();
+        let map = OffsetMap::new(&edits);
+        let new_sels = selections.iter().map(|s| Selection::caret(map.map_after(s.head))).collect();
         return EditPlan {
             edits,
             kind: EditKind::Other,
@@ -369,15 +356,12 @@ pub fn plan_duplicate_line(table: &PieceTable, selections: &[Selection]) -> Edit
         let end = table.line_end(*b.end());
         edits.push(TextEdit::new(a..a, format!("{}\n", table.string_in(a..end))));
     }
+    let map = OffsetMap::new(&edits);
     let mapped = selections
         .iter()
         .map(|s| {
-            let mut shift = 0usize;
-            for (i, b) in blocks.iter().enumerate() {
-                if table.line_start(*b.start()) <= s.range().start {
-                    shift += edits[i].text.len();
-                }
-            }
+            let start = s.range().start;
+            let shift = map.map_after(start) - start;
             Selection::new(s.anchor + shift, s.head + shift)
         })
         .collect();
@@ -402,7 +386,8 @@ pub fn plan_move_lines(table: &PieceTable, selections: &[Selection], up: bool) -
         return None;
     }
     let mut edits = Vec::with_capacity(blocks.len());
-    let mut shifts: Vec<(RangeInclusive<usize>, isize)> = Vec::with_capacity(blocks.len());
+    // End and shift of each block, in order.
+    let mut shifts: Vec<(usize, isize)> = Vec::with_capacity(blocks.len());
     for b in &blocks {
         let a = table.line_start(*b.start());
         let end = table.line_end(*b.end());
@@ -411,22 +396,18 @@ pub fn plan_move_lines(table: &PieceTable, selections: &[Selection], up: bool) -
             let pa = table.line_start(*b.start() - 1);
             let prev = table.string_in(pa..(a - 1));
             edits.push(TextEdit::new(pa..end, format!("{text}\n{prev}")));
-            shifts.push((a..=end, -(prev.len() as isize + 1)));
+            shifts.push((end, -(prev.len() as isize + 1)));
         } else {
             let ne = table.line_end(*b.end() + 1);
             let next = table.string_in((end + 1)..ne);
             edits.push(TextEdit::new(a..ne, format!("{next}\n{text}")));
-            shifts.push((a..=end, next.len() as isize + 1));
+            shifts.push((end, next.len() as isize + 1));
         }
     }
     let mapped = selections
         .iter()
         .map(|s| {
-            let shift = shifts
-                .iter()
-                .find(|(r, _)| r.contains(&s.range().start))
-                .map(|&(_, d)| d)
-                .unwrap_or(0);
+            let shift = shifts[shifts.partition_point(|&(end, _)| end < s.range().start)].1;
             Selection::new(
                 (s.anchor as isize + shift) as usize,
                 (s.head as isize + shift) as usize,
@@ -465,25 +446,8 @@ pub fn plan_shift_right(
             }
         }
     }
-    let is_insert_point = |off: usize| edits.iter().any(|e| e.range.is_empty() && e.range.start == off);
-    let mapped = selections
-        .iter()
-        .map(|s| {
-            let a = map_offset(s.anchor, &edits)
-                + if is_insert_point(s.anchor) {
-                    unit.len()
-                } else {
-                    0
-                };
-            let h = map_offset(s.head, &edits)
-                + if is_insert_point(s.head) {
-                    unit.len()
-                } else {
-                    0
-                };
-            Selection::new(a, h)
-        })
-        .collect();
+    let map = OffsetMap::new(&edits);
+    let mapped = selections.iter().map(|s| Selection::new(map.map_after(s.anchor), map.map_after(s.head))).collect();
     EditPlan {
         edits,
         kind: EditKind::Other,
@@ -682,6 +646,61 @@ pub fn plan_sort_lines(table: &PieceTable, selections: &[Selection]) -> EditPlan
     })
 }
 
+/// Plans sorting selected lines (or all lines) in reverse natural order.
+pub fn plan_sort_lines_descending(table: &PieceTable, selections: &[Selection]) -> EditPlan {
+    plan_transform_lines(table, selections, |mut lines| {
+        lines.sort_by(|a, b| natural_cmp(b, a));
+        lines
+    })
+}
+
+/// Plans putting the selected lines (or all lines) in the opposite order.
+pub fn plan_reverse_lines(table: &PieceTable, selections: &[Selection]) -> EditPlan {
+    plan_transform_lines(table, selections, |mut lines| {
+        lines.reverse();
+        lines
+    })
+}
+
+/// Plans replacing the tabs that indent the selected lines (or all lines) by spaces.
+pub fn plan_tabs_to_spaces(table: &PieceTable, selections: &[Selection], tab_width: usize) -> EditPlan {
+    plan_transform_lines(table, selections, |lines| lines.iter().map(|l| reindent(l, tab_width, false)).collect())
+}
+
+/// Plans replacing the spaces that indent the selected lines (or all lines) by tabs.
+pub fn plan_spaces_to_tabs(table: &PieceTable, selections: &[Selection], tab_width: usize) -> EditPlan {
+    plan_transform_lines(table, selections, |lines| lines.iter().map(|l| reindent(l, tab_width, true)).collect())
+}
+
+/// `line` with its indent of the same width in tabs (and spaces for the rest) or in spaces only.
+fn reindent(line: &str, tab_width: usize, tabs: bool) -> String {
+    let tab = tab_width.max(1);
+    let text = line.trim_start_matches([' ', '\t']);
+    let width = line[..line.len() - text.len()].bytes().fold(0, |w, b| if b == b'\t' { (w / tab + 1) * tab } else { w + 1 });
+    let (t, s) = if tabs { (width / tab, width % tab) } else { (0, width) };
+    format!("{}{}{text}", "\t".repeat(t), " ".repeat(s))
+}
+
+/// Plans joining the selected lines, or each caret's line with the next (`None`: nothing to join).
+pub fn plan_join_lines(table: &PieceTable, selections: &[Selection]) -> Option<EditPlan> {
+    lines::join(table, selections).map(|p| EditPlan::from_core(p, EditKind::Other))
+}
+
+/// Plans what saving tidies up: blanks at line ends and the line break at the end of the text.
+/// Markdown keeps the blanks: two of them at the end of a line break it.
+pub fn plan_tidy(table: &PieceTable, selections: &[Selection], trim: bool, final_newline: bool, language: Option<&str>) -> Option<EditPlan> {
+    lines::tidy_plan(table, selections, trim && language != Some("Markdown"), final_newline).map(|p| EditPlan::from_core(p, EditKind::Other))
+}
+
+/// Plans typing `text` with automatic pairs, or backspace for `None`; `None` for the usual edit.
+/// The plan may only move carets (typing over a closing bracket).
+pub fn plan_pairs(table: &PieceTable, selections: &[Selection], text: Option<&str>) -> Option<EditPlan> {
+    match text {
+        Some(text) => pairs::type_text(table, selections, text).map(|p| EditPlan::from_core(p, EditKind::Typing)),
+        None => pairs::delete_backward(table, selections).map(|p| EditPlan::from_core(p, EditKind::DeleteBackward)),
+    }
+}
+
 /// Plans removing duplicate lines while keeping the first occurrence of each line.
 pub fn plan_remove_duplicate_lines(table: &PieceTable, selections: &[Selection]) -> EditPlan {
     plan_transform_lines(table, selections, |lines| {
@@ -740,9 +759,10 @@ pub fn select_next_occurrence(
     let snap = TextSnapshot::new(table).ok()?;
     let mut matcher = regex.matcher();
     let mut from = primary.range().end;
+    let selected: HashSet<Range<usize>> = selections.iter().map(Selection::range).collect();
     for _ in 0..=selections.len() {
         let r = find_next(&mut matcher, &snap, from, true)?;
-        if !selections.iter().any(|s| s.range() == r) {
+        if !selected.contains(&r) {
             let mut next = selections.to_vec();
             next.push(Selection::from_range(r));
             return Some(normalize_selections(table, &next));
@@ -750,6 +770,90 @@ pub fn select_next_occurrence(
         from = r.end;
     }
     None
+}
+
+/// More places than this are not all selected.
+pub const MAX_OCCURRENCES: usize = 100_000;
+
+/// Selects every case-sensitive occurrence of the primary selection, or of the word at its caret.
+/// The one selected before stays the primary selection. `None` if there is no word.
+pub fn select_all_occurrences(table: &PieceTable, selections: &[Selection]) -> Option<Occurrences> {
+    let mut primary = selections.last()?.range();
+    if primary.is_empty() {
+        primary = TextNavigation::word_range(table, primary.start);
+        if primary.is_empty() {
+            return None;
+        }
+    }
+    let options = SearchOptions { regex: false, case_sensitive: true, whole_word: false };
+    let regex = Arc::new(Regex::new(&table.string_in(primary.clone()), options).ok()?);
+    let found = find_all(&regex, &TextSnapshot::new(table).ok()?, None, MAX_OCCURRENCES, None);
+    if found.total > MAX_OCCURRENCES {
+        return Some(Occurrences::TooMany(found.total));
+    }
+    let mut sels: Vec<Selection> = found.ranges.into_iter().map(Selection::from_range).collect();
+    let at = sels.partition_point(|s| s.head <= primary.start);
+    if at < sels.len() {
+        let p = sels.remove(at);
+        sels.push(p);
+    }
+    Some(Occurrences::Selections(sels))
+}
+
+/// What [`select_all_occurrences`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Occurrences {
+    Selections(Vec<Selection>),
+    TooMany(usize),
+}
+
+/// The word to mark elsewhere on the screen: the only selection, if it is exactly one word.
+pub fn selected_word(table: &PieceTable, selections: &[Selection]) -> Option<String> {
+    let [s] = selections else { return None };
+    let r = s.range();
+    if r.is_empty() || r.len() > 200 || TextNavigation::word_range(table, r.start) != r {
+        return None;
+    }
+    let word = table.string_in(r);
+    word.chars().next().is_some_and(|c| !matches!(CharClass::of(c as u32), CharClass::Space | CharClass::Newline | CharClass::Symbol)).then_some(word)
+}
+
+/// How far the commands look for a bracket's partner.
+const BRACKET_LIMIT: usize = 64 << 20;
+
+/// Moves each caret at a bracket to its partner; others move to the end of the pair around them.
+/// `None` if there is no pair for any.
+pub fn go_to_bracket(table: &PieceTable, selections: &[Selection]) -> Option<Vec<Selection>> {
+    let mut moved = false;
+    let sels: Vec<Selection> = selections
+        .iter()
+        .map(|s| {
+            let head = s.head;
+            let to = pairs::matching(table, head, BRACKET_LIMIT)
+                .map(|p| if head < p.close.start { p.close.start } else { p.open.start })
+                .or_else(|| pairs::enclosing(table, head..head, BRACKET_LIMIT).map(|p| p.close.start));
+            moved |= to.is_some();
+            to.map_or(*s, Selection::caret)
+        })
+        .collect();
+    moved.then(|| normalize_selections(table, &sels))
+}
+
+/// Selects the text between the brackets around each selection; if that is selected already, the
+/// brackets too. `None` if there are none around any.
+pub fn select_in_brackets(table: &PieceTable, selections: &[Selection]) -> Option<Vec<Selection>> {
+    let mut grown = false;
+    let sels: Vec<Selection> = selections
+        .iter()
+        .map(|s| {
+            let r = s.range();
+            let Some(p) = pairs::enclosing(table, r.clone(), BRACKET_LIMIT) else { return *s };
+            grown = true;
+            let inner = p.open.end..p.close.start;
+            Selection::from_range(if inner == r { p.open.start..p.close.end } else { inner })
+        })
+        .collect();
+    grown.then(|| normalize_selections(table, &sels))
 }
 
 /// Selects the entire document.

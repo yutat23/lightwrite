@@ -399,8 +399,13 @@ impl Tokenizer {
 /// Incremental per-line state cache for one document.
 pub struct SyntaxHighlighter {
     tokenizer: Tokenizer,
-    /// State at the start of line i, valid for i < states.len().
+    /// State at the start of line i, known for i < valid.
     states: Vec<u8>,
+    valid: usize,
+    /// States from here on were known before an edit further up and still follow from one another:
+    /// once `advance` computes the same state for one of these lines, all of them hold again.
+    /// `valid..resume` holds leftovers. Without such states, valid == resume == states.len().
+    resume: usize,
 }
 
 impl SyntaxHighlighter {
@@ -410,7 +415,7 @@ impl SyntaxHighlighter {
     pub const MAX_TOKENIZED_LINE: usize = 64 * 1024;
 
     pub fn new(language: Arc<Language>) -> Self {
-        Self { tokenizer: language.tokenizer(), states: vec![0] }
+        Self { tokenizer: language.tokenizer(), states: vec![0], valid: 1, resume: 1 }
     }
 
     pub fn language(&self) -> &Arc<Language> {
@@ -418,25 +423,42 @@ impl SyntaxHighlighter {
     }
 
     pub fn valid_lines(&self) -> usize {
-        self.states.len()
+        self.valid
     }
 
+    /// Forgets the states after the first changed line. Those below the change are kept aside,
+    /// so an edit that opens or closes no span costs only the lines it touched.
     pub fn apply(&mut self, change: &TextChange) {
-        self.states.truncate(change.first_line + 1);
+        let len = self.states.len();
+        let known = if self.valid == len { 0 } else { self.resume };
+        let tail = known.max(change.old_last_line + 1);
+        self.valid = self.valid.min(change.first_line + 1);
+        if tail >= len {
+            self.states.truncate(self.valid);
+            self.resume = self.valid;
+            return;
+        }
+        self.resume = tail + change.new_last_line - change.old_last_line;
+        if self.resume > tail {
+            self.states.splice(tail..tail, std::iter::repeat_n(0, self.resume - tail));
+        } else {
+            self.states.drain(self.resume..tail);
+        }
     }
 
     pub fn reset(&mut self) {
         self.states = vec![0];
+        (self.valid, self.resume) = (1, 1);
     }
 
     /// Advances the state cache towards `line`, spending at most `budget`. True if reached.
     pub fn advance(&mut self, t: &PieceTable, line: usize, budget: Duration) -> bool {
         let target = line.min(t.line_feeds());
-        if self.states.len() > target {
+        if self.valid > target {
             return true;
         }
         let deadline = Instant::now() + budget;
-        let mut l = self.states.len() - 1;
+        let mut l = self.valid - 1;
         let mut state = self.states[l];
         let mut offset = t.line_start(l);
         let mut scratch = Vec::new();
@@ -444,15 +466,38 @@ impl SyntaxHighlighter {
         while l < target {
             let end = t.line_end(l);
             state = self.line_state(t, offset..end, state, &mut scratch);
-            self.states.push(state);
             offset = end + 1;
             l += 1;
+            self.push_state(l, state);
+            if self.valid > l + 1 {
+                // The rest was still right: go on from its end.
+                l = self.valid - 1;
+                state = self.states[l];
+                offset = t.line_start(l);
+            }
             checked += 1;
             if checked & 255 == 0 && Instant::now() > deadline {
                 return false;
             }
         }
         true
+    }
+
+    /// Records the state at the start of `line`, the first unknown one. One equal to a state kept
+    /// from before the last edits confirms that state and all after it.
+    fn push_state(&mut self, line: usize, state: u8) {
+        debug_assert_eq!(line, self.valid);
+        if line == self.states.len() {
+            self.states.push(state);
+        } else if line >= self.resume && self.states[line] == state {
+            self.valid = self.states.len();
+            self.resume = self.valid;
+            return;
+        } else {
+            self.states[line] = state;
+        }
+        self.valid += 1;
+        self.resume = self.resume.max(self.valid);
     }
 
     fn line_state(&self, t: &PieceTable, r: Range<usize>, state: u8, scratch: &mut Vec<u8>) -> u8 {
@@ -479,7 +524,7 @@ impl SyntaxHighlighter {
 
     /// Start state for `line` if known.
     pub fn state_at_line(&self, line: usize) -> Option<u8> {
-        self.states.get(line).copied()
+        self.states[..self.valid].get(line).copied()
     }
 
     /// Tokens of `line` (its bytes without the LF), from the cached start state (0 if unknown).

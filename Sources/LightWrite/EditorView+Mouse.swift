@@ -158,7 +158,7 @@ extension EditorView {
             }
             return true
         }
-        if !model.isReadOnly, let s = pb.string(forType: .string) {
+        if !model.isReadOnly, let s = pb.string(forType: .string)?.normalizedNewlines {
             let off = offset(at: convert(sender.draggingLocation, from: nil))
             model.apply([TextEdit(off..<off, s)], kind: .other) { r in [Selection(r[0])] }
             afterEdit()

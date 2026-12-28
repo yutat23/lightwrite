@@ -19,7 +19,8 @@ final class RowRender {
     var tabs: [CGFloat] = []
     var spaces: [CGFloat] = []
     var wideSpaces: [CGFloat] = []
-    var provisional = false
+    /// Syntax state the row was colored from; nil while it was unknown (or without a highlighter).
+    var state: UInt8?
 }
 
 private let colorKey = NSAttributedString.Key("LWColor")
@@ -35,6 +36,11 @@ extension EditorView {
         ctx.fill(dirtyRect)
 
         let rows = visibleRows()
+        let lastVisibleLine = layout.position(ofRow: max(rows.lowerBound, rows.upperBound - 1)).line
+        // After an edit only a few line states are missing: get them now, so this frame is final.
+        if let h = highlighter, h.validLines <= lastVisibleLine, h.validLines + 2000 > lastVisibleLine {
+            _ = h.advance(model.table, to: lastVisibleLine, budget: 0.002)
+        }
         let lh = lineHeight
         let cw = cellWidth
         let focused = window?.isKeyWindow == true && window?.firstResponder === self
@@ -42,10 +48,11 @@ extension EditorView {
         let textLeft = settings.showLineNumbers ? gutterWidth : 0
 
         let annotations = (delegate as? EditorWindowController)?.doc?.annotations
+        let selections = visibleSelections(rows)
         // Caret lines for current-line highlight.
         var caretLines = Set<Int>()
         if settings.highlightCurrentLine && rect == nil {
-            for s in model.selections where s.isEmpty { caretLines.insert(model.table.line(at: s.head)) }
+            for s in selections where s.isEmpty { caretLines.insert(model.table.line(at: s.head)) }
         }
 
         ctx.saveGState()
@@ -55,6 +62,7 @@ extension EditorView {
         // Box selection sits under the text.
         if let r = rect { drawRect(ctx, r, rows: rows, tx: tx, focused: focused) }
 
+        let word = selectedWord()
         var lastLine = -1
         var lineInfo: (start: Int, end: Int, entry: EditorLayout.LineEntry)?
         for row in rows {
@@ -62,8 +70,8 @@ extension EditorView {
             if y + lh < dirtyRect.minY || y > dirtyRect.maxY { continue }
             let (line, sub) = layout.position(ofRow: row)
             if line != lastLine {
-                let start = lineStart(line)
-                lineInfo = (start, model.table.lineEnd(line), layout.entry(line))
+                let range = model.table.lineRange(line)
+                lineInfo = (range.lowerBound, range.upperBound, layout.entry(line))
                 lastLine = line
             }
             guard let info = lineInfo else { continue }
@@ -103,6 +111,26 @@ extension EditorView {
                 }
             }
 
+            // The other places of the selected word.
+            if let word, !rr.isEmpty {
+                let firstCell = rowCell + max(0, Int((textLeft - tx) / cw))
+                let lo = layout.byte(e, row: sub, cell: Double(firstCell))
+                let hi = min(rr.upperBound, layout.byte(e, row: sub, cell: Double(max(firstCell, rowCell + Int((bounds.width - tx) / cw) + 1))) + 4)
+                ctx.setFillColor(theme.color(theme.foreground).withAlphaComponent(0.12).cgColor)
+                e.bytes.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress, lo < hi else { return }
+                    word.forEachMatch(base, length: buf.count, in: lo..<hi) { match in
+                        let r = match.range
+                        let place = info.start + r.lowerBound..<info.start + r.upperBound
+                        guard r.upperBound <= rr.upperBound, TextNavigation.wordRange(self.model.table, at: place.lowerBound) == place else { return true }
+                        let x = CGFloat(self.layout.cellAndRow(e, byte: r.lowerBound).cell - rowCell) * cw
+                        let right = CGFloat(self.cellIn(e, byte: r.upperBound, row: sub) - rowCell) * cw
+                        ctx.fill(NSRect(x: tx + x, y: y + 1, width: right - x, height: lh - 2))
+                        return true
+                    }
+                }
+            }
+
             // Find matches.
             if findGeneration == model.generation && !findMatches.isEmpty {
                 drawMatches(ctx, line: line, info: (info.start, info.end), e: e, sub: sub, rowCell: rowCell, y: y, tx: tx)
@@ -112,7 +140,7 @@ extension EditorView {
             if rect == nil {
                 let selColor = theme.color(focused ? theme.selection : theme.inactiveSelection).cgColor
                 ctx.setFillColor(selColor)
-                for s in model.selections where !s.isEmpty {
+                for s in selections where !s.isEmpty {
                     let r = s.range
                     if r.upperBound < info.start || r.lowerBound > info.end { continue }
                     let a = max(r.lowerBound, info.start), b = min(r.upperBound, info.end)
@@ -136,16 +164,8 @@ extension EditorView {
             }
             let render = rowRender(line: line, sub: sub, entry: e, clip: clip, rowCells: rowCells)
             let baseY = y + metrics.baseline
-            if settings.invisibles != InvisibleSettings() { drawInvisibles(ctx, render, x: tx, baseY: baseY, y: y) }
-            for run in render.runs {
-                ctx.textPosition = .zero  // glyph positions are relative to the text position
-                ctx.setFillColor(run.color)
-                run.positions.withUnsafeBufferPointer { pos in
-                    // Positions are in text space; the flipped text matrix negates y.
-                    var shifted = pos.map { CGPoint(x: $0.x + tx, y: -baseY) }
-                    CTFontDrawGlyphs(run.font, run.glyphs, &shifted, run.glyphs.count, ctx)
-                }
-            }
+            if settings.invisibles.marksText { drawInvisibles(ctx, render, x: tx, baseY: baseY, y: y) }
+            drawRuns(ctx, render, x: tx, baseY: baseY)
             if isLastRow && settings.invisibles.newlines && line < model.table.lineFeeds {
                 drawSymbol(ctx, "↵", x: tx + CGFloat(rowCells) * cw + 1, baseY: baseY)
             }
@@ -166,6 +186,8 @@ extension EditorView {
             ctx.fill(NSRect(x: floor(x), y: dirtyRect.minY, width: 1, height: dirtyRect.height))
         }
 
+        drawBrackets(ctx, rows: rows)
+
         // Carets.
         if focused && caretOn {
             ctx.setFillColor(theme.color(theme.caret).cgColor)
@@ -175,7 +197,7 @@ extension EditorView {
                 let p = displayCaretPoint(line: model.table.line(at: m.start), display: off)
                 ctx.fill(NSRect(x: p.x - w / 2, y: p.y, width: w, height: lh))
             } else if rect == nil {
-                for s in model.selections {
+                for s in selections {
                     let p = caretPoint(s.head)
                     ctx.fill(NSRect(x: round(p.x - w / 2), y: p.y, width: w, height: lh))
                 }
@@ -184,7 +206,67 @@ extension EditorView {
         ctx.restoreGState()
 
         if settings.showLineNumbers { drawGutter(ctx, rows: rows, dirtyRect: dirtyRect, caretLines: caretLines) }
-        scheduleHighlight(upTo: layout.position(ofRow: max(rows.lowerBound, rows.upperBound - 1)).line)
+        scheduleHighlight(upTo: lastVisibleLine)
+    }
+
+    /// Draws the glyphs of a row at `x` and its baseline. The text matrix must be flipped.
+    func drawRuns(_ ctx: CGContext, _ render: RowRender, x: CGFloat, baseY: CGFloat) {
+        for run in render.runs {
+            ctx.textPosition = .zero  // glyph positions are relative to the text position
+            ctx.setFillColor(run.color)
+            withUnsafeTemporaryAllocation(of: CGPoint.self, capacity: run.positions.count) { shifted in
+                // Positions are in text space; the flipped text matrix negates y.
+                for (i, p) in run.positions.enumerated() { shifted.initializeElement(at: i, to: CGPoint(x: p.x + x, y: -baseY)) }
+                CTFontDrawGlyphs(run.font, run.glyphs, shifted.baseAddress!, run.glyphs.count, ctx)
+            }
+        }
+    }
+
+    /// Finds the selected text elsewhere if it is exactly one word.
+    private func selectedWord() -> Matcher? {
+        guard settings.highlightSameWord, rect == nil, marked == nil, model.selections.count == 1,
+              let r = model.selections.first?.range, !r.isEmpty, r.count <= 200,
+              TextNavigation.wordRange(model.table, at: r.lowerBound) == r else { return nil }
+        let word = model.table.string(in: r)
+        if wordMatcher?.word != word {
+            guard let first = word.unicodeScalars.first, first == "_" || CharacterSet.alphanumerics.contains(first),
+                  let regex = try? Regex(word, options: SearchOptions(caseSensitive: true)) else { wordMatcher = nil; return nil }
+            wordMatcher = (word, regex.makeMatcher())
+        }
+        return wordMatcher?.matcher
+    }
+
+    /// Marks the bracket at the caret and its partner.
+    private func drawBrackets(_ ctx: CGContext, rows: Range<Int>) {
+        guard settings.highlightBrackets, rect == nil, marked == nil, model.selections.count == 1,
+              let s = model.selections.first, s.isEmpty else { return }
+        if bracketCache?.generation != model.generation || bracketCache?.caret != s.head {
+            // Looked up on every move of the caret: not too far.
+            bracketCache = (model.generation, s.head, BracketPair.matching(model.table, at: s.head, limit: 256 << 10))
+        }
+        guard let pair = bracketCache?.pair else { return }
+        let color = theme.color(theme.foreground)
+        for r in [pair.open, pair.close] {
+            let v = visualPos(of: r.lowerBound)
+            guard rows.contains(v.row) else { continue }
+            let e = layout.entry(v.line)
+            let end = cellIn(e, byte: r.upperBound - lineStart(v.line), row: v.sub)
+            let box = NSRect(x: textOriginX + CGFloat(v.cellInRow) * cellWidth - hScroll, y: rowY(v.row) + 1,
+                             width: CGFloat(end - v.cell) * cellWidth, height: lineHeight - 2)
+            ctx.setFillColor(color.withAlphaComponent(0.14).cgColor)
+            ctx.fill(box)
+            ctx.setStrokeColor(color.withAlphaComponent(0.4).cgColor)
+            ctx.setLineWidth(1)
+            ctx.stroke(box.insetBy(dx: 0.5, dy: 0.5))
+        }
+    }
+
+    /// The selections touching the visible rows; there can be many thousands in all.
+    func visibleSelections(_ rows: Range<Int>) -> [Selection] {
+        guard model.selections.count > 1 else { return model.selections }
+        let first = lineStart(layout.position(ofRow: rows.lowerBound).line)
+        let last = model.table.lineEnd(layout.position(ofRow: max(rows.lowerBound, rows.upperBound - 1)).line)
+        return model.selections.filter { max($0.anchor, $0.head) >= first && min($0.anchor, $0.head) <= last }
     }
 
     func cellIn(_ e: EditorLayout.LineEntry, byte: Int, row: Int) -> Int {
@@ -302,27 +384,41 @@ extension EditorView {
         ctx.fill(NSRect(x: 0, y: dirtyRect.minY, width: gw, height: dirtyRect.height))
         ctx.setFillColor(theme.color(theme.gutterBorder).cgColor)
         ctx.fill(NSRect(x: gw - 1, y: dirtyRect.minY, width: 1, height: dirtyRect.height))
-        let font = metrics.font
-        let normal = theme.color(theme.gutterForeground)
-        let current = theme.color(theme.gutterCurrent)
         var activeLines = caretLines
         if activeLines.isEmpty, let s = model.selections.last { activeLines.insert(model.table.line(at: s.head)) }
-        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        let bookmarks = (delegate as? EditorWindowController)?.doc?.annotations.bookmarks ?? []
+        // The numbers of all rows are drawn at once, those of the caret lines in their own color.
+        var glyphs: (normal: [CGGlyph], current: [CGGlyph]) = ([], [])
+        var positions: (normal: [CGPoint], current: [CGPoint]) = ([], [])
+        let digits = metrics.digits
+        let right = gw - metrics.digitWidth * 1.1
         for row in rows {
             let (line, sub) = layout.position(ofRow: row)
             guard sub == 0 else { continue }
             let y = rowY(row)
             if y + lineHeight < dirtyRect.minY || y > dirtyRect.maxY { continue }
-            if (delegate as? EditorWindowController)?.doc?.annotations.bookmarks.contains(line) == true {
+            if bookmarks.contains(line) {
                 ctx.setFillColor(NSColor.controlAccentColor.cgColor)
                 ctx.fillEllipse(in: NSRect(x: 3, y: y + lineHeight / 2 - 3.5, width: 7, height: 7))
             }
-            let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: activeLines.contains(line) ? current : normal]
-            let ct = CTLineCreateWithAttributedString(NSAttributedString(string: String(line + 1), attributes: attr))
-            let w = CTLineGetTypographicBounds(ct, nil, nil, nil)
-            ctx.textPosition = CGPoint(x: gw - CGFloat(w) - metrics.digitWidth * 1.1, y: y + metrics.baseline)
-            CTLineDraw(ct, ctx)
+            let active = activeLines.contains(line)
+            var x = right
+            var n = line + 1
+            while n > 0 {
+                let d = digits[n % 10]
+                x -= d.advance
+                let p = CGPoint(x: x, y: -(y + metrics.baseline))
+                if active { glyphs.current.append(d.glyph); positions.current.append(p) } else { glyphs.normal.append(d.glyph); positions.normal.append(p) }
+                n /= 10
+            }
         }
+        // Positions are in text space; the flipped text matrix negates y.
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textPosition = .zero
+        ctx.setFillColor(theme.color(theme.gutterForeground).cgColor)
+        CTFontDrawGlyphs(metrics.digitFont, glyphs.normal, positions.normal, glyphs.normal.count, ctx)
+        ctx.setFillColor(theme.color(theme.gutterCurrent).cgColor)
+        CTFontDrawGlyphs(metrics.digitFont, glyphs.current, positions.current, glyphs.current.count, ctx)
     }
 
     // MARK: Invisibles
@@ -358,8 +454,12 @@ extension EditorView {
     }
 
     private func drawSymbol(_ ctx: CGContext, _ s: String, x: CGFloat, baseY: CGFloat) {
-        let font = NSFont.systemFont(ofSize: metrics.font.pointSize * 0.8)
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: theme.color(theme.invisible)]))
+        let line: CTLine
+        if let known = symbolCache[s] { line = known } else {
+            let font = NSFont.systemFont(ofSize: metrics.font.pointSize * 0.8)
+            line = CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: theme.color(theme.invisible)]))
+            symbolCache[s] = line
+        }
         ctx.textPosition = CGPoint(x: x, y: baseY)
         CTLineDraw(line, ctx)
     }
@@ -369,13 +469,32 @@ extension EditorView {
     func rowRender(line: Int, sub: Int, entry e: EditorLayout.LineEntry, clip: Int, rowCells: Int) -> RowRender {
         let isOverlay = layout.overlay?.line == line
         let key = RowKey(line: line, sub: sub, clip: clip)
-        if !isOverlay, let r = rowCache[key] { return r }
+        let state = highlighter?.state(atLine: line)
+        if highlighter != nil && state == nil { highlightPending = true }
+        // A row whose line state is being computed again keeps its colors until the state is known.
+        if !isOverlay, let r = rowCache[key], state == nil || r.state == state { return r }
         let r = buildRow(line: line, sub: sub, e: e, clip: clip, rowCells: rowCells)
         if !isOverlay {
             if rowCache.count > 3000 { rowCache.removeAll() }
             rowCache[key] = r
         }
         return r
+    }
+
+    /// Keeps the rows of lines outside the change, under their new line numbers.
+    func adjustRowCache(_ change: TextChange) {
+        if change.lineDelta == 0 {
+            rowCache = rowCache.filter { $0.key.line < change.firstLine || $0.key.line > change.newLastLine }
+            return
+        }
+        var kept: [RowKey: RowRender] = [:]
+        kept.reserveCapacity(rowCache.count)
+        for (key, r) in rowCache {
+            if key.line < change.firstLine { kept[key] = r } else if key.line > change.oldLastLine {
+                kept[RowKey(line: key.line + change.lineDelta, sub: key.sub, clip: key.clip)] = r
+            }
+        }
+        rowCache = kept
     }
 
     private func buildRow(line: Int, sub: Int, e: EditorLayout.LineEntry, clip: Int, rowCells: Int) -> RowRender {
@@ -387,8 +506,8 @@ extension EditorView {
         let widths = layout.widths.table!
 
         var tokens: [Token] = []
+        render.state = highlighter?.state(atLine: line)  // also for a line too long to be colored
         if let h = highlighter, e.bytes.count <= 64 * 1024 {
-            if h.state(atLine: line) == nil { render.provisional = true; highlightPending = true }
             tokens = e.bytes.withUnsafeBufferPointer { h.tokens($0, line: line) }
         }
 
@@ -412,14 +531,15 @@ extension EditorView {
                 let endCell = startCell + clipBlock * 2 + Int(bounds.width / cw) + 2 * cellsPerHalf
                 end = walker.byte(atOrAfterCell: endCell, from: LineLayout.Mark(byte: i, cell: cell), limit: rr.upperBound).byte
             }
-            var tk = tokens.firstIndex { $0.range.upperBound > i } ?? tokens.count
+            var tk = tokens.partitionPoint { $0.range.upperBound <= i }
+            var tokenColor = tokens.indices.contains(tk) ? tokens[tk].type.index : 0
             walker.forEachStep(from: LineLayout.Mark(byte: i, cell: cell), to: end) { scalar, len, width, cell in
                 let st = (scalar: scalar, len: len, width: width)
-                while tk < tokens.count && tokens[tk].range.upperBound <= i { tk += 1 }
-                var color: UInt8 = 0
-                if tk < tokens.count && tokens[tk].range.lowerBound <= i {
-                    color = UInt8(TokenType.allCases.firstIndex(of: tokens[tk].type) ?? 0)
+                while tk < tokens.count && tokens[tk].range.upperBound <= i {
+                    tk += 1
+                    if tk < tokens.count { tokenColor = tokens[tk].type.index }
                 }
+                let color = tk < tokens.count && tokens[tk].range.lowerBound <= i ? tokenColor : 0
                 let x = CGFloat(cell - rowCell) * cw
                 let v = st.scalar
                 func push(_ u: UniChar) {
@@ -459,7 +579,7 @@ extension EditorView {
         }
         let ctLine = CTLineCreateWithAttributedString(attr)
         let fg = theme.color(theme.foreground).cgColor
-        let palette: [CGColor] = TokenType.allCases.map { theme.tokenColor($0)?.cgColor ?? fg }
+        let palette = tokenPalette
         let runs = CTLineGetGlyphRuns(ctLine) as! [CTRun]
         var lastBaseX: CGFloat = 0, lastBasePos: CGFloat = 0, lastIndex = -1
         for run in runs {
@@ -507,8 +627,8 @@ extension EditorView {
             let target = self.layout.position(ofRow: max(0, self.visibleRows().upperBound - 1)).line
             if h.advance(self.model.table, to: target, budget: 0.008) {
                 if self.highlightPending {
+                    // Rows colored from another state are built again when drawn.
                     self.highlightPending = false
-                    self.rowCache = self.rowCache.filter { !$0.value.provisional }
                     self.needsDisplay = true
                 }
             } else {

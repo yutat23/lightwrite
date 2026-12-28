@@ -89,6 +89,40 @@ impl View {
                 }
                 return true;
             }
+            Command::AllMatches => {
+                match ec::select_all_occurrences(table, &sels) {
+                    // The view stays where it is.
+                    Some(ec::Occurrences::Selections(s)) => {
+                        self.rect = None;
+                        self.model.break_undo_coalescing();
+                        self.model.set_selections(s);
+                        self.goal_x = None;
+                        self.status_changed = true;
+                        self.invalidate();
+                    }
+                    Some(ec::Occurrences::TooMany(_)) | None => beep(),
+                }
+                return true;
+            }
+            Command::GoToBracket | Command::SelectInBrackets => {
+                let found = if cmd == Command::GoToBracket { ec::go_to_bracket(table, &sels) } else { ec::select_in_brackets(table, &sels) };
+                match found {
+                    Some(s) => self.set_selections(s),
+                    None => beep(),
+                }
+                return true;
+            }
+            Command::JoinLines => match ec::plan_join_lines(table, &sels) {
+                Some(p) => p,
+                None => {
+                    beep();
+                    return true;
+                }
+            },
+            Command::SortLinesDescending => ec::plan_sort_lines_descending(table, &sels),
+            Command::ReverseLines => ec::plan_reverse_lines(table, &sels),
+            Command::TabsToSpaces => ec::plan_tabs_to_spaces(table, &sels, self.tab_width()),
+            Command::SpacesToTabs => ec::plan_spaces_to_tabs(table, &sels, self.tab_width()),
             Command::Indent => ec::plan_shift_right(table, &sels, self.tab_width(), self.soft_tabs()),
             Command::Outdent => ec::plan_shift_left(table, &sels, self.tab_width()),
             Command::ToggleComment => match self.comment_prefix.as_deref() {
@@ -134,7 +168,37 @@ impl View {
             self.after_rect_edit(res);
             return;
         }
+        if self.pairs(Some(text)) {
+            return;
+        }
         self.insert_text(text, EditKind::Typing);
+    }
+
+    /// Types `text` (backspace: `None`) with automatic pairs. False if it is an ordinary edit.
+    fn pairs(&mut self, text: Option<&str>) -> bool {
+        if !crate::settings::current().auto_pairs || self.rect.is_some() {
+            return false;
+        }
+        let Some(plan) = ec::plan_pairs(self.model.table(), self.model.selections(), text) else { return false };
+        if plan.is_empty() {
+            self.set_selections(plan.selections);
+        } else {
+            self.apply_plan(plan);
+        }
+        true
+    }
+
+    /// Tidies the text as the settings ask before it is saved.
+    pub(crate) fn tidy_for_save(&mut self) {
+        let s = crate::settings::current();
+        if self.extra.read_only || self.loading || !(s.trim_on_save || s.final_newline_on_save) {
+            return;
+        }
+        let lang = self.doc.language_name.as_deref();
+        if let Some(plan) = ec::plan_tidy(self.model.table(), self.model.selections(), s.trim_on_save, s.final_newline_on_save, lang) {
+            self.model.break_undo_coalescing();
+            self.apply_plan(plan);
+        }
     }
 
     pub(crate) fn after_rect_edit(&mut self, res: rect::RectEditResult) {
@@ -200,6 +264,9 @@ impl View {
                 }
                 return;
             }
+        }
+        if !forward && !word && self.pairs(None) {
+            return;
         }
         let table = self.model.table();
         let sels = self.model.selections();

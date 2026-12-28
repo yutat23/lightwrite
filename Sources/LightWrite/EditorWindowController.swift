@@ -56,6 +56,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var scrollObserver: Any?
     private var appearanceObservation: NSKeyValueObservation?
     private var lastAppDark: Bool?
+    private(set) var fullScreenExit: NSTitlebarAccessoryViewController?
 
     var doc: Document? { document as? Document }
 
@@ -414,8 +415,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         guard editor === self.editor else { return }
         doc?.annotations.adjust(change)
         doc?.updateDirtyState()
-        findBar.controller?.textDidChange()
-        minimap.invalidate(from: change.firstLine)
+        findBar.controller?.textDidChange(change)
+        minimap.adjust(change)
         markdown?.changed()
     }
 
@@ -438,7 +439,37 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     override func windowTitle(forDocumentDisplayName displayName: String) -> String { displayName }
 
+    func windowDidEnterFullScreen(_ notification: Notification) { updateFullScreenExit() }
+    func windowWillExitFullScreen(_ notification: Notification) { updateFullScreenExit(leaving: true) }
+    func windowDidExitFullScreen(_ notification: Notification) { updateFullScreenExit() }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { updateFullScreenExit() }
+
+    /// With the menu bar set to stay visible in full screen, macOS never shows the window buttons
+    /// of a window with a toolbar, so full screen gets its own button to leave it.
+    private func updateFullScreenExit(leaving: Bool = false) {
+        guard let window else { return }
+        let wanted = !leaving && window.styleMask.contains(.fullScreen)
+        guard wanted != (fullScreenExit != nil) else { return }
+        if wanted {
+            let image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: "フルスクリーンを解除")!
+            let button = NSButton(image: image, target: window, action: #selector(NSWindow.toggleFullScreen(_:)))
+            button.isBordered = false
+            button.toolTip = "フルスクリーンを解除（⌃⌘F）"
+            button.frame = NSRect(x: 0, y: 0, width: 36, height: 28)
+            let accessory = NSTitlebarAccessoryViewController()
+            accessory.view = button
+            accessory.layoutAttribute = .leading
+            window.addTitlebarAccessoryViewController(accessory)
+            fullScreenExit = accessory
+        } else {
+            fullScreenExit?.removeFromParent()
+            fullScreenExit = nil
+        }
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
+        // A tab opened in, or left out of, full screen may not have been told.
+        updateFullScreenExit()
         diskWatch.check()
         editor.needsDisplay = true
         editor.restartBlink()
