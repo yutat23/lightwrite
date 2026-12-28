@@ -3,7 +3,9 @@
 ## 未リリース / Unreleased
 
 - Windows 11 で、最大化したウィンドウの最小化・元に戻す・閉じるボタンが効かない問題を修正しました。
+- macOS で、フルスクリーンの解除ボタンをタイトルバーの左端に追加しました。メニューバーを常に表示する設定では、信号ボタンが現れず画面上から戻れませんでした。
 - Fixed the minimize, restore and close buttons not responding in maximized windows on Windows 11.
+- Added a button to leave full screen on macOS, where the window buttons stay hidden if the menu bar is always visible.
 
 ## [v0.3.1](https://github.com/yutat23/lightwrite/releases/tag/v0.3.1) — 2026-12-28
 

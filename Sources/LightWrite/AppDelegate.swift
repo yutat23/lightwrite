@@ -126,6 +126,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let item = menu.items.first(where: { $0.action == #selector(NSWindow.toggleFullScreen(_:)) }) {
+            let full = NSApp.keyWindow?.styleMask.contains(.fullScreen) == true
+            item.title = full ? "フルスクリーンを解除" : "フルスクリーンにする"
+            return
+        }
         if menu === languageMenu {
             menu.removeAllItems()
             menu.addItem(withTitle: "プレーンテキスト", action: #selector(EditorWindowController.selectLanguage(_:)), keyEquivalent: "")
@@ -301,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.addItem(.separator())
         let tb = item("ツールバーをカスタマイズ…", #selector(NSWindow.runToolbarCustomizationPalette(_:)))
         view.addItem(tb)
+        view.delegate = self
         view.addItem(item("フルスクリーンにする", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
         addSubmenu(main, view)
         addToolMenus(edit: edit, find: find, view: view, app: app)
