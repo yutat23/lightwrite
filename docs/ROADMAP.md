@@ -7,9 +7,9 @@
 | v0.1.0 | 開発の基準 | Mac・Windows 共通のテキストエンジン、巨大ファイル編集、検索・置換、矩形選択、Grep |
 | v0.1.1 | 自動更新の実装 | GitHub Releases の確認、利用者の承認、配布物の検証、通常終了時の入れ替え |
 | v0.2.0 | 機能統合版 | 下記の5分野をまとめて実装 |
-| v0.3.0 | 初回公開候補 | Markdown の原文編集支援、分割表示、読み取り用のプレビュー。Mac・Windows で通常編集との両立を検証 |
+| v0.3.0 | [初回正式版](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0) | Markdown の原文編集支援、分割表示、読み取り用のプレビュー。Mac・Windows で通常編集との両立を検証 |
 
-v0.1.0 と v0.1.1 は開発上の区切り。公開版の初回インストールは手動で行い、その後の更新はアプリから取得できるようにする。
+v0.1.0 から v0.2.0 までは開発上の区切り。初回は ZIP を手動でダウンロードし、その後の更新はアプリから取得できる。
 
 ### v0.2.0 の範囲
 
@@ -28,7 +28,7 @@ v0.1.0 と v0.1.1 は開発上の区切り。公開版の初回インストー�
 - `scripts/package-macos.sh` で `LightWrite-X.Y.Z-macos-arm64.zip` を作成する。
 - `scripts/package-windows.ps1` で `LightWrite-X.Y.Z-windows-arm64.zip` と `LightWrite-X.Y.Z-windows-x64.zip` を作成する。
 - 各 OS のビルド後、`cargo test -p lightwrite-core --lib package_update_in_isolation -- --ignored` で該当する ZIP の検証と入れ替えを一時フォルダで試せる。
-- 公開前のテストでは GitHub からの実取得を確認できない。初回公開後にダウンロードと更新経路を別途確認する。
+- 公開後に認証なしで最新の正式版と各 ZIP を取得し、ファイルサイズと SHA-256 が CI の結果と一致することを確認する。
 
 ## v0.3.0 の範囲
 

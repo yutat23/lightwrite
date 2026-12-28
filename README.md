@@ -1,12 +1,12 @@
 # LightWrite
 
-[English](README.en.md) · [変更履歴](CHANGELOG.md) · [セキュリティ報告](SECURITY.md)
+[ダウンロード](https://github.com/yutat23/lightwrite/releases/latest) · [English](README.en.md) · [変更履歴](CHANGELOG.md) · [セキュリティ報告](SECURITY.md)
 
 <img src="docs/icon-preview.png" width="128" alt="LightWrite icon">
 
 軽量・高速な macOS / Windows 用テキストエディタ。巨大ファイル（1GB 級）の編集、正規表現検索・置換、矩形選択、複数ファイルの Grep 置換、ログ追従に対応します。
 
-**開発版 v0.3.0** で [Markdown の編集・分割・プレビュー](docs/MARKDOWN.md)に対応しました。[軽量性の検証結果](docs/MARKDOWN-PERFORMANCE.md)と[ロードマップ](docs/ROADMAP.md)も参照できます。
+初の正式版 [v0.3.0](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0) で [Markdown の編集・分割・プレビュー](docs/MARKDOWN.md)に対応しました。[軽量性の検証結果](docs/MARKDOWN-PERFORMANCE.md)と[ロードマップ](docs/ROADMAP.md)も参照できます。
 
 - Mac は Swift + AppKit、Windows は Rust + Win32 / Direct2D のネイティブアプリ（Electron / WebView なし）。テキストエンジンは両方で同じ Rust コア
 - 独自テキストエンジン（Piece Table + mmap）と、セル格子に文字を並べる独自描画
@@ -25,13 +25,13 @@
 
 ## 入手方法
 
-初回公開候補は v0.3.0 です。公開後は [Releases](https://github.com/yutat23/lightwrite/releases) から ZIP をダウンロードし、展開して使えます。公開前やご自身でビルドする場合は以下の手順を参照してください。
+お使いの環境に合う ZIP をダウンロードし、展開してからアプリを開いてください。[v0.3.0 のリリースノート](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0)
 
-| 環境 | ZIP ファイル名の末尾 | 起動するファイル |
+| 環境 | ダウンロード（v0.3.0） | 起動するファイル |
 |---|---|---|
-| Mac（Apple Silicon） | `macos-arm64.zip` | `LightWrite.app` |
-| Windows（Intel・AMD） | `windows-x64.zip` | `lightwrite.exe` |
-| Windows（Arm） | `windows-arm64.zip` | `lightwrite.exe` |
+| Mac（Apple Silicon） | [`macos-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-macos-arm64.zip) | `LightWrite.app` |
+| Windows（Intel・AMD） | [`windows-x64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-x64.zip) | `lightwrite.exe` |
+| Windows（Arm） | [`windows-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-arm64.zip) | `lightwrite.exe` |
 
 Mac 版は ad-hoc 署名で、Apple の公証は受けていません。Windows 版も発行元のコード署名はありません。OS が初回起動を制限する場合があります。
 
@@ -147,7 +147,7 @@ macOS 27.2.1 上で各 5 回、ログを折り返しなしで開いたときの�
 
 ### アップデート
 
-Mac は「LightWrite」、Windows は「ヘルプ」に「アップデートを確認…」と「起動時にアップデートを自動確認」があります。自動確認は初期状態ではオフです。公開後の [GitHub Releases](https://github.com/yutat23/lightwrite/releases) の最新通常版を確認し、利用者が承認すると該当する OS・CPU の ZIP を取得します。GitHub が返したサイズと SHA-256、アプリの版数などを照合し、通常終了時に入れ替えます。反映は次回起動時です。
+Mac は「LightWrite」、Windows は「ヘルプ」に「アップデートを確認…」と「起動時にアップデートを自動確認」があります。自動確認は初期状態ではオフです。[GitHub Releases](https://github.com/yutat23/lightwrite/releases/latest) の最新の正式版を確認し、利用者が承認すると該当する OS・CPU の ZIP を取得します。GitHub が返したサイズと SHA-256、アプリの版数などを照合し、通常終了時に入れ替えます。反映は次回起動時です。
 
 更新にはシステムの curl と、アプリを置いたフォルダへの書き込み権限が必要です。非公開リポジトリや公開リリースのない状態では取得できません。配布元の信頼は GitHub とリポジトリの公開権限に依存します。Mac の ad-hoc 署名は配布者の身元を証明しません。
 

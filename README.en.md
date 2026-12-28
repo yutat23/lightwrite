@@ -1,6 +1,6 @@
 # LightWrite
 
-[日本語](README.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+[Download](https://github.com/yutat23/lightwrite/releases/latest) · [日本語](README.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 <img src="docs/icon-preview.png" width="128" alt="LightWrite icon">
 
@@ -20,13 +20,13 @@ A shared Rust core handles text, encodings, search and Markdown parsing. The Mac
 
 ## Getting started
 
-Version 0.3.0 is the first public release candidate. Once published, download the ZIP for your system from [Releases](https://github.com/yutat23/lightwrite/releases), extract it and open the application. Until then, use the build instructions below.
+Download the ZIP for your system, extract it and open the application. [Read the v0.3.0 release notes](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0).
 
-| Platform | ZIP suffix | Application |
+| Platform | Download (v0.3.0) | Application |
 |---|---|---|
-| macOS 14 or newer, Apple Silicon | `macos-arm64.zip` | `LightWrite.app` |
-| Windows 10 or 11, Intel or AMD | `windows-x64.zip` | `lightwrite.exe` |
-| Windows 10 or 11, Arm | `windows-arm64.zip` | `lightwrite.exe` |
+| macOS 14 or newer, Apple Silicon | [`macos-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-macos-arm64.zip) | `LightWrite.app` |
+| Windows 10 or 11, Intel or AMD | [`windows-x64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-x64.zip) | `lightwrite.exe` |
+| Windows 10 or 11, Arm | [`windows-arm64.zip`](https://github.com/yutat23/lightwrite/releases/download/v0.3.0/LightWrite-0.3.0-windows-arm64.zip) | `lightwrite.exe` |
 
 Mac builds use an ad hoc signature and are not notarized. Windows builds do not carry a publisher signature. Your operating system may restrict the first launch.
 
@@ -69,7 +69,7 @@ Documents over 1 MiB use manual refresh. Documents over 8 MiB remain in source v
 
 Saving a session stores unsaved text in plain text in `~/Library/Application Support/LightWrite/Session/` on Mac or `%APPDATA%\LightWrite\session.json` on Windows.
 
-Automatic update checks are off by default. After the first public release, LightWrite can check GitHub Releases for newer stable versions. It asks for confirmation before downloading, verifies the size and SHA-256 reported by GitHub, then stages the update for normal application exit. The update needs system curl and write access to the application directory.
+Automatic update checks are off by default. LightWrite can check GitHub Releases for newer stable versions. It asks for confirmation before downloading, verifies the size and SHA-256 reported by GitHub, then stages the update for normal application exit. The update needs system curl and write access to the application directory.
 
 ## Build and test
 

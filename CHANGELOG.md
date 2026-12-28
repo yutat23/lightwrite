@@ -1,8 +1,8 @@
 # 変更履歴 / Changelog
 
-## v0.3.0 — 初回公開候補 / Unreleased
+## [v0.3.0](https://github.com/yutat23/lightwrite/releases/tag/v0.3.0) — 2026-12-28
 
-初回配布に向けて、以下の機能をまとめました。v0.1.0 から v0.2.0 までは開発上の区切りです。
+LightWrite の初回リリースです。v0.1.0 から v0.2.0 までは開発上の区切りです。
 
 - **Markdown**　原文編集、ライブプレビュー付き分割、閲覧表示を切り替えられます。見出し・リスト・表の入力支援、目次、検索、原文への移動に対応しました。[操作ガイド](docs/MARKDOWN.md)
 - **検索と置換**　正規表現、複数ファイルの Grep、変更内容を確認してから実行する Grep 置換、バックアップを利用できます。
@@ -12,7 +12,7 @@
 
 ### English
 
-This is the first public release candidate. Versions v0.1.0 through v0.2.0 were internal milestones.
+This is the first public release of LightWrite. Versions v0.1.0 through v0.2.0 were internal milestones.
 
 - Edit Markdown in source, split or reading mode. Navigate headings, search rendered text and jump back to the source.
 - Search across files with regular expressions. Review replacements and keep backups.

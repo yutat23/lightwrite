@@ -2,7 +2,7 @@
 
 ## 日本語
 
-LightWrite の最新安定版を対象にしています。初回リリース前は `main` のコミット番号をお知らせください。
+LightWrite の最新安定版を対象にしています。開発版で確認した場合は、該当するコミット番号もお知らせください。
 
 脆弱性の可能性がある場合は [GitHub の非公開報告フォーム](https://github.com/yutat23/lightwrite/security/advisories/new) を使用してください。フォームが利用できない場合は、[Issue](https://github.com/yutat23/lightwrite/issues/new) で非公開の連絡先を希望する旨だけをお知らせください。詳細や検証用ファイルを公開 Issue や Pull Request に載せないでください。
 
@@ -10,7 +10,7 @@ LightWrite の最新安定版を対象にしています。初回リリース前
 
 ## English
 
-We review reports against the latest stable release. Before the first release, please include the affected commit on `main`.
+We review reports against the latest stable release. For development builds, please include the affected commit.
 
 Use [GitHub private vulnerability reporting](https://github.com/yutat23/lightwrite/security/advisories/new). If the form is unavailable, [open an issue](https://github.com/yutat23/lightwrite/issues/new) asking only for a private contact channel. Keep details and sample files out of public issues and pull requests.
 
