@@ -7,6 +7,7 @@ use std::time::Duration;
 use lightwrite_core::syntax::{Language, LanguageDefinition, LanguageRegistry, SyntaxHighlighter, TokenType};
 use lightwrite_core::TextChange;
 
+use crate::model::LWChange;
 use crate::table::table_ref;
 use crate::{free_handle, guard, guard_value, into_handle, invalid, put, slice, LWBytesCallback, LWStatus, LWTable, LW_STATUS_OK};
 
@@ -165,15 +166,17 @@ pub unsafe extern "C" fn lw_highlighter_valid_lines(h: *const LWHighlighter) -> 
     guard_value(0, || unsafe { h.as_ref() }.map_or(0, |h| h.highlighter.valid_lines()))
 }
 
-/// Forgets the states after `first_line`, the first line an edit touched.
+/// Tells the highlighter about an edit: the states after its first line are computed again as
+/// needed.
 ///
 /// # Safety
 /// `h` must be a live highlighter not used elsewhere during the call.
 #[no_mangle]
-pub unsafe extern "C" fn lw_highlighter_invalidate(h: *mut LWHighlighter, first_line: usize) {
+pub unsafe extern "C" fn lw_highlighter_apply(h: *mut LWHighlighter, change: LWChange) {
     guard_value((), || {
         if let Some(h) = unsafe { h.as_mut() } {
-            h.highlighter.apply(&TextChange { first_line, old_last_line: first_line, new_last_line: first_line });
+            let LWChange { first_line, old_last_line, new_last_line } = change;
+            h.highlighter.apply(&TextChange { first_line, old_last_line, new_last_line });
         }
     })
 }
@@ -286,7 +289,7 @@ mod tests {
             assert_eq!(lw_highlighter_tokens(h, line.as_ptr(), line.len(), 1, &mut toks as *mut _ as *mut c_void, Some(collect_tokens)), 0);
             let comment = token_index(TokenType::Comment);
             assert_eq!(toks, vec![(0, 4, comment), (5, 9, comment)]);
-            lw_highlighter_invalidate(h, 0);
+            lw_highlighter_apply(h, LWChange::default());
             assert_eq!(lw_highlighter_valid_lines(h), 1);
 
             let mut json: Vec<u8> = Vec::new();

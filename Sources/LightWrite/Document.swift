@@ -112,6 +112,7 @@ final class Document: NSDocument {
             completionHandler(CocoaError(.userCancelled))
             return
         }
+        if saveOperation == .saveOperation || saveOperation == .saveAsOperation { tidyForSave() }
         let state = model.stateID
         super.save(to: url, ofType: typeName, for: saveOperation) { error in
             if error == nil && saveOperation != .saveToOperation {
@@ -128,6 +129,17 @@ final class Document: NSDocument {
             self.editorController?.updateStatus()
             completionHandler(error)
         }
+    }
+
+    /// Removes blanks at line ends and ends the text with a line break, as the settings ask.
+    func tidyForSave() {
+        let s = SettingsStore.shared.settings
+        // Markdown keeps the blanks: two of them at the end of a line break it.
+        let trim = s.trimOnSave && languageName != "Markdown"
+        guard trim || s.finalNewlineOnSave else { return }
+        editorController?.editor.unmarkText()
+        model.breakUndoCoalescing()
+        if model.tidy(trim: trim, finalNewline: s.finalNewlineOnSave) { editorController?.editor.rect = nil }
     }
 
     override func writableTypes(for saveOperation: NSDocument.SaveOperationType) -> [String] {

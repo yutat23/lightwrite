@@ -7,6 +7,9 @@ struct InvisibleSettings: Codable, Equatable {
     var fullwidthSpaces = true
     var newlines = true
     var endOfFile = false
+
+    /// Whether any mark inside the text of a line is on.
+    var marksText: Bool { tabs || spaces || fullwidthSpaces }
 }
 
 struct LanguageOverride: Codable, Equatable {
@@ -34,6 +37,13 @@ struct AppSettings: Codable, Equatable {
     var softTabs = false
     var wrapLines = false
     var autoIndent = true
+    /// Typing an opening bracket or a quote also inserts its partner.
+    var autoPairs = false
+    /// Mark the bracket at the caret and its partner, and the other places of a selected word.
+    var highlightBrackets = true
+    var highlightSameWord = true
+    var trimOnSave = false
+    var finalNewlineOnSave = false
     var markdownOpenInPreview = false
     var showLineNumbers = true
     var highlightCurrentLine = true

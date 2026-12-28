@@ -21,10 +21,21 @@ struct Theme: Codable, Equatable {
     var pageGuide: String
     var tokens: [String: String]
 
-    func color(_ hex: String) -> NSColor { NSColor(hex: hex) ?? .textColor }
+    /// Parsed colors by their text: drawing asks for the same few many times per frame.
+    /// Used on the main thread only, like all drawing.
+    private static var parsed: [String: NSColor?] = [:]
+
+    private static func parse(_ hex: String) -> NSColor? {
+        if let known = parsed[hex] { return known }
+        let color = NSColor(hex: hex)
+        parsed[hex] = .some(color)
+        return color
+    }
+
+    func color(_ hex: String) -> NSColor { Theme.parse(hex) ?? .textColor }
 
     func tokenColor(_ t: TokenType) -> NSColor? {
-        tokens[t.rawValue].flatMap { NSColor(hex: $0) }
+        tokens[t.rawValue].flatMap { Theme.parse($0) }
     }
 
     /// Built-in themes loaded from `editor/data/themes.json` (bundled as `themes.json` in `.app`).

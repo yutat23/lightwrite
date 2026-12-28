@@ -1,4 +1,4 @@
-//! Byte storage (owned or memory-mapped) with a parallel 64 KiB block index
+//! Byte storage (owned or memory-mapped) with a parallel 16 KiB block index
 //! for O(log N) line and UTF-16 offset queries.
 
 use std::ops::Range;
@@ -9,12 +9,15 @@ use rayon::prelude::*;
 #[cfg(windows)]
 use std::fs::File;
 
-/// Log2 of the index block size (64 KiB).
-pub const BLOCK_SHIFT: usize = 16;
-/// Size of each index block in bytes (64 KiB).
+/// Log2 of the index block size (16 KiB). A lookup scans at most one block, and the index costs
+/// 16 bytes per block (1 MiB for a 1 GiB file).
+pub const BLOCK_SHIFT: usize = 14;
+/// Size of each index block in bytes (16 KiB).
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 /// Minimum buffer size to automatically build a block index.
-pub const INDEX_THRESHOLD: usize = 256 * 1024;
+pub const INDEX_THRESHOLD: usize = 32 * 1024;
+/// Smaller buffers are indexed on the calling thread (without starting the thread pool).
+const PARALLEL_THRESHOLD: usize = 1 << 20;
 
 /// Validation summary returned by [`ByteBuffer::build_index_with_validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +50,7 @@ impl Storage {
     }
 }
 
-/// Immutable byte storage with an optional 64 KiB prefix-sum index of LF and UTF-16 counts.
+/// Immutable byte storage with an optional 16 KiB prefix-sum index of LF and UTF-16 counts.
 pub struct ByteBuffer {
     storage: Storage,
     lf_prefix: Vec<usize>,
@@ -171,12 +174,12 @@ impl ByteBuffer {
         }
     }
 
-    /// Builds the 64 KiB block index in parallel using rayon.
+    /// Builds the 16 KiB block index in parallel using rayon.
     pub fn build_index(&mut self) {
         let _ = self.build_index_inner(false);
     }
 
-    /// Builds the 64 KiB block index in parallel while also validating UTF-8 and counting CRs.
+    /// Builds the 16 KiB block index in parallel while also validating UTF-8 and counting CRs.
     pub fn build_index_with_validate(&mut self) -> IndexInfo {
         self.build_index_inner(true)
     }
@@ -196,26 +199,28 @@ impl ByteBuffer {
         }
 
         let blocks = count.div_ceil(BLOCK_SIZE);
-        let results: Vec<(usize, usize, bool, usize)> = (0..blocks)
-            .into_par_iter()
-            .map(|i| {
-                let s = i << BLOCK_SHIFT;
-                let e = (s + BLOCK_SIZE).min(count);
-                let chunk = &bytes[s..e];
-                let (lf, u16_units) = scan::count_lf_and_utf16(chunk);
-                if validate {
-                    let cr = if memchr::memchr(b'\r', chunk).is_some() {
-                        scan::count_byte(b'\r', chunk)
-                    } else {
-                        0
-                    };
-                    let valid = scan::validate_utf8_block(bytes, s, e);
-                    (lf, u16_units, valid, cr)
+        let scan_block = |i: usize| {
+            let s = i << BLOCK_SHIFT;
+            let e = (s + BLOCK_SIZE).min(count);
+            let chunk = &bytes[s..e];
+            let (lf, u16_units) = scan::count_lf_and_utf16(chunk);
+            if validate {
+                let cr = if memchr::memchr(b'\r', chunk).is_some() {
+                    scan::count_byte(b'\r', chunk)
                 } else {
-                    (lf, u16_units, true, 0)
-                }
-            })
-            .collect();
+                    0
+                };
+                let valid = scan::validate_utf8_block(bytes, s, e);
+                (lf, u16_units, valid, cr)
+            } else {
+                (lf, u16_units, true, 0)
+            }
+        };
+        let results: Vec<(usize, usize, bool, usize)> = if count < PARALLEL_THRESHOLD {
+            (0..blocks).map(scan_block).collect()
+        } else {
+            (0..blocks).into_par_iter().with_min_len(4).map(scan_block).collect()
+        };
 
         let mut lf_prefix = Vec::with_capacity(blocks + 1);
         let mut u16_prefix = Vec::with_capacity(blocks + 1);

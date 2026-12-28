@@ -405,7 +405,8 @@ pub(crate) fn command(hwnd: HWND, cmd: Command) {
             | Command::DuplicateLine | Command::DeleteLine | Command::MoveLineUp | Command::MoveLineDown
             | Command::SortLines | Command::RemoveDuplicateLines | Command::TrimTrailingWhitespace
             | Command::Uppercase | Command::Lowercase | Command::Capitalize | Command::ToHalfWidth
-            | Command::ToFullWidth => {
+            | Command::ToFullWidth | Command::JoinLines | Command::SortLinesDescending | Command::ReverseLines
+            | Command::TabsToSpaces | Command::SpacesToTabs => {
                 return flash_status(hwnd, "右側は参照用です。左側で編集してください");
             }
             _ => {}

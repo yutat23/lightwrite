@@ -185,6 +185,74 @@ enum SelfTest {
         ed.undo(nil); ed.undo(nil); ed.undo(nil)
         check(text == "abc\ndef\nghi", "undo line operations")
 
+        section("Brackets, occurrences and lines")
+        func set(_ s: String, _ sels: [Selection]) {
+            ed.selectAll(nil)
+            ed.insertText(s, replacementRange: none)
+            ed.setSelections(sels)
+        }
+        let ranges = { ed.model.selections.map(\.range) }
+        set("f(a, [b]) f x", [Selection(1)])
+        ed.goToBracket(nil)
+        check(ranges() == [8..<8], "go to the partner")
+        ed.goToBracket(nil)
+        check(ranges() == [1..<1], "and back")
+        ed.setSelections([Selection(6)])
+        ed.selectInBrackets(nil)
+        check(ranges() == [6..<7], "select between the brackets")
+        ed.selectInBrackets(nil)
+        ed.selectInBrackets(nil)
+        check(ranges() == [2..<8], "grow to the pair around it")
+        ed.setSelections([Selection(anchor: 10, head: 11)])
+        ed.selectAllOccurrences(nil)
+        check(Set(ranges()) == [0..<1, 10..<11], "select every occurrence")
+        ed.insertText("go", replacementRange: none)
+        check(text == "go(a, [b]) go x", "and type over them all")
+        set("a a a a", [Selection(anchor: 0, head: 1)])
+        for _ in 0..<3 { ed.selectNextOccurrence(nil) }
+        check(ranges().count == 4, "add the next occurrence past those selected")
+        set("one\n  two\nthree", [Selection(0)])
+        ed.joinLines(nil)
+        check(text == "one two\nthree", "join lines")
+        set("b\nc\na", [])
+        ed.selectAll(nil)
+        ed.sortLinesDescending(nil)
+        check(text == "c\nb\na", "sort descending")
+        ed.selectAll(nil)
+        ed.reverseLines(nil)
+        check(text == "a\nb\nc", "reverse lines")
+        let tab = ed.layout.params.tabWidth
+        set("\tx\ty\n" + String(repeating: " ", count: tab + 1) + "z", [])
+        ed.selectAll(nil)
+        ed.tabsToSpaces(nil)
+        let spaces = String(repeating: " ", count: tab)
+        check(text == spaces + "x\ty\n" + spaces + " z", "indent with spaces, tabs in the text kept")
+        ed.selectAll(nil)
+        ed.spacesToTabs(nil)
+        check(text == "\tx\ty\n\t z", "indent with tabs")
+        SettingsStore.shared.update { $0.autoPairs = true }
+        set("", [])
+        for c in ["(", "\"", "a", "\"", ")"] { ed.insertText(c, replacementRange: none) }
+        check(text == "(\"a\")" && ranges() == [5..<5], "automatic pairs")
+        set("", [])
+        ed.insertText("[", replacementRange: none)
+        ed.deleteBackward(nil)
+        check(text.isEmpty, "backspace in an empty pair")
+        SettingsStore.shared.update { $0.autoPairs = false }
+        ed.insertText("(", replacementRange: none)
+        check(text == "(", "no pairs when turned off")
+        check("a\r\nb\rc\n".normalizedNewlines == "a\nb\nc\n", "dropped text has LF only")
+        set("abc\ndef\nghi", [])
+
+        set(String(repeating: "[1, 2], ", count: 10_000), [Selection(0)])
+        wc.setLanguage("JSON")
+        ed.display()
+        let cached = ed.rowCache.values.first.map(ObjectIdentifier.init)
+        ed.display()
+        check(cached != nil && ed.rowCache.values.first.map(ObjectIdentifier.init) == cached, "a row too long to be colored is shaped once")
+        wc.setLanguage(nil)
+        set("abc\ndef\nghi", [])
+
         section("Box selection")
         ed.setRect(RectSelection(anchorLine: 0, anchorCell: 1 * u, headLine: 2, headCell: 2 * u))
         check(ed.model.selections.count == 3, "box creates one range per line")
@@ -216,6 +284,33 @@ enum SelfTest {
         ed.paste(nil)
         check(text == "one\ntwo\ntwo", "whole-line copy/paste without selection")
 
+        section("Accessibility")
+        set("日本語 one\ntwo", [Selection(anchor: 10, head: 13)])
+        check(ed.accessibilityRole() == .textArea && ed.accessibilityValue() as? String == text, "text area with its text")
+        check(ed.accessibilitySelectedText() == "one" && ed.accessibilitySelectedTextRange() == NSRange(location: 4, length: 3), "selection in UTF-16")
+        check(ed.accessibilityLine(for: 9) == 1 && ed.accessibilityRange(forLine: 0) == NSRange(location: 0, length: 8), "lines")
+        check(ed.accessibilityRange(forLine: 1) == NSRange(location: 8, length: 3), "last line without a line break")
+        check(ed.accessibilityVisibleCharacterRange() == NSRange(location: 0, length: 11), "visible text")
+        let word = ed.accessibilityFrame(for: NSRange(location: 4, length: 3))
+        check(abs(word.width - ed.halfWidth * 3) < 0.5 && ed.accessibilityRange(for: NSPoint(x: word.minX + 1, y: word.midY)) == NSRange(location: 4, length: 1),
+              "frame and position of a word")
+        ed.setAccessibilitySelectedTextRange(NSRange(location: 8, length: 3))
+        ed.setAccessibilitySelectedText("三")
+        check(text == "日本語 one\n三", "replaced from outside")
+        ed.setMarkedText("よん", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+        check(ed.accessibilityValue() as? String == "日本語 one\n三よん" && ed.accessibilityRange(forLine: 1) == NSRange(location: 8, length: 3), "composed text included")
+        check(ed.accessibilityLine(for: 11) == 1, "line of composed text")
+        ed.insertText("", replacementRange: none)
+        func inTree(_ element: Any, _ depth: Int = 0) -> Bool {
+            if element as AnyObject === ed { return true }
+            guard depth < 12, let e = element as? NSAccessibilityProtocol else { return false }
+            return (e.accessibilityChildren() ?? []).contains { inTree($0, depth + 1) }
+        }
+        check(wc.window.map { inTree($0) } == true, "the editor is reachable from its window")
+
+        section("Printing")
+        printChecks()
+
         section("Find and replace")
         ed.selectAll(nil)
         ed.insertText("2024-01-15 foo 2025-12-31 foo", replacementRange: none)
@@ -238,7 +333,18 @@ enum SelfTest {
             check(ed.model.selections.last?.range == 26..<29, "find next again")
             fc.findNext(backwards: false)
             check(ed.model.selections.last?.range == 11..<14, "find wraps around")
+            set("foo\nx\nfoo", [Selection(4)])
+            wc.showFind(nil)
+            waitUntil({ ed.findMatches.count == 2 }) {
+                ed.insertText("ab", replacementRange: none)
+                check(ed.findMatches == [0..<3, 8..<11], "highlights follow the text while typing")
+                ed.undo(nil)
+                fc.hide()
+                wrapAndSave()
+            }
+        }
 
+        func wrapAndSave() {
             section("Wrapping")
             ed.selectAll(nil)
             ed.insertText(String(repeating: "word ", count: 400) + "\n" + String(repeating: "あ", count: 300), replacementRange: none)
@@ -272,6 +378,15 @@ enum SelfTest {
                 let expected = try! TextWriter.data(PieceTable(string: "保存テスト\n二行目"), encoding: .shiftJIS, bom: false, lineEnding: .crlf)
                 check(Array(data) == expected, "saved bytes")
                 check(!doc.isDocumentEdited, "document clean after save")
+                SettingsStore.shared.update { $0.trimOnSave = true; $0.finalNewlineOnSave = true }
+                set("a  \n\tb\t", [Selection(3)])
+                doc.tidyForSave()
+                check(text == "a\n\tb\n" && ranges() == [1..<1], "tidy before saving")
+                ed.undo(nil)
+                check(text == "a  \n\tb\t", "tidying is one undo step")
+                SettingsStore.shared.update { $0.trimOnSave = false; $0.finalNewlineOnSave = false }
+                doc.tidyForSave()
+                check(text == "a  \n\tb\t", "saving leaves the text alone by default")
                 try? FileManager.default.removeItem(at: url)
                 sampleSnapshots(wc, ed)
                 print("\nfootprint: \(String(format: "%.1f", footprintMB())) MB")
@@ -320,6 +435,13 @@ enum SelfTest {
         snapshot(wc, "editor")
         ed.setRect(RectSelection(anchorLine: 1, anchorCell: 5 * u, headLine: 3, headCell: 12 * u))
         snapshot(wc, "box")
+        wc.findBar.controller?.hide()
+        let source = ed.model.table.string as NSString
+        let at = { (s: String) in ed.model.table.offset(atUTF16: source.range(of: s).location) }
+        ed.setSelections([Selection(at("(_ name"))])
+        snapshot(wc, "brackets")
+        ed.setSelections([Selection(anchor: at("name:"), head: at("name:") + 4)])
+        snapshot(wc, "same-word")
         if let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SNAPSHOT_DIR"], let doc = wc.doc {
             let v = SaveOptionsView(document: doc)
             print("save options size", v.frame.size)
@@ -335,6 +457,40 @@ enum SelfTest {
                 ed.theme = t
                 snapshot(wc, "theme-" + t.name.replacingOccurrences(of: " ", with: "_"))
             }
+        }
+    }
+
+    private static func printChecks() {
+        let (doc, _, ed) = newEditor()
+        defer { doc.updateChangeCount(.changeCleared); doc.close() }
+        let long = String(repeating: "長い行は用紙の幅で折り返します。", count: 12)
+        let code = (0..<150).map { "func f\($0)() { return \"値 \($0)\" } // コメント" }.joined(separator: "\n")
+        ed.model.apply([TextEdit(0..<0, long + "\n" + code)])
+        doc.languageName = "Swift"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("lw-print-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let started = Date()
+        guard let operation = try? doc.printOperation(withSettings: [.jobDisposition: NSPrintInfo.JobDisposition.save, .jobSavingURL: url]),
+              let view = operation.view as? PrintView else { return check(false, "print operation") }
+        operation.showsPrintPanel = false
+        operation.showsProgressPanel = false
+        check(operation.run(), "printed to a PDF")
+        let pdf = CGPDFDocument(url as CFURL)
+        print("  \(view.pageCount) pages in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+        check(view.pageCount > 1 && pdf?.numberOfPages == view.pageCount, "every page is there")
+        guard let dir = ProcessInfo.processInfo.environment["LIGHTWRITE_SNAPSHOT_DIR"], let pdf else { return }
+        for n in [1, pdf.numberOfPages] {
+            guard let page = pdf.page(at: n) else { continue }
+            let size = page.getBoxRect(.mediaBox).size
+            guard let ctx = CGContext(data: nil, width: Int(size.width) * 2, height: Int(size.height) * 2, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+            ctx.setFillColor(.white)
+            ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+            ctx.scaleBy(x: 2, y: 2)
+            ctx.drawPDFPage(page)
+            guard let image = ctx.makeImage() else { continue }
+            try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: dir).appendingPathComponent(n == 1 ? "print-first.png" : "print-last.png"))
         }
     }
 
@@ -409,6 +565,30 @@ enum SelfTest {
             print(String(format: "type + draw: median %.2f ms, max %.2f ms", keys[25], keys[49]))
             time("insert newline mid-file") { ed.insertNewline(nil); ed.display() }
             time("undo") { ed.undo(nil); ed.display() }
+            // Interaction with a large selection and with many carets (rows outside the window included).
+            func median(_ label: String, _ n: Int, _ body: () -> Void) {
+                var t: [Double] = []
+                for _ in 0..<n {
+                    let s = Date()
+                    body()
+                    t.append(Date().timeIntervalSince(s) * 1000)
+                }
+                t.sort()
+                print(String(format: "%@: median %.2f ms, max %.2f ms", label, t[n / 2], t[n - 1]))
+            }
+            let table = ed.model.table
+            let mid = table.lineStart(table.lineCount / 2)
+            let far = TextNavigation.snapToCharacter(table, min(table.length, mid + 3 << 20))
+            ed.setSelections([Selection(anchor: mid, head: far)])
+            median("extend a 3 MB selection + draw", 11) { ed.moveRightAndModifySelection(nil); ed.display() }
+            let first = max(0, table.lineCount / 2 - 1000), carets = min(2000, table.lineCount - first)
+            ed.setSelections((first..<(first + carets)).map { Selection(table.lineStart($0)) })
+            median("type with \(carets) carets + draw", 11) {
+                ed.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0)); ed.display()
+            }
+            median("redraw with \(carets) carets", 11) { ed.display() }
+            median("indent with \(carets) carets + draw", 3) { ed.shiftRight(nil); ed.display() }
+            ed.setSelections([Selection(mid)])
             let snapStart = Date()
             let snap = TextSnapshot(ed.model.table)
             print(String(format: "snapshot (materialize edited text): %.1f ms", Date().timeIntervalSince(snapStart) * 1000))

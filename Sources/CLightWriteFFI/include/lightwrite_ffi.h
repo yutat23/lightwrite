@@ -265,6 +265,14 @@ typedef struct LWChange {
   size_t new_last_line;
 } LWChange;
 
+// Byte ranges of an opening bracket and the one closing it.
+typedef struct LWBracketPair {
+  size_t open_start;
+  size_t open_end;
+  size_t close_start;
+  size_t close_end;
+} LWBracketPair;
+
 // Position of a visual row: logical line and sub-row.
 typedef struct LWRowPosition {
   size_t line;
@@ -834,6 +842,62 @@ LWStatus lw_grep_apply(const struct LWReplacePlan *plan,
 // Free once after all uses of the plan. NULL is allowed.
 void lw_grep_plan_free(struct LWReplacePlan *plan);
 
+// The pair one of whose brackets touches `caret`, searching up to `limit` bytes. False if none.
+//
+// # Safety
+// `t` must be a live table; `out` NULL or writable.
+bool lw_pairs_matching(const struct LWTable *t,
+                       size_t caret,
+                       size_t limit,
+                       struct LWBracketPair *out);
+
+// The innermost pair with `start..end` between its brackets, searching up to `limit` bytes each
+// way. False if none.
+//
+// # Safety
+// `t` must be a live table; `out` NULL or writable.
+bool lw_pairs_enclosing(const struct LWTable *t,
+                        size_t start,
+                        size_t end,
+                        size_t limit,
+                        struct LWBracketPair *out);
+
+// Joins the selected lines, or each caret's line with the next: JSON as for `lw_pairs_type`,
+// `null` if there is nothing to join.
+//
+// # Safety
+// `t` must be a live table; `(items, count)` readable; `cb` must not keep the pointer.
+LWStatus lw_lines_join(const struct LWTable *t,
+                       const struct LWSelection *items,
+                       size_t count,
+                       void *ctx,
+                       LWBytesCallback cb);
+
+// Removes the blanks at the ends of lines (`trim`) and ends the text with a line break
+// (`final_newline`): JSON as for `lw_pairs_type`, `null` if the text is already so.
+//
+// # Safety
+// `t` must be a live table; `(items, count)` readable; `cb` must not keep the pointer.
+LWStatus lw_lines_tidy(const struct LWTable *t,
+                       const struct LWSelection *items,
+                       size_t count,
+                       bool trim,
+                       bool final_newline,
+                       void *ctx,
+                       LWBytesCallback cb);
+
+// What typing `typed` does with automatic pairs, or backspace if it is empty: JSON
+// `{"edits": [[start, end, text]…], "selections": [[anchor, head]…]}`, or `null` for the usual edit.
+//
+// # Safety
+// `t` must be a live table; `(items, count)` readable; `typed` UTF-8; `cb` must not keep the pointer.
+LWStatus lw_pairs_type(const struct LWTable *t,
+                       const struct LWSelection *items,
+                       size_t count,
+                       struct LWStr typed,
+                       void *ctx,
+                       LWBytesCallback cb);
+
 // An index of `line_count` lines, each one row until measured.
 struct LWRowIndex *lw_rows_new(size_t line_count);
 
@@ -1149,11 +1213,12 @@ void lw_highlighter_free(struct LWHighlighter *h);
 // `h` must be a live highlighter.
 size_t lw_highlighter_valid_lines(const struct LWHighlighter *h);
 
-// Forgets the states after `first_line`, the first line an edit touched.
+// Tells the highlighter about an edit: the states after its first line are computed again as
+// needed.
 //
 // # Safety
 // `h` must be a live highlighter not used elsewhere during the call.
-void lw_highlighter_invalidate(struct LWHighlighter *h, size_t first_line);
+void lw_highlighter_apply(struct LWHighlighter *h, struct LWChange change);
 
 // Forgets every state.
 //

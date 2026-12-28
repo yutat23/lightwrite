@@ -27,6 +27,41 @@ public struct TextEdit {
     public init(_ range: Range<Int>, _ text: String) { self.range = range; self.text = text }
 }
 
+/// Maps offsets of the text before a batch of non-overlapping edits to the text after it.
+public struct OffsetMap {
+    /// Sorted by position; `delta` is the length change of all edits before this one.
+    private var edits: [(range: Range<Int>, length: Int, delta: Int)] = []
+
+    public init(_ batch: [TextEdit]) {
+        edits.reserveCapacity(batch.count)
+        for e in batch { edits.append((e.range, e.text.utf8.count, 0)) }
+        edits.sort { ($0.range.lowerBound, $0.range.upperBound) < ($1.range.lowerBound, $1.range.upperBound) }
+        var delta = 0
+        for i in edits.indices {
+            edits[i].delta = delta
+            delta += edits[i].length - edits[i].range.count
+        }
+    }
+
+    /// Where `off` ends up. An offset where text is inserted stays before it, or goes after it
+    /// with `afterInsertions`; one inside a replaced range stays within the new text.
+    public func map(_ off: Int, afterInsertions: Bool = false) -> Int {
+        let i = edits.partitionPoint { $0.range.lowerBound < off }
+        var out = off
+        if i > 0 {
+            let e = edits[i - 1]
+            if off < e.range.upperBound { return e.range.lowerBound + e.delta + min(off - e.range.lowerBound, e.length) }
+            out += e.delta + e.length - e.range.count
+        }
+        if afterInsertions, i < edits.count, edits[i].range == off..<off { out += edits[i].length }
+        return out
+    }
+
+    public func map(_ s: Selection, afterInsertions: Bool = false) -> Selection {
+        Selection(anchor: map(s.anchor, afterInsertions: afterInsertions), head: map(s.head, afterInsertions: afterInsertions))
+    }
+}
+
 public enum EditKind: Equatable {
     case typing, deleteBackward, deleteForward, other
 }

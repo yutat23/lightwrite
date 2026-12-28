@@ -17,6 +17,18 @@ public struct CoreError: LocalizedError {
 @inline(__always)
 func cSize(_ v: Int) -> Int { max(0, v) }
 
+extension RandomAccessCollection where Index == Int {
+    /// Index of the first element for which `isBefore` is false; those where it is true come first.
+    public func partitionPoint(_ isBefore: (Element) -> Bool) -> Int {
+        var lo = startIndex, hi = endIndex
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if isBefore(self[mid]) { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+}
+
 /// Owns one Rust table handle.
 final class TableBox: @unchecked Sendable {
     let raw: OpaquePointer

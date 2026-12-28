@@ -54,7 +54,23 @@ struct FontMetrics {
         let natural = ascent + descent + CTFontGetLeading(ctFont)
         lineHeight = ceil(natural * CGFloat(max(1, lineSpacing)))
         baseline = floor((lineHeight - (ascent + descent)) / 2 + ascent)
+
+        // A font without digits (symbols) numbers its lines in the font CoreText falls back to.
+        let numerals = Array("0123456789".utf16)
+        var digitGlyphs = [CGGlyph](repeating: 0, count: 10)
+        var digitAdvances = [CGSize](repeating: .zero, count: 10)
+        digitFont = ctFont
+        if !CTFontGetGlyphsForCharacters(digitFont, numerals, &digitGlyphs, 10) {
+            digitFont = CTFontCreateForString(ctFont, "0123456789" as CFString, CFRange(location: 0, length: 10))
+            CTFontGetGlyphsForCharacters(digitFont, numerals, &digitGlyphs, 10)
+        }
+        CTFontGetAdvancesForGlyphs(digitFont, .horizontal, digitGlyphs, &digitAdvances, 10)
+        digits = zip(digitGlyphs, digitAdvances).map { ($0, $1.width) }
     }
+
+    /// Glyphs and advances of 0–9 for line numbers, in `digitFont`.
+    private(set) var digits: [(glyph: CGGlyph, advance: CGFloat)] = []
+    private(set) var digitFont: CTFont
 
     func params(tabWidth: Int, wrapColumns: Int? = nil) -> LayoutParams {
         LayoutParams(tabWidth: tabWidth, wrapColumns: wrapColumns, asciiWidth: cellsPerSpace, proportional: proportional)
@@ -132,8 +148,8 @@ final class EditorLayout {
     /// Wrap index (only when wrapping).
     private var rows: RowIndex?
     private var measureScheduled = false
-    /// Called when total rows change asynchronously (progressive wrap measurement).
-    var onRowsChanged: (() -> Void)?
+    /// Runs each step of the progressive wrap measurement, which may change the rows of any line.
+    var onMeasure: ((_ measure: () -> Void) -> Void)?
 
     /// Widest line seen so far (cells), for the horizontal scroll range.
     private(set) var maxCells = 0
@@ -201,6 +217,14 @@ final class EditorLayout {
     /// Updates caches after a text change.
     func apply(_ change: TextChange) {
         let delta = change.lineDelta
+        if delta == 0 {
+            let changed = change.firstLine...change.newLastLine
+            for line in changed.count < cache.count ? Array(changed) : cache.keys.filter(changed.contains) {
+                if let e = cache.removeValue(forKey: line) { cacheBytes -= e.bytes.count + 64 }
+            }
+            applyToRows(change)
+            return
+        }
         var newCache: [Int: LineEntry] = [:]
         newCache.reserveCapacity(cache.count)
         cacheBytes = 0
@@ -209,6 +233,10 @@ final class EditorLayout {
             cacheBytes += e.bytes.count + 64
         }
         cache = newCache
+        applyToRows(change)
+    }
+
+    private func applyToRows(_ change: TextChange) {
         guard let rows else { return }
         rows.apply(change, table: model.table, params: params, widths: widths.table)
         if isMeasuringWrap { scheduleMeasure() }
@@ -244,6 +272,11 @@ final class EditorLayout {
         }
     }
 
+    /// Measures every line now, for printing.
+    func measureAll() {
+        rows?.measure(table: model.table, params: params, widths: widths.table)
+    }
+
     private func scheduleMeasure() {
         guard !measureScheduled else { return }
         measureScheduled = true
@@ -251,8 +284,8 @@ final class EditorLayout {
             guard let self else { return }
             self.measureScheduled = false
             guard let rows = self.rows else { return }
-            rows.measure(table: self.model.table, params: self.params, widths: self.widths.table, budget: 0.012)
-            self.onRowsChanged?()
+            let measure = { _ = rows.measure(table: self.model.table, params: self.params, widths: self.widths.table, budget: 0.012) }
+            if let onMeasure = self.onMeasure { onMeasure(measure) } else { measure() }
             if self.isMeasuringWrap { self.scheduleMeasure() }
         }
     }

@@ -4,10 +4,12 @@ pub mod buffer;
 pub mod encoding;
 pub mod grep;
 pub mod layout;
+pub mod lines;
 pub mod load;
 pub mod markdown;
 pub mod model;
 pub mod nav;
+pub mod pairs;
 pub mod piece;
 pub mod rows;
 pub mod save;
@@ -27,7 +29,7 @@ pub use load::{
     load_bytes, load_file, load_file_with_options, EncodingDetector, LineEnding, LoadError,
     LoadOptions, LoadedText, TextEncoding, DEFAULT_CHUNK_SIZE, DEFAULT_MMAP_THRESHOLD,
 };
-pub use model::{ApplyResult, EditError, EditKind, Selection, TextChange, TextEdit, TextModel};
+pub use model::{ApplyResult, EditError, EditKind, OffsetMap, PlannedEdits, Selection, TextChange, TextEdit, TextModel};
 pub use nav::{CharClass, TextNavigation};
 pub use piece::{AddStore, Piece, PieceTable};
 pub use rows::{RowIndex, RowPosition, IMMEDIATE_MEASURE_LIMIT};

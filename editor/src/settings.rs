@@ -196,6 +196,19 @@ pub struct AppSettings {
     pub soft_tabs: bool,
     pub wrap_lines: bool,
     pub auto_indent: bool,
+    /// Typing an opening bracket or a quote also inserts its partner.
+    #[serde(default)]
+    pub auto_pairs: bool,
+    /// Marks the bracket at the caret and its partner.
+    #[serde(default = "on")]
+    pub highlight_brackets: bool,
+    /// Marks the other places of a selected word.
+    #[serde(default = "on")]
+    pub highlight_same_word: bool,
+    #[serde(default)]
+    pub trim_on_save: bool,
+    #[serde(default)]
+    pub final_newline_on_save: bool,
     #[serde(default)]
     pub markdown_open_in_preview: bool,
     pub show_line_numbers: bool,
@@ -226,6 +239,10 @@ pub struct AppSettings {
     /// kept so that saving does not drop them.
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -289,6 +306,11 @@ impl AppSettings {
             soft_tabs: false,
             wrap_lines: false,
             auto_indent: true,
+            auto_pairs: false,
+            highlight_brackets: true,
+            highlight_same_word: true,
+            trim_on_save: false,
+            final_newline_on_save: false,
             markdown_open_in_preview: false,
             show_line_numbers: true,
             highlight_current_line: true,

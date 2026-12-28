@@ -40,6 +40,11 @@ On Windows, `lightwrite.exe --register` adds Explorer integration for the curren
 | Replace | ⌥⌘F | Ctrl+H |
 | Search across files (Grep) | ⇧⌘F | Ctrl+Shift+F |
 | Reload | ⌘R | Ctrl+R |
+| Select all occurrences | ⌃⌘G | Ctrl+Shift+L |
+| Go to matching bracket | ⌃⌘B | Ctrl+M |
+| Select inside brackets | ⇧⌘M | Ctrl+Shift+M |
+| Join lines | ⇧⌘J | Ctrl+Shift+J |
+| Print | ⌘P | — |
 | Toggle bookmark | ⌘F2 | Ctrl+F2 |
 | Next / previous bookmark | F2 / ⇧F2 | F2 / Shift+F2 |
 | Reopen a closed file | ⇧⌘T | Ctrl+Shift+T |

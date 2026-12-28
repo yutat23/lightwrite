@@ -16,6 +16,7 @@ final class StatusBar: NSView {
     private let background = NSVisualEffectView()
     private let topLine = NSBox()
     private var messageTimer: Timer?
+    private var counting: DispatchWorkItem?
 
     static func button() -> NSButton {
         let b = NSButton(title: "", target: nil, action: nil)
@@ -92,6 +93,7 @@ final class StatusBar: NSView {
     func update(editor: EditorView, document: Document) {
         let t = editor.model.table
         let sels = editor.model.selections
+        counting?.cancel()
         if let s = sels.last {
             let line = t.line(at: s.head)
             // A proportional advance can span a fraction of a space or several.
@@ -99,25 +101,46 @@ final class StatusBar: NSView {
             let column = editor.metrics.proportional
                 ? t.utf16Offset(at: s.head) - t.utf16Offset(at: t.lineStart(line))
                 : editor.visualPos(of: s.head).cell / editor.cellsPerHalf
-            position.title = "行 \(line + 1), 桁 \(column + 1)"
+            StatusBar.set(position, "行 \(line + 1), 桁 \(column + 1)")
         }
         if let r = editor.rect {
             selection.stringValue = "矩形 \(r.lines.count) 行 × \((r.cells.1 - r.cells.0 + editor.cellsPerHalf - 1) / editor.cellsPerHalf) 桁"
         } else if sels.count > 1 {
             selection.stringValue = "\(sels.count) 個のカーソル"
         } else if let s = sels.last, !s.isEmpty {
-            let chars = s.range.count > 4 << 20 ? -1 : t.string(in: s.range).count
             let lines = t.line(at: s.range.upperBound) - t.line(at: s.range.lowerBound) + 1
-            selection.stringValue = chars < 0 ? "\(lines) 行選択" : "\(chars) 文字選択" + (lines > 1 ? "（\(lines) 行）" : "")
-            selection.stringValue += " ・ \(s.range.count) B (UTF-8)"
+            let show = { [selection] (chars: Int?) in
+                selection.stringValue = (chars.map { "\($0) 文字選択" + (lines > 1 ? "（\(lines) 行）" : "") } ?? "\(lines) 行選択")
+                    + " ・ \(s.range.count) B (UTF-8)"
+            }
+            if s.range.count <= 64 << 10 { show(t.string(in: s.range).count) } else {
+                show(nil)
+                // Counting the characters of a large selection takes longer than a frame: do it once it rests.
+                if s.range.count <= 64 << 20 { count(s.range, of: t, then: show) }
+            }
         } else {
             selection.stringValue = "\(t.lineCount) 行"
         }
-        language.title = document.languageName ?? "プレーンテキスト"
+        StatusBar.set(language, document.languageName ?? "プレーンテキスト")
         let tab = editor.layout.params.tabWidth
-        indent.title = editor.softTabs ? "スペース: \(tab)" : "タブ: \(tab)"
-        encoding.title = document.encoding.displayName + (document.hasBOM ? " (BOM)" : "")
-        lineEnding.title = document.mixedLineEndings ? "混在→\(document.lineEnding.displayName)" : document.lineEnding.displayName
+        StatusBar.set(indent, editor.softTabs ? "スペース: \(tab)" : "タブ: \(tab)")
+        StatusBar.set(encoding, document.encoding.displayName + (document.hasBOM ? " (BOM)" : ""))
+        StatusBar.set(lineEnding, document.mixedLineEndings ? "混在→\(document.lineEnding.displayName)" : document.lineEnding.displayName)
+    }
+
+    /// Setting a title lays the bar out again even if it is the same.
+    private static func set(_ b: NSButton, _ title: String) {
+        if b.title != title { b.title = title }
+    }
+
+    private func count(_ r: Range<Int>, of t: PieceTable, then show: @escaping (Int) -> Void) {
+        var work: DispatchWorkItem!
+        work = DispatchWorkItem { [weak self] in
+            let n = t.string(in: r).count
+            DispatchQueue.main.async { if self?.counting === work, !work.isCancelled { show(n) }; work = nil }
+        }
+        counting = work
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     /// Uses the editor theme for the bar background instead of the system material.
@@ -175,7 +198,11 @@ final class StatusBar: NSView {
 
     @objc private func toggleSoftTabs() {
         guard let wc = windowController else { return }
-        wc.editor.softTabs.toggle()
+        let soft = !wc.editor.softTabs
+        // Kept in the settings like the tab width; the change reaches every pane from there.
+        SettingsStore.shared.update { s in
+            if let lang = wc.doc?.languageName { s.languageOverrides[lang, default: LanguageOverride()].softTabs = soft } else { s.softTabs = soft }
+        }
         wc.updateStatus()
     }
 

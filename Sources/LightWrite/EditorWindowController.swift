@@ -415,8 +415,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         guard editor === self.editor else { return }
         doc?.annotations.adjust(change)
         doc?.updateDirtyState()
-        findBar.controller?.textDidChange()
-        minimap.invalidate(from: change.firstLine)
+        findBar.controller?.textDidChange(change)
+        minimap.adjust(change)
         markdown?.changed()
     }
 

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lightwrite_core::model::TextChange;
+use lightwrite_core::model::{EditKind, TextChange, TextEdit, TextModel};
 use lightwrite_core::syntax::{LanguageDefinition, LanguageRegistry, SyntaxHighlighter, TokenType};
 use lightwrite_core::PieceTable;
 use serde_json::Value;
@@ -130,6 +130,69 @@ fn highlighter_invalidates_from_the_changed_line() {
     assert!(h.advance(&t, 1, Duration::from_secs(1)));
     assert_eq!(h.state_at_line(1), Some(0));
     assert!(h.tokens(big.as_bytes(), 0).is_empty(), "no tokens past 64 KiB");
+}
+
+#[test]
+fn states_kept_across_edits_match_a_fresh_highlighter() {
+    let lang = LanguageRegistry::new().language("C").unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let bits = ["a", "\n", "/*", "*/", "x\ny\n", "// c", "\"s\"", "\n\n\n"];
+    for _ in 0..60 {
+        let text: String = (0..random(200)).map(|_| bits[random(bits.len())]).collect();
+        let mut model = TextModel::new(PieceTable::from_string(&text));
+        let mut h = SyntaxHighlighter::new(Arc::clone(&lang));
+        for _ in 0..80 {
+            let change = match random(6) {
+                0 => model.undo(),
+                1 => model.redo(),
+                _ => {
+                    let len = model.table().len();
+                    let mut edits = Vec::new();
+                    let mut at = random(len + 1);
+                    for _ in 0..1 + random(3) {
+                        let end = (at + random(6)).min(len);
+                        edits.push(TextEdit::new(at..end, bits[random(bits.len())]));
+                        at = end + 1 + random(20);
+                        if at > len {
+                            break;
+                        }
+                    }
+                    model.apply(&edits, EditKind::Other).change
+                }
+            };
+            if let Some(c) = change {
+                h.apply(&c);
+            }
+            // Several edits may come before the states are looked at again.
+            if random(3) == 0 {
+                h.advance(model.table(), random(model.table().line_feeds() + 2), Duration::from_secs(5));
+            }
+            let mut fresh = SyntaxHighlighter::new(Arc::clone(&lang));
+            fresh.advance(model.table(), usize::MAX, Duration::from_secs(5));
+            assert!(h.valid_lines() <= fresh.valid_lines());
+            for l in 0..h.valid_lines() {
+                assert_eq!(h.state_at_line(l), fresh.state_at_line(l), "line {l}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_harmless_edit_keeps_the_states_below() {
+    let lang = LanguageRegistry::new().language("C").unwrap();
+    let mut model = TextModel::new(PieceTable::from_string(&"int a; /* b\n c */\n".repeat(5000)));
+    let mut h = SyntaxHighlighter::new(lang);
+    assert!(h.advance(model.table(), usize::MAX, Duration::from_secs(5)));
+    h.apply(&model.apply(&[TextEdit::new(4..4, "x\ny")], EditKind::Other).change.unwrap());
+    assert_eq!(h.valid_lines(), 1);
+    h.advance(model.table(), 2, Duration::from_secs(5));
+    assert_eq!(h.valid_lines(), 10_002);
 }
 
 #[test]

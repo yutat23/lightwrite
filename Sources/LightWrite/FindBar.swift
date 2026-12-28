@@ -191,6 +191,10 @@ final class FindController {
     private var regexError: String?
     private var truncated = false
     private var total = 0
+    /// Matches kept across an edit until the text is searched again; those on the edited lines are missing.
+    private var provisional = false
+    /// Length of the text the matches are for.
+    private var matchedLength = 0
     private var originOffset = 0
 
     var query: String { SharedFindState.shared.query }
@@ -237,6 +241,7 @@ final class FindController {
         originOffset = editor.model.selections.last?.range.lowerBound ?? 0
         bar.window?.makeFirstResponder(bar.findField)
         bar.findField.currentEditor()?.selectAll(nil)
+        bar.countLabel.stringValue = ""  // of the last search
         recompute(select: false)
     }
 
@@ -296,13 +301,37 @@ final class FindController {
         if bar?.isHidden == false { recompute(select: false) }
     }
 
-    func textDidChange() {
+    /// Follows an edit, or a switch to another pane (nil).
+    func textDidChange(_ change: TextChange? = nil) {
         snapshot = nil
+        if let change { keepMatches(outside: change) }
         guard bar?.isHidden == false, !query.isEmpty else { return }
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.recompute(select: false) }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    /// Moves the matches along with the text, so the highlights do not flicker while typing.
+    private func keepMatches(outside change: TextChange) {
+        guard let editor, !editor.findMatches.isEmpty else { return }
+        let t = editor.model.table
+        let delta = t.length - matchedLength
+        let start = t.lineStart(change.firstLine), oldEnd = t.lineEnd(change.newLastLine) - delta
+        let matches = editor.findMatches
+        let before = matches.partitionPoint { $0.upperBound < start }
+        let after = max(before, matches.partitionPoint { $0.lowerBound <= oldEnd })
+        editor.findMatches.replaceSubrange(before..<after, with: [])
+        if delta != 0 {
+            for i in before..<editor.findMatches.count {
+                let m = editor.findMatches[i]
+                editor.findMatches[i] = (m.lowerBound + delta)..<(m.upperBound + delta)
+            }
+        }
+        editor.currentFindMatch = nil
+        editor.findGeneration = editor.model.generation
+        matchedLength = t.length
+        provisional = true
     }
 
     private func cancelAll() {
@@ -329,18 +358,24 @@ final class FindController {
     private func recompute(select: Bool) {
         guard let editor, let bar else { return }
         token?.cancel()
-        editor.findMatches = []
-        editor.currentFindMatch = nil
-        guard let regex = compile() else {
+        let last = compiledFor
+        let compiled = compile()
+        if compiled == nil || last?.0 != query || last?.1 != state.options || editor.findGeneration != editor.model.generation {
+            editor.findMatches = []
+            editor.currentFindMatch = nil
+        }
+        guard let regex = compiled else {
             bar.countLabel.stringValue = regexError.map { "⚠︎ \($0)" } ?? ""
             bar.countLabel.textColor = regexError == nil ? .secondaryLabelColor : .systemRed
             editor.needsDisplay = true
             return
         }
         bar.countLabel.textColor = .secondaryLabelColor
-        bar.countLabel.stringValue = "検索中…"
         let t = CancelToken()
         token = t
+        // Most searches are over before a notice could be read.
+        let notice = DispatchWorkItem { if !t.isCancelled { bar.countLabel.stringValue = "検索中…" } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: notice)
         let table = editor.model.table
         let gen = editor.model.generation
         let cached = snapshot?.1 == gen ? snapshot?.0 : nil
@@ -348,20 +383,24 @@ final class FindController {
             let snap = cached ?? TextSnapshot(table)
             let res = TextSearch.findAll(regex, in: snap, limit: 500_000, cancel: t)
             DispatchQueue.main.async {
+                notice.cancel()
                 guard let self, let editor = self.editor, !t.isCancelled, editor.model.generation == gen else { return }
                 self.snapshot = (snap, gen)
                 self.total = res.total
                 self.truncated = res.total > res.ranges.count
                 editor.findMatches = res.ranges
                 editor.findGeneration = gen
+                self.matchedLength = table.length
+                self.provisional = false
                 if let e = res.error {
                     bar.countLabel.stringValue = "⚠︎ \(e)"
                     bar.countLabel.textColor = .systemRed
                 } else {
-                    bar.countLabel.stringValue = res.total == 0 ? "見つかりません" : "\(res.total) 件"
+                    self.showCount(at: editor.model.selections.last?.range)
                 }
-                if select, let first = res.ranges.first(where: { $0.lowerBound >= self.originOffset }) ?? res.ranges.first {
-                    self.select(first)
+                if select, !res.ranges.isEmpty {
+                    let i = res.ranges.partitionPoint { $0.lowerBound < self.originOffset }
+                    self.select(res.ranges[i < res.ranges.count ? i : 0])
                 }
                 editor.needsDisplay = true
             }
@@ -381,9 +420,18 @@ final class FindController {
         editor.currentFindMatch = r
         editor.setSelections([Selection(r)], scroll: false)
         editor.scrollToVisible(r.lowerBound)
-        if let i = editor.findMatches.firstIndex(of: r), editor.findGeneration == editor.model.generation {
-            bar?.countLabel.stringValue = "\(i + 1) / \(total) 件"
+        if !provisional && editor.findGeneration == editor.model.generation && !editor.findMatches.isEmpty { showCount(at: r) }
+    }
+
+    /// Shows the number of matches, and which of them `r` is.
+    private func showCount(at r: Range<Int>?) {
+        guard let matches = editor?.findMatches else { return }
+        var text = total == 0 ? "見つかりません" : "\(total) 件"
+        if let r {
+            let i = matches.partitionPoint { $0.lowerBound < r.lowerBound }
+            if i < matches.count && matches[i] == r { text = "\(i + 1) / \(text)" }
         }
+        bar?.countLabel.stringValue = text
     }
 
     func findNext(backwards: Bool) {
@@ -394,11 +442,14 @@ final class FindController {
         let sel = editor.model.selections.last ?? Selection(0)
         let matches = editor.findMatches
         var found: Range<Int>?
-        if editor.findGeneration == editor.model.generation && !matches.isEmpty && !truncated {
+        if editor.findGeneration == editor.model.generation && !matches.isEmpty && !truncated && !provisional {
+            let start = sel.range.lowerBound
             if backwards {
-                found = matches.last { $0.lowerBound < sel.range.lowerBound } ?? matches.last
+                let i = matches.partitionPoint { $0.lowerBound < start }
+                found = i > 0 ? matches[i - 1] : matches.last
             } else {
-                found = matches.first { $0.lowerBound > sel.range.lowerBound || ($0.lowerBound == sel.range.lowerBound && sel.isEmpty) } ?? matches.first
+                let i = matches.partitionPoint { sel.isEmpty ? $0.lowerBound < start : $0.lowerBound <= start }
+                found = i < matches.count ? matches[i] : matches.first
             }
         } else if let snap = currentSnapshot() {
             let m = regex.makeMatcher()

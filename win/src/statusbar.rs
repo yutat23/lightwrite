@@ -587,9 +587,11 @@ pub fn choose(frame_hwnd: HWND, item: Item, id: u16) {
             }
         }
         Item::Indent if id == ID_SOFT_TABS => {
-            view::with_view(view_hwnd, |v| {
-                v.soft_tabs = !v.soft_tabs;
-                v.status_changed = true;
+            // Kept in the settings like the width, as on the Mac.
+            let Some((lang, soft)) = view::with_view(view_hwnd, |v| (v.doc.language_name.clone(), !v.soft_tabs)) else { return };
+            settings::update(|s| match &lang {
+                None => s.soft_tabs = soft,
+                Some(l) => s.language_overrides.entry(l.clone()).or_default().soft_tabs = Some(soft),
             });
         }
         Item::Indent => {

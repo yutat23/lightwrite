@@ -340,8 +340,7 @@ impl GrepSearch {
         let mut last_pos = 0;
         let mut last_prefix = 0;
         let max_hits = self.options.max_hits;
-        matcher.for_each_match(data, 0..data.len(), || cancel.is_cancelled(), |m| {
-            let r = m.range();
+        matcher.for_each_range(data, 0..data.len(), || cancel.is_cancelled(), |r| {
             if r.start >= data.len() {
                 return false;
             }

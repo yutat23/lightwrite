@@ -76,6 +76,60 @@ impl TextChange {
     }
 }
 
+/// Maps offsets of the text before a batch of non-overlapping edits to the text after it
+/// (Swift `OffsetMap`).
+pub struct OffsetMap {
+    /// Sorted by position: range, new length, and the length change of all edits before this one.
+    edits: Vec<(Range<usize>, usize, isize)>,
+}
+
+impl OffsetMap {
+    pub fn new(batch: &[TextEdit]) -> Self {
+        let mut edits: Vec<_> = batch.iter().map(|e| (e.range.clone(), e.text.len(), 0)).collect();
+        edits.sort_by_key(|(r, _, _)| (r.start, r.end));
+        let mut delta = 0;
+        for (r, n, before) in &mut edits {
+            *before = delta;
+            delta += *n as isize - r.len() as isize;
+        }
+        Self { edits }
+    }
+
+    /// Where `off` ends up. An offset where text is inserted stays before it; one inside a
+    /// replaced range stays within the new text.
+    pub fn map(&self, off: usize) -> usize {
+        self.map_with(off, false)
+    }
+
+    /// Like [`Self::map`], but an offset where text is inserted goes after it.
+    pub fn map_after(&self, off: usize) -> usize {
+        self.map_with(off, true)
+    }
+
+    fn map_with(&self, off: usize, after_insertions: bool) -> usize {
+        let i = self.edits.partition_point(|(r, _, _)| r.start < off);
+        let mut shift = 0;
+        if let Some((r, n, before)) = i.checked_sub(1).map(|i| &self.edits[i]) {
+            if off < r.end {
+                return (r.start as isize + before) as usize + (off - r.start).min(*n);
+            }
+            shift = before + *n as isize - r.len() as isize;
+        }
+        match self.edits.get(i) {
+            Some((r, n, _)) if after_insertions && *r == (off..off) => shift += *n as isize,
+            _ => {}
+        }
+        (off as isize + shift) as usize
+    }
+}
+
+/// Edits and the selections after them (one per selection before, in the same order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedEdits {
+    pub edits: Vec<TextEdit>,
+    pub selections: Vec<Selection>,
+}
+
 /// A single replacement of byte `range` with UTF-8 `text`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEdit {
@@ -164,6 +218,8 @@ impl Default for TextModel {
 
 impl TextModel {
     pub const DEFAULT_MAX_UNDO_LEVELS: usize = 10_000;
+    /// Batches of at least this many edits go through [`PieceTable::replace_many`].
+    const BULK_EDITS: usize = 32;
 
     /// Creates a new model backed by `table` with a single caret at byte offset 0.
     pub fn new(table: PieceTable) -> Self {
@@ -396,12 +452,17 @@ impl TextModel {
         let old_last_line = self.table.line_at(last_offset);
         let old_line_feeds = self.table.line_feeds();
 
-        for &i in order.iter().rev() {
-            let e = &edits[i];
-            self.table.delete(e.range.clone());
-            if !e.text.is_empty() {
-                self.table.insert(&e.text, e.range.start, &mut self.store);
+        if edits.len() < Self::BULK_EDITS {
+            for &i in order.iter().rev() {
+                let e = &edits[i];
+                self.table.delete(e.range.clone());
+                if !e.text.is_empty() {
+                    self.table.insert(&e.text, e.range.start, &mut self.store);
+                }
             }
+        } else {
+            let ascending: Vec<_> = order.iter().map(|&i| (edits[i].range.clone(), edits[i].text.as_str())).collect();
+            self.table.replace_many(&ascending, &mut self.store);
         }
 
         self.generation += 1;

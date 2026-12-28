@@ -213,6 +213,89 @@ func featureTests() {
         checkEqual(LanguageRegistry.detect(filename: "run", firstLine: "#!/usr/bin/env python3")?.name, "Python")
     }
 
+    run("Highlighter keeps the states below an edit") {
+        let swift = LanguageRegistry.language(named: "Swift")!
+        let model = TextModel(table: PieceTable(string: String(repeating: "let a = 1 /* x\ny */ let b = 2\n", count: 500)))
+        let h = SyntaxHighlighter(language: swift)
+        check(h.advance(model.table, to: 1000, budget: 5))
+        model.onChange = { h.apply($0) }
+        var rng = SplitMix(state: 7)
+        for _ in 0..<200 {
+            let at = Int.random(in: 0...model.table.length, using: &rng)
+            let end = min(model.table.length, at + Int.random(in: 0...6, using: &rng))
+            model.apply([TextEdit(at..<end, ["x", "\n", "/*", "*/", "", "\""].randomElement(using: &rng)!)], kind: .other)
+            let lines = model.table.lineCount
+            check(h.advance(model.table, to: lines, budget: 5))
+            let fresh = SyntaxHighlighter(language: swift)
+            check(fresh.advance(model.table, to: lines, budget: 5))
+            check((0..<lines).allSatisfy { h.state(atLine: $0) == fresh.state(atLine: $0) }, "same states as a fresh highlighter")
+        }
+    }
+
+    run("Offsets through a batch of edits") {
+        let map = OffsetMap([TextEdit(8..<10, ""), TextEdit(2..<2, "abc"), TextEdit(4..<7, "Z")])
+        checkEqual([0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12].map { map.map($0) }, [0, 2, 6, 7, 8, 8, 8, 9, 9, 9, 11])
+        checkEqual(map.map(2, afterInsertions: true), 5)
+        checkEqual(OffsetMap([]).map(9), 9)
+    }
+
+    run("Brackets") {
+        let t = PieceTable(string: "f(a[1], 「日(本)」)")
+        let whole = BracketPair(open: 1..<2, close: 22..<23)
+        checkEqual(t.length, 23)
+        checkEqual(BracketPair.matching(t, at: 1, limit: 1000), whole)
+        checkEqual(BracketPair.matching(t, at: 23, limit: 1000), whole)
+        checkEqual(BracketPair.matching(t, at: 8, limit: 1000), BracketPair(open: 8..<11, close: 19..<22))
+        check(BracketPair.matching(t, at: 1, limit: 4) == nil, "stops at the limit")
+        checkEqual(BracketPair.enclosing(t, 4..<5, limit: 1000), BracketPair(open: 3..<4, close: 5..<6))
+        checkEqual(BracketPair.enclosing(t, 6..<7, limit: 1000), whole)
+        check(BracketPair.enclosing(t, 0..<1, limit: 1000) == nil)
+    }
+
+    run("Automatic pairs") {
+        let model = TextModel(table: PieceTable(string: ""))
+        func type(_ s: String) -> Bool { model.typePairs(s) }
+        check(type("("))
+        checkEqual(model.table.string, "()")
+        checkEqual(model.selections, [Selection(1)])
+        check(type(")"))
+        checkEqual(model.table.string, "()", "typing the closing bracket passes over it")
+        checkEqual(model.selections, [Selection(2)])
+        model.selections = [Selection(1)]
+        check(type(""))
+        checkEqual(model.table.string, "", "backspace removes both")
+        check(!type("a"), "ordinary text is left to the editor")
+        model.apply([TextEdit(0..<0, "日本 word")], kind: .other)
+        model.selections = [Selection(anchor: 0, head: 6), Selection(anchor: 11, head: 7)]
+        check(type("\""))
+        checkEqual(model.table.string, "\"日本\" \"word\"")
+        checkEqual(model.selections.map(\.range), [1..<7, 10..<14])
+        model.undo()
+        checkEqual(model.table.string, "日本 word")
+        model.isReadOnly = true
+        check(!type("("))
+    }
+
+    run("Join lines and tidy") {
+        let model = TextModel(table: PieceTable(string: "one\n    two\n日本\n語\nend"))
+        model.selections = [Selection(0)]
+        check(model.joinLines())
+        checkEqual(model.table.string, "one two\n日本\n語\nend")
+        model.selections = [Selection(anchor: 8, head: 16)]
+        check(model.joinLines())
+        checkEqual(model.table.string, "one two\n日本語\nend")
+        model.selections = [Selection(model.table.length)]
+        check(!model.joinLines(), "nothing below the last line")
+        let messy = TextModel(table: PieceTable(string: "a  \n\t\nb \t"))
+        messy.selections = [Selection(3), Selection(9)]
+        check(messy.tidy(trim: true, finalNewline: true))
+        checkEqual(messy.table.string, "a\n\nb\n")
+        check(messy.selections.allSatisfy { $0.head <= messy.table.length })
+        check(!messy.tidy(trim: true, finalNewline: true), "already tidy")
+        messy.undo()
+        checkEqual(messy.table.string, "a  \n\t\nb \t")
+    }
+
     run("Grep across files") {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lw-grep-\(UUID().uuidString)")
         let fm = FileManager.default
