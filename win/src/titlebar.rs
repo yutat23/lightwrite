@@ -221,6 +221,13 @@ impl TitleBar {
         RECT { left: pts[0].x + w * k, top: pts[0].y, right, bottom: pts[1].y }
     }
 
+    /// Whether the title bar answers for the caption buttons itself: always without the backdrop,
+    /// and over it while maximized, where the system draws them but `DwmDefWindowProc` does not
+    /// hit-test them.
+    fn owns_buttons(&self) -> bool {
+        !self.mica || unsafe { IsZoomed(self.frame) }.as_bool()
+    }
+
     fn menu_at(&self, pt: POINT) -> Option<usize> {
         let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
         match self.more {
@@ -401,8 +408,8 @@ pub fn hit_test(tb: HWND, pt: POINT) -> u32 {
     let Some((items_hit, buttons, icon_w, h)) = with_state(tb, |t: &mut TitleBar| {
         (
             t.menu_at(pt).is_some(),
-            // Over the backdrop the buttons are the system's (the frame asks `DwmDefWindowProc`).
-            if t.mica { vec![] } else { [Button::Minimize, Button::Maximize, Button::Close].map(|b| (b, t.button_rect(b))).to_vec() },
+            // Otherwise the buttons are the system's (the frame asks `DwmDefWindowProc`).
+            if t.owns_buttons() { [Button::Minimize, Button::Maximize, Button::Close].map(|b| (b, t.button_bounds(b))).to_vec() } else { vec![] },
             t.s(ICON_AREA_DIP),
             t.s(HEIGHT_DIP),
         )
@@ -413,7 +420,8 @@ pub fn hit_test(tb: HWND, pt: POINT) -> u32 {
         return HTCLIENT;
     }
     for (b, r) in buttons {
-        if pt.x >= r.left && pt.x < r.right {
+        // The close button reaches the window's edge.
+        if pt.x >= r.left && (pt.x < r.right || b == Button::Close) {
             return match b {
                 Button::Minimize => HTMINBUTTON,
                 Button::Maximize => HTMAXBUTTON,
@@ -428,6 +436,11 @@ pub fn hit_test(tb: HWND, pt: POINT) -> u32 {
         return HTSYSMENU;
     }
     HTCAPTION
+}
+
+/// Whether the title bar handles the caption buttons' mouse messages (see `owns_buttons`).
+pub fn owns_buttons(tb: HWND) -> bool {
+    with_state(tb, |t: &mut TitleBar| t.owns_buttons()) == Some(true)
 }
 
 fn button_of(hit: u32) -> Option<Button> {
@@ -856,7 +869,7 @@ fn overflow_menu(menus: &[Menu]) -> Option<HMENU> {
 // MARK: Painting
 
 fn paint(tb: HWND, hdc: HDC) {
-    let Some((frame, dpi, palette, labels, items, hot, pressed, open, keyboard, active, icon, mica)) =
+    let Some((frame, dpi, palette, labels, items, hot, pressed, open, keyboard, active, icon, mica, system_lit)) =
         with_state(tb, |t: &mut TitleBar| {
             // The titles, or only the "more" button (with the index the rest of the code uses).
             let (labels, items): (Vec<(usize, String)>, Vec<RECT>) = match t.more {
@@ -876,6 +889,11 @@ fn paint(tb: HWND, hdc: HDC) {
                 t.active,
                 t.icon,
                 t.mica,
+                // The system's button under the mouse, when the title bar lights it up.
+                match t.hot {
+                    Hot::Button(b) if t.mica && t.owns_buttons() => Some((b, t.button_bounds(b))),
+                    _ => None,
+                },
             )
         })
     else {
@@ -953,6 +971,19 @@ fn paint(tb: HWND, hdc: HDC) {
                 ink = palette.hot_fg;
             }
             c.icon(r, *g, 10.0, ink);
+        }
+
+        // Maximized over the backdrop: the system's buttons get their hover from here, a wash over
+        // its glyph (the close button is drawn whole: red with a white cross).
+        if let Some((b, r)) = system_lit.filter(|_| backdrop) {
+            let r = chrome::rect_f(r.left as f32, 0.0, if b == Button::Close { w } else { r.right as f32 }, h - 1.0);
+            let is_pressed = pressed == Some(b);
+            if b == Button::Close {
+                c.fill(r, crate::util::color(if is_pressed { 0xA32616 } else { 0xC42B1C }));
+                c.icon(r, glyph::CLOSE, 10.0, crate::util::color(0xFFFFFF));
+            } else {
+                c.fill(r, if is_pressed { palette.pressed } else { palette.hover });
+            }
         }
 
         // The title, centered in the window if it fits between the menus and the buttons.

@@ -1,5 +1,10 @@
 # 変更履歴 / Changelog
 
+## 未リリース / Unreleased
+
+- Windows 11 で、最大化したウィンドウの最小化・元に戻す・閉じるボタンが効かない問題を修正しました。
+- Fixed the minimize, restore and close buttons not responding in maximized windows on Windows 11.
+
 ## [v0.3.1](https://github.com/yutat23/lightwrite/releases/tag/v0.3.1) — 2026-12-28
 
 - Markdown の分割・プレビューで、同じフォルダとその配下の PNG、JPEG、GIF を表示します。外部画像はクリックしたものだけ取得します。[画像の使い方](docs/MARKDOWN.md#画像)

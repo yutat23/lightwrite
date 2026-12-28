@@ -609,6 +609,26 @@ fn titlebar_checks(frame_hwnd: HWND, view: HWND, c: &mut Checks) {
             c.eq("backdrop: the system's minimize button", nc_hit(w - s(92) - s(23), s(12)), HTMINBUTTON);
             c.eq("backdrop: caption", nc_hit(w / 2, y), HTCAPTION);
             c.eq("backdrop: menu title", titlebar::hit_test(tb, POINT { x: s(40) + s(12), y }), HTCLIENT);
+            // Maximized, the system draws its buttons but does not hit-test them: they must still work.
+            let _ = ShowWindow(frame_hwnd, SW_MAXIMIZE);
+            pump_messages_once();
+            let (mw, _, mo) = layout(c, "backdrop maximized");
+            let max_hit = |x: i32, y: i32| {
+                let lp = (((mo.y + y) as u16 as isize) << 16) | ((mo.x + x) as u16 as isize);
+                SendMessageW(frame_hwnd, WM_NCHITTEST, None, Some(LPARAM(lp))).0 as u32
+            };
+            c.eq("backdrop maximized: close button", max_hit(mw - s(23), s(12)), HTCLOSE);
+            c.eq("backdrop maximized: close button in the corner", max_hit(mw - 1, 0), HTCLOSE);
+            c.eq("backdrop maximized: restore button", max_hit(mw - s(46) - s(23), s(12)), HTMAXBUTTON);
+            c.eq("backdrop maximized: minimize button", max_hit(mw - s(92) - s(23), s(12)), HTMINBUTTON);
+            c.eq("backdrop maximized: caption", max_hit(mw / 2, y), HTCAPTION);
+            let at = POINT { x: mw - s(46) - s(23), y: s(12) };
+            let screen = LPARAM(lparam_of(POINT { x: mo.x + at.x, y: mo.y + at.y }));
+            let _ = SendMessageW(frame_hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTMAXBUTTON as usize)), Some(screen));
+            let _ = SendMessageW(frame_hwnd, WM_LBUTTONUP, None, Some(LPARAM(lparam_of(at))));
+            pump_messages_once();
+            c.check("backdrop maximized: the restore button restores", !IsZoomed(frame_hwnd).as_bool());
+            let _ = ShowWindow(frame_hwnd, SW_RESTORE);
             c.check("backdrop: off on request", !frame::backdrop(frame_hwnd, Some(false)));
         }
         // The title bar's own buttons (without the backdrop) from here on.
