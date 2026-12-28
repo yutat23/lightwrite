@@ -1,0 +1,5 @@
+# The token offsets in syntax.json refer to this exact LF-only corpus.
+core/tests/fixtures/syntax-corpus.txt text eol=lf
+# Both platforms ship the same license files verbatim.
+LICENSE text eol=lf
+THIRD-PARTY-NOTICES.txt text eol=lf

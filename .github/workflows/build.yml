@@ -58,7 +58,7 @@ jobs:
       - name: Check distribution archive and isolated update
         shell: bash
         run: |
-          python3 scripts/verify-package.py ${{ matrix.platform }}
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/verify-package.py ${{ matrix.platform }}
           cargo test --locked -p lightwrite-core --target ${{ matrix.target }} --lib package_update_in_isolation -- --ignored
       - name: Keep the checked ZIP for review
         if: github.event_name != 'pull_request'
